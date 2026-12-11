@@ -35,12 +35,13 @@ impl PurgeApp {
         self.close_dropdowns();
         self.close_menu(false);
         self.view.search_input.cancel();
-        for edit in &mut self.view.assist.edits {
-            edit.input.cancel();
-        }
+        self.view.assist.cancel();
         self.pressed = None;
         self.hover = None;
         self.view.list.hot = None;
+        if !self.view.title_search.widget.is_open() {
+            self.refresh_recent_searches();
+        }
         let title = &mut self.view.title_search;
         if from != Some(FIELD) {
             title.previous_focus = from;
@@ -221,6 +222,9 @@ impl PurgeApp {
         match outcome {
             Outcome::Focus => self.open_title_search(cx),
             Outcome::Opened | Outcome::Edited => {
+                if outcome == Outcome::Opened {
+                    self.refresh_recent_searches();
+                }
                 if !self.focus.is_focused(FIELD) {
                     self.open_title_search(cx);
                 }
@@ -248,17 +252,26 @@ impl PurgeApp {
         }
     }
 
+    fn refresh_recent_searches(&mut self) {
+        if let Some(worker) = &self.settings_worker {
+            worker.send(SettingsWork::RefreshRecent);
+        }
+    }
+
     fn remember_search(&mut self) {
-        if self.view.title_search.remember() {
-            self.store
-                .save_recent_searches(&self.view.title_search.recent);
+        let title = &mut self.view.title_search;
+        if let Some(query) = title.query_to_remember() {
+            if let Some(worker) = &self.settings_worker {
+                worker.send(SettingsWork::Remember(query));
+            } else {
+                crate::prefs::remember_recent(&mut title.recent, query);
+            }
         }
     }
 
     pub(super) fn clear_recent_searches(&mut self, cx: &mut Cx<'_, ()>) {
-        if self.store.save_recent_searches(&[]) {
-            self.view.title_search.recent.clear();
-            self.toast(cx, "Recent searches cleared.");
+        if let Some(worker) = &self.settings_worker {
+            worker.send(SettingsWork::ClearRecent);
         } else {
             self.toast(cx, "Could not clear recent searches.");
         }
@@ -355,8 +368,7 @@ impl PurgeApp {
                 }
             }
             Target::History(session) => {
-                self.go(Page::History);
-                self.history_select(&session);
+                self.open_history_cleanup(session);
                 self.focus.focus(nav_id(Dest::History));
                 if action == 0 {
                     self.pages_activate(cx, "RestoreAll", 0);
@@ -369,7 +381,7 @@ impl PurgeApp {
         cx.request_redraw_all();
     }
 
-    fn run_search_command(&mut self, cx: &mut Cx<'_, ()>, command: u32) {
+    pub(crate) fn run_search_command(&mut self, cx: &mut Cx<'_, ()>, command: u32) {
         match command {
             20 => {
                 self.go(Page::Programs);
@@ -405,7 +417,7 @@ impl PurgeApp {
             31 => self.set_theme(cx, ThemeChoice::Bold),
             32 => self.activate(cx, id("ScanFolderButton")),
             33 | 34 | 36 => {
-                self.go(Page::History);
+                self.open_history_top();
                 let name = match command {
                     33 => "ReviewButton",
                     34 => "CheckInterrupted",

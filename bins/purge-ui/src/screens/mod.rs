@@ -170,6 +170,16 @@ fn covered_outside_dialogs_rearm_on_the_next_draw() {
 }
 
 /// Draws the whole window and declares its controls.
+pub(crate) fn prefs_notice() -> mdshared_ui::infobar::InfoBar {
+    mdshared_ui::infobar::InfoBar::new(
+        mdshared_ui::infobar::Severity::Warning,
+        "Applied for this session",
+        "Purge could not save your settings for next time.",
+    )
+    .closable(false)
+    .action(0, "Retry")
+}
+
 pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     // The sidebar's rail takes the page, its counts and the collapsed state, and gives the width
     // it has this frame: it moves between its two on the animator, and jumps under Windows'
@@ -180,8 +190,14 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     let (w, h) = ui.size;
     let pal = ui.pal;
     let lk = ui.look;
-    let content = content_rect(ui);
-    let page_area = page_rect(content);
+    let card = content_rect(ui);
+    let content = card;
+    let notice = v.prefs_save_failed.then(prefs_notice);
+    let notice_width = card.w - 2.0 * lk.margin;
+    let mut page_area = page_rect(content);
+    if let Some(bar) = &notice {
+        page_area.h = (page_area.h - bar.height(ui.p, notice_width) - 16.0).max(0.0);
+    }
     v.dds.sync(m);
 
     // The sidebar's width moved (collapsed or expanded): the content card moved under any
@@ -232,16 +248,30 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     if v.page_drawn {
         for edit in &mut v.assist.edits {
             edit.area = None;
+            edit.key_area = None;
+            edit.ime_caret = None;
+        }
+        for prompt in &mut v.assist.prompts {
+            prompt.area = None;
+            prompt.ime_caret = None;
         }
         v.assist.cards_area = Rect::default();
         v.assist.model_area = Rect::default();
+        v.assist.model_ime_caret = None;
         let first = ui.ctls.len();
-        page(ui, m, v, content);
+        page(ui, m, v, content, page_area);
         if running {
             v.page_tx.hold(ui.p);
             v.page_ctls = ui.ctls[first..].to_vec();
+            v.page_descs = ui
+                .descs
+                .iter()
+                .filter(|(id, _)| v.page_ctls.iter().any(|ctl| ctl.id == *id))
+                .cloned()
+                .collect();
         }
     } else {
+        ui.descs.extend(v.page_descs.iter().cloned());
         for c in &v.page_ctls {
             if c.focusable {
                 if c.modal {
@@ -257,14 +287,31 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
         v.page_tx.lay(ui.p);
     } else {
         v.page_ctls.clear();
+        v.page_descs.clear();
     }
     // The status strip under the page: chrome, drawn every frame and never moved by a switch.
-    status_strip(ui, m, content);
+    status_strip(ui, m, card);
     // UI-FULLFROST: the page is laid (drawn, or the switch's pictures blended): its opaque
     // surfaces become the glass's second layer. What follows (the sidebar's labels, dialogs,
     // menus, the palette, toasts) stays opaque.
     if whole_glass(ui, m, v) {
         crate::glass::raise(ui.p, content);
+    }
+    if let Some(bar) = &notice {
+        let id = id("PrefsSaveNotice");
+        let y = page_area.bottom() + 8.0;
+        ui.infobar_with(
+            id,
+            card.x + lk.margin,
+            y,
+            notice_width,
+            bar,
+            None,
+            &[Id("PrefsRetry", 0)],
+        );
+        if let Some(ctl) = ui.ctls.iter_mut().rev().find(|ctl| ctl.id == id) {
+            ctl.role = Role::Live;
+        }
     }
     rail_tips(ui, m, v);
     page_tip(ui, v);
@@ -331,7 +378,9 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     intake::menu(ui, v);
     if let Some(toast) = &v.toast {
         let t = ui.cx.anim().toggle("toast", true, fluent::ENTER);
-        Bubble::toast(ui.p, &toast.text, content).draw_presence(ui.p, &pal, t);
+        let bubble = Bubble::toast(ui.p, &toast.text, content);
+        bubble.draw_presence(ui.p, &pal, t);
+        ui.reg(id("Toast"), bubble.rect, Role::Live, &toast.text, false);
     }
 
     // The drop overlay (TK-13): the whole window, title row included, while files are dragged
@@ -350,6 +399,11 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
         if !v.dialog_opened && v.assist.model_area.w > 0.0 {
             mdshared_ui::combo::draw_combo_menu(ui.p, &pal, &mut v.assist.model_combo, window);
             v.assist.model_input.draw_menu(ui.p, &pal, window);
+        }
+        if !v.dialog_opened {
+            for prompt in &mut v.assist.prompts {
+                prompt.field.draw_menu(ui.p, &pal, window);
+            }
         }
         for edit in &mut v.assist.edits {
             if edit.area.is_some()
@@ -371,7 +425,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
 
 /// The content card and the page in it, clipped to the page's part of it, then the pipeline's
 /// stage push over its body (`flow`).
-fn page(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
+fn page(ui: &mut Ui, m: &Model, v: &mut View, content: Rect, area: Rect) {
     let pal = ui.pal;
     let lk = ui.look;
     // The scrolled areas are the ones this frame draws: a page left behind keeps none, or the
@@ -403,7 +457,6 @@ fn page(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     if whole_glass(ui, m, v) {
         ui.cx.frost(ui.p, content);
     }
-    let area = page_rect(content);
     let old = ui.clip(area);
     match m.page {
         Page::Programs => programs::draw(ui, m, v, area),
@@ -1058,6 +1111,14 @@ pub(super) fn open_dialog(ui: &mut Ui, key: &'static str, cw: f32, ch: f32) -> O
     }
 }
 
+/// Converts a drawn rectangle to logical client coordinates, including the entrance offset.
+fn client_rect(p: &mdshared_ui::gfx::Painter, mut rect: Rect) -> Rect {
+    let (x, y) = p.origin();
+    rect.x += x as f32 / p.scale;
+    rect.y += y as f32 / p.scale;
+    rect
+}
+
 pub(super) fn close_dialog(ui: &mut Ui, o: Opened) {
     ui.modal = false;
     ui.p.restore_offset(o.origin);
@@ -1113,7 +1174,8 @@ fn confirm_height(ui: &mut Ui, c: &crate::flow::Confirm, cw: f32) -> f32 {
         h += bar.height(ui.p, cw) + 16.0;
     }
     h += 28.0 + z.quiet_line + 14.0;
-    h += 22.0 + DROPDOWN_H + 14.0 + 34.0;
+    let last = purge_ui_model::pipeline::strings::confirm::CONFIRM_LEFTOVERS;
+    h += 22.0 + DROPDOWN_H + 14.0 + ui.p.paragraph_height(Face::Ui, 12.0, cw, last) + 12.0;
     h + DIALOG_FOOTER
 }
 
@@ -1285,14 +1347,14 @@ fn confirm(ui: &mut Ui, m: &Model, v: &mut View) {
         "Restore point for the cleanup step",
     );
     y += DROPDOWN_H + 14.0;
-    ui.para(
-        Face::Ui,
-        12.0,
-        x,
-        y,
-        cw,
-        "Nothing is moved or removed by Purge until you confirm the list on the next page.",
-        pal.muted,
+    let last = purge_ui_model::pipeline::strings::confirm::CONFIRM_LEFTOVERS;
+    let bottom = ui.para(Face::Ui, 12.0, x, y, cw, last, pal.muted);
+    ui.reg(
+        id("ConfirmLeftoversText"),
+        Rect::new(x, y, cw, bottom - y),
+        Role::Text,
+        last,
+        false,
     );
     ui.p.restore(clip);
 
@@ -1436,7 +1498,13 @@ fn ask(ui: &mut Ui, a: &crate::view::Ask) {
     let th =
         ui.p.paragraph_height(Face::Semibold, 20.0, cw, &title)
             .max(24.0);
-    let bh = ui.p.paragraph_height(Face::Ui, 14.0, cw, &body);
+    let wrap = if matches!(a, crate::view::Ask::KeepItem(..)) {
+        Wrap::Anywhere
+    } else {
+        Wrap::Words
+    };
+    let bh =
+        ui.p.paragraph_height_wrapped(Face::Ui, 14.0, cw, &body, wrap);
     let ch = DIALOG_PAD + th + 14.0 + bh + DIALOG_PAD + DIALOG_FOOTER;
     let o = open_dialog(ui, "uninstall-ask", cw, ch);
     let x = o.card.x + DIALOG_PAD;
@@ -1450,7 +1518,8 @@ fn ask(ui: &mut Ui, a: &crate::view::Ask) {
         false,
     );
     y += th + 14.0;
-    let h = ui.p.paragraph(Face::Ui, 14.0, x, y, cw, &body, pal.text);
+    let h =
+        ui.p.paragraph_wrapped(Face::Ui, 14.0, x, y, cw, &body, pal.text, wrap);
     ui.reg(
         id("DialogText"),
         Rect::new(x, y, cw, h),

@@ -3,6 +3,7 @@
 //! last frame put the things the pointer can take hold of. None of it is the application's data:
 //! that is `model`.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use mdshared_ui::dropdown::Dropdown;
@@ -11,11 +12,18 @@ use mdshared_ui::rows::Rows;
 use mdshared_ui::scroll::SmoothScroll;
 use mdshared_ui::table::{Align, Column, Table};
 use mdshared_ui::textfield::{EditLabels, FieldArea, FieldInput, TextField};
+use purge_model::ProgramId;
 
 use crate::look::ThemeChoice;
 use crate::model::{Model, Page};
 use crate::transition::PageSwitch;
 use crate::ui::{Ctl, Id};
+
+fn ordinary_field() -> TextField {
+    let mut field = TextField::new();
+    field.set_undo(true);
+    field
+}
 
 /// A list of rows of one height, scrolled: the scroll on its way and the last frame's place.
 pub struct ListView {
@@ -23,7 +31,10 @@ pub struct ListView {
     /// The viewport, as last drawn.
     pub area: Rect,
     pub row_h: f32,
-    pub count: usize,
+    /// Program identities in the order drawn by the last frame.
+    pub painted: Vec<ProgramId>,
+    pub painted_cursor: Option<ProgramId>,
+    pub painted_inventory: u64,
     /// The offset the last frame drew at.
     pub offset: f32,
     /// The scrollbar's track and thumb, as last drawn (its pointer: `bars::Pane::Programs`).
@@ -43,7 +54,9 @@ impl ListView {
             scroll: SmoothScroll::new(),
             area: Rect::default(),
             row_h: 40.0,
-            count: 0,
+            painted: Vec::new(),
+            painted_cursor: None,
+            painted_inventory: 0,
             offset: 0.0,
             bar: None,
             bar_held: false,
@@ -53,7 +66,7 @@ impl ListView {
     }
 
     pub fn content(&self) -> f32 {
-        self.lead + self.count as f32 * self.row_h
+        self.lead + self.painted.len() as f32 * self.row_h
     }
 
     /// The rows as the last frame drew them: their scroll is the list's less the lead, so a row's
@@ -62,14 +75,15 @@ impl ListView {
         Rows {
             row_h: self.row_h,
             view: self.area.h,
-            count: self.count,
+            count: self.painted.len(),
             scroll: self.offset - self.lead,
         }
     }
 
     /// The rows the viewport shows, with the lead above them.
     pub fn visible(&self) -> std::ops::Range<usize> {
-        if self.count == 0 || self.row_h <= 0.0 {
+        let count = self.painted.len();
+        if count == 0 || self.row_h <= 0.0 {
             return 0..0;
         }
         let top = (self.offset - self.lead).max(0.0);
@@ -77,8 +91,8 @@ impl ListView {
         if bottom <= 0.0 {
             return 0..0;
         }
-        let first = ((top / self.row_h).floor() as usize).min(self.count);
-        let end = ((bottom / self.row_h).ceil() as usize).clamp(first, self.count);
+        let first = ((top / self.row_h).floor() as usize).min(count);
+        let end = ((bottom / self.row_h).ceil() as usize).clamp(first, count);
         first..end
     }
 
@@ -325,14 +339,26 @@ pub enum MenuKind {
     Filter,
     /// Edit, rename, or remove one saved assistant service.
     AssistService(u32),
+    /// Copy or select the body of an Assistant dialog.
+    AssistText,
 }
 
-/// An open menu of the Programs page: the toolkit's menu, its kind and the button it hangs from
-/// (which gets the keyboard back when it closes).
+pub enum MenuPlacement {
+    Pointer(f32, f32),
+    Anchor(Rect),
+    Button(Rect),
+}
+
+/// The open toolkit menu and the control to return focus to when it closes.
 pub struct PageMenu {
+    pub author: String,
     pub kind: MenuKind,
+    pub service_history: Option<purge_ui_model::assist::settings::ServiceSettingsIdentity>,
+    pub row_inventory: Option<u64>,
+    /// The program the details pane's More button belonged to when opened.
+    pub program: Option<ProgramId>,
     pub menu: mdshared_ui::menu::Menu<u32>,
-    pub anchor: Id,
+    pub return_focus: Id,
 }
 
 /// What is open over the Programs page: a dialog or a sheet of its own.
@@ -446,6 +472,8 @@ fn keep_error_expires_when_the_item_scan_or_page_changes() {
 pub struct View {
     pub assist: crate::screens::assist::AssistView,
     pub search: TextField,
+    pub search_ime_caret: Option<Rect>,
+    pub script_search_window_focused: bool,
     /// All of the search field's input (`textfield::FieldInput`): click, drag with edge
     /// scrolling, double and triple click, Shift+click, the right-click edit menu, the keys, and
     /// letting go of a lost press.
@@ -457,6 +485,8 @@ pub struct View {
     /// The folder field of a forced removal (`ForcePathField`, M4 F2), wired whole like the
     /// search field (AGENTS.md rule 2): its text, all its input, and its frame as last drawn.
     pub force_path: TextField,
+    pub force_ime_caret: Option<Rect>,
+    pub force_rising: bool,
     pub force_input: FieldInput,
     pub force_field: Option<FieldArea>,
     /// The fonts and glyph caches the pointer's hits on text are measured with outside a draw
@@ -466,6 +496,8 @@ pub struct View {
     pub blink: Option<Duration>,
     pub table: Table,
     pub list: ListView,
+    /// Program shown by the last frame's details pane.
+    pub painted_details: Option<ProgramId>,
     pub dds: Dropdowns,
     /// "Commands and registry key" in the details pane.
     pub commands_open: bool,
@@ -473,11 +505,19 @@ pub struct View {
     pub left_scroll: SmoothScroll,
     pub left_area: Rect,
     pub left_content: f32,
+    /// Which scan owns the review list offset, including while a move is pending.
+    pub review_scan: Option<u64>,
     pub reveal_leftover: Option<purge_rpc::methods::CandidateRef>,
     /// A search result to reveal once the Programs list has its new layout.
     pub reveal_program: Option<purge_model::ProgramId>,
     /// A page's own scroll (Settings, History's detail), by page.
     pub page_scroll: SmoothScroll,
+    /// The list and body offsets of pages other than the one currently open.
+    page_scrolls: HashMap<Page, (SmoothScroll, SmoothScroll)>,
+    pub scroll_page: Option<Page>,
+    pub storage_session: Option<purge_model::exec::session::SessionId>,
+    pub history_reveal: Option<purge_model::exec::session::SessionId>,
+    pub prefs_save_failed: bool,
     keep_error: Option<(KeepErrorContext, &'static str)>,
     pub page_area: Rect,
     pub page_content: f32,
@@ -503,6 +543,7 @@ pub struct View {
     pub ev_scroll: SmoothScroll,
     pub ev_area: Rect,
     pub ev_content: f32,
+    pub evidence_item: Option<(u64, purge_rpc::methods::CandidateRef)>,
     /// The page and theme the last frame drew, to start the entrance when the page changes.
     pub shown: Option<(Page, ThemeChoice)>,
     /// The sidebar's width the last frame drew: while it moves, a page switch ends.
@@ -543,6 +584,7 @@ pub struct View {
     /// Settings: the section its index asked for, scrolled into view by the next frame; and the
     /// one it last chose with where that left the scroll (it stays current while the view is
     /// there).
+    pub script_assistant_card: Rect,
     pub settings_section: Option<usize>,
     pub settings_pick: Option<(usize, f32)>,
     /// Settings: the part a link asked for (`screens::settings::Anchor`), scrolled to the top of
@@ -559,6 +601,7 @@ pub struct View {
     pub page_dirty: bool,
     pub page_drawn: bool,
     pub page_ctls: Vec<Ctl>,
+    pub page_descs: Vec<(Id, String)>,
     /// UI-FULLFROST: the frame as drawn while the window shows it keyed (`glass`).
     pub glass: crate::glass::Glass,
     /// A development run (a debug build, or `--script`): the launch markers' expander shows.
@@ -598,8 +641,11 @@ pub struct View {
     pub tiles_labelled: Vec<bool>,
     /// The details pane's own scroll, its viewport and its content's height.
     pub details_scroll: SmoothScroll,
+    /// The Details control that last paged the pane, until keyboard focus moves.
+    pub details_paging_focus: Option<Id>,
     pub details_area: Rect,
     pub details_content: f32,
+    pub details_program: Option<ProgramId>,
     /// The list of the dialog open over Programs ("Selected programs", a list of programs to
     /// inspect): its offset, where it shows and how tall its rows are together.
     pub pdialog_scroll: SmoothScroll,
@@ -616,6 +662,20 @@ pub struct View {
 }
 
 impl View {
+    pub fn switch_scroll_page(&mut self, from: Page, to: Page) {
+        self.page_scrolls.insert(
+            from,
+            (
+                std::mem::take(&mut self.left_scroll),
+                std::mem::take(&mut self.page_scroll),
+            ),
+        );
+        if let Some((left, body)) = self.page_scrolls.remove(&to) {
+            self.left_scroll = left;
+            self.page_scroll = body;
+        }
+    }
+
     pub fn set_keep_error(&mut self, model: &Model, message: Option<&'static str>) {
         self.keep_error = message.map(|message| (KeepErrorContext::of(model), message));
     }
@@ -637,13 +697,19 @@ impl View {
         let table = program_table(false);
         View {
             assist: crate::screens::assist::AssistView::default(),
-            search: TextField::new(),
+            search: ordinary_field(),
+            search_ime_caret: None,
+            script_search_window_focused: false,
             search_input: FieldInput::new()
+                .undo_rows(true)
                 .labels(EDIT_LABELS)
                 .timer_name(SEARCH_TIMER),
             search_field: None,
-            force_path: TextField::new(),
+            force_path: ordinary_field(),
+            force_ime_caret: None,
+            force_rising: false,
             force_input: FieldInput::new()
+                .undo_rows(true)
                 .labels(EDIT_LABELS)
                 .timer_name(FORCE_PATH_TIMER),
             force_field: None,
@@ -652,14 +718,21 @@ impl View {
             blink: None,
             table,
             list: ListView::new(),
+            painted_details: None,
             dds: Dropdowns::new(),
             commands_open: true,
             left_scroll: SmoothScroll::new(),
+            review_scan: None,
             left_area: Rect::default(),
             left_content: 0.0,
             reveal_leftover: None,
             reveal_program: None,
             page_scroll: SmoothScroll::new(),
+            page_scrolls: HashMap::new(),
+            scroll_page: None,
+            storage_session: None,
+            history_reveal: None,
+            prefs_save_failed: false,
             keep_error: None,
             items_revealed: None,
             delete_revealed: None,
@@ -667,6 +740,7 @@ impl View {
             run: RunStamps::new(),
             ask: None,
             ev_scroll: SmoothScroll::new(),
+            evidence_item: None,
             ev_area: Rect::default(),
             ev_content: 0.0,
             page_area: Rect::default(),
@@ -685,6 +759,7 @@ impl View {
             pointer_newer: false,
             page_tip_shown: None,
             page_tip_hidden: None,
+            script_assistant_card: Rect::default(),
             settings_section: None,
             settings_pick: None,
             settings_anchor: None,
@@ -693,6 +768,7 @@ impl View {
             page_dirty: false,
             page_drawn: true,
             page_ctls: Vec::new(),
+            page_descs: Vec::new(),
             glass: crate::glass::Glass::default(),
             dev: cfg!(debug_assertions),
             toast: None,
@@ -713,6 +789,8 @@ impl View {
             tiles: Vec::new(),
             tiles_labelled: Vec::new(),
             details_scroll: SmoothScroll::new(),
+            details_paging_focus: None,
+            details_program: None,
             details_area: Rect::default(),
             details_content: 0.0,
             pdialog_scroll: SmoothScroll::new(),

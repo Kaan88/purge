@@ -661,6 +661,11 @@ impl Link {
                 return self.launch_for(model, Owner::Leftovers, false);
             }
             LeftoversCall::OpenHistory => {
+                if let Some(result) = l.result() {
+                    let session = result.session.clone();
+                    model.history.page.select_when_loaded(&session);
+                    model.history.open_cleanup = Some(session);
+                }
                 model.page = Page::History;
                 return;
             }
@@ -932,14 +937,9 @@ mod tests {
         let result = model.flow.leftovers.result().unwrap();
         assert_eq!(result.counts.pending_reboot, 1);
         assert!(result.locker_actions.is_empty());
-        assert!(
-            model
-                .flow
-                .leftovers
-                .result_title_text()
-                .contains(&ticked.to_string()),
-            "{}",
-            model.flow.leftovers.result_title_text()
+        assert_eq!(
+            model.flow.leftovers.result_title_text(),
+            "Cleanup partly finished"
         );
         let r = model.flow.leftovers.click_undo_all();
         model.flow.ltake(r);

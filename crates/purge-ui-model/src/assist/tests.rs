@@ -794,10 +794,10 @@ fn ask_about_an_item_uses_its_view_id_and_a_typed_question_is_cleaned() {
     );
     pane.stop();
     assert_eq!(
-        pane.ask_item_question(&cand(3), "  Path: is this safe?  ", &s),
+        pane.ask_item_question(&cand(3), "  Path:\r\nis this safe?\u{202E}  ", &s),
         [AssistRequest::Prepare {
             task: Task::Ask {
-                question: "Path: is this safe?".into(),
+                question: "Path:\nis this safe?".into(),
                 item: Some(cand(3))
             }
         }]

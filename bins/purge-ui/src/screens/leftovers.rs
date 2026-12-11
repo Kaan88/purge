@@ -169,7 +169,7 @@ pub fn header(
     bottom + 10.0
 }
 
-/// "Uninstalled 10:42 · scanned in 1.4 s · restorable for 30 days" (mockup), from what the page
+/// Uninstall time, scan time and file deletion eligibility, from what the page
 /// stamped; the model's line for a forced or stored scan.
 fn review_subtitle(l: &LeftoversModel, v: &View) -> String {
     let post = l
@@ -186,7 +186,7 @@ fn review_subtitle(l: &LeftoversModel, v: &View) -> String {
         parts.push(format!("scanned in {s:.1} s"));
     }
     parts.push(format!(
-        "restorable for {} days",
+        "held files eligible for deletion after {} days",
         purge_ui_model::pipeline::safety::PUT_BACK_DAYS
     ));
     parts.join(" \u{b7} ")
@@ -233,7 +233,7 @@ pub fn body(ui: &mut Ui, m: &Model, v: &mut View, area: Rect) {
         LeftoversPhase::Waiting if l.locker_offers().is_some() => locker_choice(ui, l, v, area),
         LeftoversPhase::Waiting => waiting(ui, l, area),
         LeftoversPhase::Result => result(ui, l, v, area, queued),
-        LeftoversPhase::Undone => undone(ui, l, area, queued),
+        LeftoversPhase::Undone => undone(ui, l, v, area, queued),
     }
 }
 
@@ -251,7 +251,6 @@ fn centre_card(
     line: &str,
     below: f32,
 ) -> (Rect, f32) {
-    let pal = ui.pal;
     let lk = ui.look;
     let w = (area.w - 2.0 * lk.margin).min(CENTRE_W);
     let tw = w - 56.0;
@@ -264,7 +263,28 @@ fn centre_card(
     let top = area.y + (0.06 * ui.size.1).round().min((area.h - h).max(0.0));
     let card = Rect::new((area.cx() - w / 2.0).round(), top, w, h);
     ui.card(card);
-    let tile = Rect::new((card.cx() - 26.0).round(), card.y + 28.0, 52.0, 52.0);
+    let y = centred_summary(
+        ui,
+        card,
+        card.y + 28.0,
+        glyph_,
+        (title_id, title, th),
+        (line_id, line, lh),
+    );
+    (card, y)
+}
+
+fn centred_summary(
+    ui: &mut Ui,
+    card: Rect,
+    y: f32,
+    glyph_: &str,
+    (title_id, title, th): (Id, &str, f32),
+    (line_id, line, lh): (Id, &str, f32),
+) -> f32 {
+    let pal = ui.pal;
+    let tw = card.w - 56.0;
+    let tile = Rect::new((card.cx() - 26.0).round(), y, 52.0, 52.0);
     let (on, _) = mdshared_ui::tokens::selected(&pal, ui.hc);
     ui.p.rbox(tile, 14.0, on);
     let ink = if ui.hc { pal.text } else { pal.accent };
@@ -297,7 +317,7 @@ fn centre_card(
         false,
     );
     y += lh + 10.0;
-    (card, y)
+    y
 }
 
 /// A paragraph with each line centred in `w`.
@@ -800,7 +820,8 @@ fn card_lines(
 ) -> f32 {
     let pal = ui.pal;
     for (k, line) in lines.iter().enumerate() {
-        let h = ui.p.paragraph(Face::Ui, 13.0, x, y, w, line, pal.text);
+        let h =
+            ui.p.paragraph_wrapped(Face::Ui, 13.0, x, y, w, line, pal.text, Wrap::Anywhere);
         ui.reg(
             Id(name, k as u32 + 1),
             Rect::new(x, y, w, h),
@@ -817,7 +838,9 @@ fn card_lines(
 fn lines_height(ui: &mut Ui, w: f32, lines: &[String]) -> f32 {
     lines
         .iter()
-        .map(|l| ui.p.paragraph_height(Face::Ui, 13.0, w, l) + 4.0)
+        .map(|l| {
+            ui.p.paragraph_height_wrapped(Face::Ui, 13.0, w, l, Wrap::Anywhere) + 4.0
+        })
         .sum()
 }
 
@@ -852,29 +875,49 @@ fn result(ui: &mut Ui, l: &LeftoversModel, v: &mut View, area: Rect, queued: boo
     {
         body += ui.p.paragraph_height(Face::Ui, 13.0, w, text) + 6.0;
     }
-    let actions_h = BUTTON_H + 28.0;
-    let need = body + actions_h;
-    let top = area.y + (0.06 * ui.size.1).round().min((area.h - need).max(0.0));
-    let card = Rect::new(
-        (area.cx() - cw / 2.0).round(),
-        top,
+    let mut list = vec![
+        (
+            id("OpenHistory"),
+            "View in History",
+            Style::Standard,
+            Some(glyph::RECENT),
+            true,
+        ),
+        (
+            id("UndoAllButton"),
+            l.undo_text(),
+            Style::Standard,
+            Some(glyph::UNDO),
+            l.can_undo(),
+        ),
+    ];
+    if l.can_retry_held() {
+        list.push((
+            id("RetryHeldButton"),
+            "Try the held items again",
+            Style::Standard,
+            Some(glyph::RELOAD),
+            true,
+        ));
+    }
+    list.push((id("DoneButton"), "Done", primary, Some(glyph::CHECK), true));
+    // Use the same row break to reserve the footer and to draw its actions.
+    let total: f32 = list.iter().map(|b| ui.button_w(b.1, b.3) + 8.0).sum();
+    let split = if total - 8.0 <= w { list.len() } else { 2 };
+    let second_row_h = if split < list.len() {
+        BUTTON_H + 8.0
+    } else {
+        0.0
+    };
+    let actions_h = BUTTON_H + second_row_h + 28.0;
+    let (card, view, off) = receipt_frame(
+        ui,
+        v,
+        area,
         cw,
-        need.min(area.bottom() - top - 12.0),
-    );
-    ui.card(card);
-    let view = Rect::new(
-        card.x + 1.0,
-        card.y + 1.0,
-        card.w - 2.0,
-        (card.h - actions_h).max(0.0),
-    );
-    v.page_area = view;
-    v.page_content = body;
-    let off = v.page_scroll.offset(
-        ui.cx.anim(),
-        "leftovers-result-scroll",
-        v.page_content,
-        view.h,
+        body,
+        actions_h,
+        ("leftovers-result-scroll", "Cleanup receipt"),
     );
     let old = ui.clip(view);
     let x = card.x + 28.0;
@@ -939,84 +982,108 @@ fn result(ui: &mut Ui, l: &LeftoversModel, v: &mut View, area: Rect, queued: boo
         );
     }
     ui.p.restore(old);
+    receipt_bar(ui, "leftovers-result-bar", view, body, off);
+    let by = card.bottom() - 14.0 - BUTTON_H;
+    let (first, second) = list.split_at(split);
+    centred_buttons(ui, card, by - second_row_h, first);
+    if !second.is_empty() {
+        centred_buttons(ui, card, by, second);
+    }
+    if let Some(result) = l.result() {
+        ui.key(id("OpenHistory"), Key::Session(result.session.clone()));
+    }
+}
+
+fn receipt_frame(
+    ui: &mut Ui,
+    v: &mut View,
+    area: Rect,
+    cw: f32,
+    body: f32,
+    actions_h: f32,
+    (scroll_id, label): (&'static str, &str),
+) -> (Rect, Rect, f32) {
+    let need = body + actions_h;
+    let top = area.y + (0.06 * ui.size.1).round().min((area.h - need).max(0.0));
+    let card = Rect::new(
+        (area.cx() - cw / 2.0).round(),
+        top,
+        cw,
+        need.min(area.bottom() - top - 12.0),
+    );
+    ui.card(card);
+    let view = Rect::new(
+        card.x + 1.0,
+        card.y + 1.0,
+        card.w - 2.0,
+        (card.h - actions_h).max(0.0),
+    );
+    v.page_area = view;
+    v.page_content = body;
+    let off = v.page_scroll.offset(ui.cx.anim(), scroll_id, body, view.h);
+    if body > view.h {
+        ui.reg(id("ReceiptBody"), view, Role::ScrollRegion, label, true);
+    }
+    (card, view, off)
+}
+
+fn receipt_bar(ui: &mut Ui, bar_id: &'static str, view: Rect, content: f32, off: f32) {
     ui.scrollbar(
         Pane::Page,
-        "leftovers-result-bar",
+        bar_id,
         Rect::new(view.x, view.y + 2.0, view.w - 3.0, view.h - 4.0),
-        v.page_content,
+        content,
         view.h,
         off,
         false,
     );
-    let mut list = vec![(
-        id("OpenHistory"),
-        "View in History",
-        Style::Standard,
-        Some(glyph::RECENT),
-        true,
-    )];
-    list.push((
-        id("UndoAllButton"),
-        l.undo_text(),
-        Style::Standard,
-        Some(glyph::UNDO),
-        l.can_undo(),
-    ));
-    if l.can_retry_held() {
-        list.push((
-            id("RetryHeldButton"),
-            "Try the held items again",
-            Style::Standard,
-            Some(glyph::RELOAD),
-            true,
-        ));
-    }
-    list.push((id("DoneButton"), "Done", primary, Some(glyph::CHECK), true));
-    // The actions wrap to two rows in a narrow card.
-    let mut total = 0.0;
-    for b in &list {
-        total += ui.button_w(b.1, b.3) + 8.0;
-    }
-    let by = card.bottom() - 14.0 - BUTTON_H;
-    if total - 8.0 <= card.w - 56.0 {
-        centred_buttons(ui, card, by, &list);
-    } else {
-        let (a, b) = list.split_at(2);
-        centred_buttons(ui, card, by - BUTTON_H - 8.0, a);
-        centred_buttons(ui, card, by, b);
-    }
+    ui.ring(id("ReceiptBody"), view.inset(2.0), 5.0);
 }
 
-fn undone(ui: &mut Ui, l: &LeftoversModel, area: Rect, queued: bool) {
+fn undone(ui: &mut Ui, l: &LeftoversModel, v: &mut View, area: Rect, queued: bool) {
     let primary = if queued {
         Style::Standard
     } else {
         Style::Accent
     };
-    let pal = ui.pal;
     let title = l.undo_title_text();
     let detail = l.undo_detail().unwrap_or("");
-    let lw = (area.w - 2.0 * ui.look.margin).min(CENTRE_W) - 56.0;
-    let conflicts = lines_height(ui, lw, l.undo_conflict_lines());
-    let (card, mut y) = centre_card(
+    let cw = (area.w - 2.0 * ui.look.margin).min(CENTRE_W);
+    let w = cw - 56.0;
+    let th =
+        ui.p.paragraph_height(Face::Semibold, 20.0, w, title)
+            .max(26.0);
+    let lh = ui.p.paragraph_height(Face::Ui, 13.0, w, detail);
+    let body =
+        28.0 + 52.0 + 10.0 + th + 10.0 + lh + 10.0 + lines_height(ui, w, l.undo_conflict_lines());
+    let (card, view, off) = receipt_frame(
         ui,
+        v,
         area,
-        glyph::UNDO,
-        id("UndoTitleText"),
-        title,
-        id("UndoDetailText"),
-        detail,
-        conflicts + BUTTON_H,
+        cw,
+        body,
+        BUTTON_H + 28.0,
+        ("leftovers-undo-scroll", "Undo receipt"),
     );
-    let _ = pal;
-    y = card_lines(
+    let old = ui.clip(view);
+    let y = centred_summary(
+        ui,
+        card,
+        card.y + 28.0 - off,
+        glyph::UNDO,
+        (id("UndoTitleText"), title, th),
+        (id("UndoDetailText"), detail, lh),
+    );
+    card_lines(
         ui,
         card.x + 28.0,
         y,
-        lw,
+        w,
         "ConflictText",
         l.undo_conflict_lines(),
     );
+    ui.p.restore(old);
+    receipt_bar(ui, "leftovers-undo-bar", view, body, off);
     let list = [
         (
             id("OpenHistory"),
@@ -1027,7 +1094,10 @@ fn undone(ui: &mut Ui, l: &LeftoversModel, area: Rect, queued: bool) {
         ),
         (id("DoneButton"), "Done", primary, Some(glyph::CHECK), true),
     ];
-    centred_buttons(ui, card, y, &list);
+    centred_buttons(ui, card, card.bottom() - 14.0 - BUTTON_H, &list);
+    if let Some(result) = l.result() {
+        ui.key(id("OpenHistory"), Key::Session(result.session.clone()));
+    }
 }
 
 // ---- the review --------------------------------------------------------------------------------
@@ -1906,21 +1976,55 @@ fn evidence(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         );
         return;
     };
+    let view = r.inset(1.0);
+    v.ev_area = view;
+    const SCROLL: &str = "leftovers-evidence-scroll";
+    let content = ui.measure_scrolled_body(v.ev_scroll, SCROLL, |ui| {
+        evidence_body(ui, m, v, &d, r, view, 0.0)
+    });
+    let off = v.ev_scroll.offset(ui.cx.anim(), SCROLL, content, view.h);
+    let old = ui.clip(view);
+    let first = ui.ctls.len();
+    v.ev_content = evidence_body(ui, m, v, &d, r, view, off);
+    ui.hit_clip = None;
+    ui.p.restore(old);
+    ui.scroll_targets(
+        first,
+        crate::ui::ScrollTarget {
+            pane: Pane::Evidence,
+            view,
+            offset: off,
+            content: v.ev_content,
+        },
+    );
+    ui.scrollbar(
+        Pane::Evidence,
+        "leftovers-evidence-bar",
+        Rect::new(view.x, view.y + 2.0, view.w - 3.0, view.h - 4.0),
+        v.ev_content,
+        view.h,
+        off,
+        false,
+    );
+}
+
+fn evidence_body(
+    ui: &mut Ui,
+    m: &Model,
+    v: &mut View,
+    d: &purge_ui_model::leftovers::DetailPane,
+    r: Rect,
+    view: Rect,
+    off: f32,
+) -> f32 {
+    let l = &m.flow.leftovers;
+    let pal = ui.pal;
+    let x = r.x + 16.0;
+    let w = r.w - 32.0;
     let kind = l
         .selected()
         .and_then(|c| l.item(c))
-        .map(|i| i.kind)
-        .unwrap_or(ItemKind::Unknown);
-    let view = r.inset(1.0);
-    v.ev_area = view;
-    let off = v.ev_scroll.offset(
-        ui.cx.anim(),
-        "leftovers-evidence-scroll",
-        v.ev_content,
-        view.h,
-    );
-    let old = ui.clip(view);
-    let first = ui.ctls.len();
+        .map_or(ItemKind::Unknown, |i| i.kind);
     let top0 = r.y + 14.0;
     let mut y = top0 - off;
     ui.p.text(
@@ -2110,7 +2214,7 @@ fn evidence(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
             c.label = owner.clone();
         }
     }
-    // Actions: Open folder (files), Always keep (unless protected).
+    // Actions wrap within the evidence pane at compact widths.
     let mut ax = x;
     if is_file(kind) {
         let bw = ui.small_button_w("Open folder", Some(glyph::FOLDER_OPEN));
@@ -2124,24 +2228,44 @@ fn evidence(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         );
         ax += bw + 8.0;
     }
-    if d.can_keep {
-        let bw = ui.small_button_w(text::KEEP_ALWAYS, Some(glyph::SHIELD));
+    for (control, label, icon, style) in [
+        (
+            id("CopyPathButton"),
+            "Copy path",
+            glyph::COPY,
+            Style::Standard,
+        ),
+        (
+            id("KeepAlwaysButton"),
+            text::KEEP_ALWAYS,
+            glyph::SHIELD,
+            Style::Subtle,
+        ),
+    ] {
+        if control == id("KeepAlwaysButton") && !d.can_keep {
+            continue;
+        }
+        let bw = ui.small_button_w(label, Some(icon));
         if ax + bw > x + w {
             ax = x;
             y += 26.0 + 8.0;
         }
         ui.button(
-            id("KeepAlwaysButton"),
+            control,
             Rect::new(ax, y, bw, 26.0),
-            text::KEEP_ALWAYS,
-            Style::Subtle,
-            Some(glyph::SHIELD),
+            label,
+            style,
+            Some(icon),
             true,
         );
+        if control == id("CopyPathButton")
+            && let Some((scan, candidate)) = l.scan_identity().zip(l.selected().copied())
+        {
+            ui.key(control, Key::CopyPath(scan, candidate));
+        }
+        ax += bw + 8.0;
     }
-    if is_file(kind) || d.can_keep {
-        y += 26.0 + 12.0;
-    }
+    y += 26.0 + 12.0;
     if let Some(error) = v.keep_error() {
         y += super::keep_error(ui, x, y, w, error);
     }
@@ -2173,25 +2297,5 @@ fn evidence(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         }
         y += super::assist::ask_item(ui, m, v, Rect::new(x, y, w, 0.0), view);
     }
-    ui.hit_clip = None;
-    ui.p.restore(old);
-    v.ev_content = y + off - top0 + 14.0;
-    ui.scroll_targets(
-        first,
-        crate::ui::ScrollTarget {
-            pane: Pane::Evidence,
-            view,
-            offset: off,
-            content: v.ev_content,
-        },
-    );
-    ui.scrollbar(
-        Pane::Evidence,
-        "leftovers-evidence-bar",
-        Rect::new(view.x, view.y + 2.0, view.w - 3.0, view.h - 4.0),
-        v.ev_content,
-        view.h,
-        off,
-        false,
-    );
+    y + off - top0 + 14.0
 }

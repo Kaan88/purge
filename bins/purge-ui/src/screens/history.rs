@@ -66,9 +66,6 @@ pub struct HistState {
     pub layout: Option<Layout>,
     /// The list instead of the timeline.
     pub list: bool,
-    /// The pane's own height as the last frame drew it: the row of items and pane is at least
-    /// that tall, so the pane is never cut (one frame behind a change of its content).
-    pane_h: f32,
 }
 
 impl HistState {
@@ -81,7 +78,6 @@ impl HistState {
             points: Vec::new(),
             layout: None,
             list: false,
-            pane_h: 0.0,
         }
     }
 }
@@ -308,44 +304,52 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         return;
     }
 
-    // The body: one page that scrolls under the header. Its height is the one the last frame
-    // measured, so a change of content settles on the frame after.
+    // Measure in content coordinates before clamping or capturing the entrance frame.
     v.page_area = view;
-    let first = ui.ctls.len();
+    let order = chronological(m);
+    let heading = Rect::new(left, top, w, 0.0);
+    let cards_bottom = ui.measure_body(|ui| history_cards(ui, m, v, heading));
+    let cleanups_height = if v.hist.list {
+        cleanup_list_height(order.len())
+    } else {
+        timeline::HEIGHT + 2.0 * TL_PAD_Y
+    };
+    let row_top = cards_bottom + cleanups_height + 14.0;
+    let row = Rect::new(left, row_top, w, SPLIT_MIN_H);
+    let (_, pane) = split_rects(row);
+    let pane_height = ui.measure_body(|ui| pane_card(ui, m, pane, row_top).0);
+    let split_h = (view.bottom() - 12.0 - row_top)
+        .max(SPLIT_MIN_H)
+        .max(pane_height);
+    v.page_content = row_top + split_h + 12.0 - top;
+    if let Some(session) = &v.history_reveal
+        && page
+            .selected()
+            .is_some_and(|selected| &selected.id == session)
+    {
+        v.page_scroll.jump_to(pane.y - top, v.page_content, view.h);
+        v.history_reveal = None;
+    }
     let off = v
         .page_scroll
         .offset(ui.cx.anim(), "history-page-scroll", v.page_content, view.h);
+    let first = ui.ctls.len();
     let saved = ui.hit_clip.replace(view);
     let old = ui.clip(view);
-    let order = chronological(m);
     sync_points(m, &mut v.hist, &order);
-    let mut tips: Vec<super::Tip> = Vec::new();
-    let mut y = top - off;
-    y = storage(ui, m, left, y, w) + 10.0;
-    y = bars(ui, m, left, y, w);
-    y = toolbar(ui, v, left, y, w) + 10.0;
-    y = if v.hist.list {
-        list_card(ui, m, v, Rect::new(left, y, w, 0.0), &order) + 14.0
+    let mut tips = Vec::new();
+    let cards_bottom = history_cards(ui, m, v, Rect::new(left, top - off, w, 0.0));
+    let cleanups = Rect::new(left, cards_bottom, w, 0.0);
+    if v.hist.list {
+        list_card(ui, m, v, cleanups, &order);
     } else {
-        timeline_card(ui, m, v, Rect::new(left, y, w, 0.0), &mut tips) + 14.0
-    };
-    // The row of items and pane fills what is left of the view, and is never shorter than its
-    // own minimum or than the pane it holds.
-    let room = (view.bottom() - 12.0 - y).max(0.0);
-    let split_h = room.max(SPLIT_MIN_H).max(v.hist.pane_h);
-    let (end, choice) = split(ui, m, v, Rect::new(left, y, w, split_h));
-    y += split_h + 12.0;
+        timeline_card(ui, m, v, cleanups, &mut tips);
+    }
+    let (items_rect, pane_rect) = split_rects(Rect::new(left, row_top - off, w, split_h));
+    items(ui, m, v, items_rect);
+    let (_, choice) = pane_card(ui, m, pane_rect, row_top - off);
     ui.p.restore(old);
     ui.hit_clip = saved;
-    let content_h = (y - split_h + end + 12.0).max(y) - (top - off);
-    if (content_h - v.page_content).abs() > 0.5 {
-        v.page_content = content_h;
-        ui.cx.request_redraw_all();
-    }
-    if (end - v.hist.pane_h).abs() > 0.5 {
-        v.hist.pane_h = end;
-        ui.cx.request_redraw_all();
-    }
     ui.scroll_targets(
         first,
         crate::ui::ScrollTarget {
@@ -366,6 +370,16 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         false,
     );
     super::choose_tip(ui, v, &tips);
+}
+
+fn history_cards(ui: &mut Ui, m: &Model, v: &View, r: Rect) -> f32 {
+    let y = storage(ui, m, r.x, r.y, r.w) + 10.0;
+    let y = bars(ui, m, r.x, y, r.w);
+    toolbar(ui, v, r.x, y, r.w) + 10.0
+}
+
+fn cleanup_list_height(count: usize) -> f32 {
+    12.0 + count as f32 * ROW_H
 }
 
 /// Loading, empty, or the error with Retry: the page's state instead of the list.
@@ -963,7 +977,7 @@ fn list_card(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, order: &[usize]) -> 
     let pal = ui.pal;
     let h = &m.history;
     let page = &h.page;
-    let card = Rect::new(r.x, r.y, r.w, 6.0 + order.len() as f32 * ROW_H + 6.0);
+    let card = Rect::new(r.x, r.y, r.w, cleanup_list_height(order.len()));
     ui.card(card);
     ui.reg(id("Ops"), card, Role::Text, "Cleanups", false);
     let selected = h.selected_at();
@@ -1044,24 +1058,21 @@ fn list_card(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, order: &[usize]) -> 
 // ---- the items and the pane ------------------------------------------------------------------
 
 /// The row of the items card and the "Restore from this point" pane; stacked below 640 DIP.
-/// Returns the height the pane's own content needs, from the row's top.
-fn split(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) -> (f32, Option<Rect>) {
+fn split_rects(r: Rect) -> (Rect, Rect) {
     if r.w < 640.0 {
         let items_r = Rect::new(r.x, r.y, r.w, SPLIT_MIN_H);
-        items(ui, m, v, items_r);
         let pane = Rect::new(
             r.x,
             r.y + SPLIT_MIN_H + 14.0,
             r.w,
             (r.h - SPLIT_MIN_H - 14.0).max(0.0),
         );
-        return pane_card(ui, m, pane, r.y);
+        return (items_r, pane);
     }
     let pane_w = if r.w <= 900.0 { PANE_W_NARROW } else { PANE_W };
     let items_r = Rect::new(r.x, r.y, r.w - pane_w - 14.0, r.h);
     let pane = Rect::new(r.right() - pane_w, r.y, pane_w, r.h);
-    items(ui, m, v, items_r);
-    pane_card(ui, m, pane, r.y)
+    (items_r, pane)
 }
 
 fn kind_glyph(kind: ItemKind) -> &'static str {

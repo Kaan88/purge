@@ -32,10 +32,10 @@ own and the section here gets the revision that closed it.
 | TK-22 | Timeline strip | History, Timeline (plan step 5) | **Taken at `8c864dc`** (toolkit PR #245). Column snapping taken at `34a3da2` (PR #272) and finalized at `53e4009` (PRs #279, #284 and #286) |
 | TK-23 | A search field with grouped results and actions per result | The title-bar search (plan step 6); the command palette merges into it | **Closed at `1992c25`** (TK-23 and its looks TK-23b): the title row's search is `search::Search` with `FramedField::with_round_ends` / `with_trailing_room`, `with_caps_headings` and a `Footer::shaded`; the command palette is gone (`bins/purge-ui/src/search_bar.rs`, `app/search.rs`). What it left open is under "Follow-ups at `1992c25`" (TK-23c to TK-23h) |
 | TK-25 | A fixed Information fill (an opt-out of the accent's tint) | Information chips, Info bars and notices on every page (DESIGN_1_0 "Tokens") | **Closed at `16a1a69`** (toolkit PR #240), taken at the pin `26d957a`: every Info bar is `InfoBar::info_fill(InfoFill::Fixed)`, Purge's Information chips and notices `severity_colors_with(.., InfoFill::Fixed)` |
-| TK-26 | Wipe a secret field's released text | Assistant service editor (plan step 7) | **Open at `1992c25`** |
-| TK-27 | Windowed layout of a single long line in `LongText` | Exact assistant and outside-client request previews | **Open at `1992c25`** |
-| TK-28 | A clipped input area for bounded multiline prompts | Inline Program and Leftovers composers | **Open at `1992c25`** |
-| TK-29 | Group headings in a hosted searchable combo | Assistant provider picker | **Open at `1992c25`**. Model selection uses the existing flat `ComboBox` |
+| TK-26 | Wipe a secret field's released text | Assistant service editor (plan step 7) | **Taken at `729ff3d`** (#294). The editor sets secret mode before entering a key. |
+| TK-27 | Windowed layout of a single long line in `LongText` | Exact assistant and outside-client request previews | **Taken at `729ff3d`** (#295). At `c75980851` (#301), layout corrections preserve the preview's scroll glide. |
+| TK-28 | A clipped input area for bounded multiline prompts | Inline Programs and Leftovers composers | **Taken at `c75980851`** (#297). The composers use `TextArea` with the pane's input clip. |
+| TK-29 | Group headings in a hosted searchable combo | Assistant model dropdown and provider picker | **Partly taken at `c75980851`** (#298). The model dropdown uses named headings. Grouped accessibility for the provider picker is open. |
 
 ### Follow-ups at `56dbab1`
 
@@ -1083,39 +1083,47 @@ notice. At `53e4009`, History's Available and Quarantine's Restorable adopt the 
 
 ## TK-26: Wipe a secret field's released text
 
-For the Assistant service editor. State: **Open at `1992c25`**.
-
-`TextField::set_secret` masks the value, suppresses export and skips undo history.
-`TextField::clear` resets its String's length, so cleared bytes can remain in the
-allocation. Deletion, replacing a selection and dropping the field have the same gap.
-
-Wipe released bytes inside the toolkit's secret field on replace, delete, clear and
-drop. Include any transient edit buffer containing the value. Preserve IME masking,
-paste, pointer selection and ordinary field behaviour. Purge uses the existing masked
-field and clears it when the editor closes or leaves Settings. Credential Manager is
-the only persistent store for the key.
+The Assistant service editor enables `TextField::set_secret(true)` before entering a key.
+Since `729ff3d` (#294) the toolkit wipes released secret bytes on replace, delete, clear
+and drop. Purge clears the field when the editor closes or leaves Settings. Credential Manager
+is the only persistent store for the key.
 
 ## TK-27: Layout a long line in `LongText` without inserting breaks
 
-Exact request JSON can be one line up to the request size cap. LongText windows by paragraph
-at this pin. A paragraph that covers the entire request still needs to be shaped as a unit.
-Support bounded shaping for a long wrapping line. Keep source byte offsets for display,
-keyboard selection and copy. Purge currently inserts display-only breaks at 4096 bytes.
-The payload, Clipboard action and accessible body retain the original bytes.
+Exact request JSON can be one line up to the request size cap. Since `729ff3d` (#295), Purge gives
+the original text to `SelectableText::with_windowed_wrap` and `LongText`. The Clipboard action and
+accessible body retain the original bytes. At `c75980851` (#301), the preview uses
+`SmoothScroll::shift_by` for LongText's layout correction, so a wheel glide continues through
+remeasurement. A scrollbar thumb drag or keyboard jump still takes effect immediately.
 
 ## TK-28: Separate the text area's bounds from its visible hit region
 
-`textarea::TextArea` at the pin already edits bounded multiline text with IME, menu, selection
-and keyboard routing. An inline prompt sits in a scrolled pane and can be partially visible.
-`Area` uses one rectangle for both content layout and host hit testing. Add a clipped hit region
-like `textfield::FieldArea` while keeping the full layout rectangle. Preserve drag and edge
-scroll when a held press leaves the visible portion. The inline composers retain their
-single-line fields until they can use that input contract.
+At `c75980851` (#297), the Programs and Leftovers composers and the item question use
+`textarea::TextArea` with `Area::with_hit_clip`. The editor keeps its full layout and
+limits fresh pointer hits to the visible portion of the pane. The toolkit handles held
+selection, edge scrolling, and the edit menu. Enter reviews the request and Shift+Enter
+inserts a line break.
 
 ## TK-29: Add group headings to the hosted searchable combo
 
-`combo::ComboBox` at the pin already supplies the searchable model ID field, including whole
-field input and accessible options. Its suggestions form a flat list. `palette::Palette`
-supports named groups in its own modal layout. Add optional named groups to the hosted combo
-or a hosted choose-only variant so the provider picker can use the same field and menu routing
-with pinned group headings, skip-heading keyboard movement and grouped accessibility nodes.
+At `c75980851` (#298), the editable model dropdown uses **Discovered models** for HTTP
+catalogues and **Suggested models** for CLI catalogues. The headings stay visible while
+scrolling their options. Keyboard movement skips the headings and users can type a model ID.
+
+The choose-only provider picker keeps its existing group headings and controls. Grouped
+accessibility is still open because the toolkit exposes combo suggestions in a flat list.
+
+## TK-30: Return the hosted combo's drawn caret rectangle
+
+Purge reports the IME caret for every editable field so the candidate window sits at the
+text. `TextField::draw_highlighted` returns the caret, but the hosted searchable combo's
+draw does not, so the Assistant model field measures it with a second clipped draw each
+frame (`bins/purge-ui/src/screens/assist/services.rs`, marked as a workaround; PR #24).
+Wanted: the combo's normal draw returns the caret rectangle in logical client coordinates,
+like `draw_highlighted`, so Purge can drop the second draw.
+
+## TK-31: A coalesced work wake that lets input and paint run between slices
+
+Purge's link pump (`bins/purge-ui/src/link.rs`, PR #28) now handles a bounded slice of client events per call and asks for a continuation when work remains. Each wake goes through the host proxy as a posted message to winit's helper window (`host.rs` proxy send, winit `PostMessageW(USER_EVENT_MSG_ID)`), and winit's `PeekMessageW(PM_REMOVE)` loop returns posted messages ahead of hardware input and `WM_PAINT`; the host presents on `RedrawRequested` after `about_to_wait`. A sustained burst of wakes therefore still delays keyboard, pointer and the first updated frame until it drains (gpt-6.2-astra review of PR #28, 2026-12-11).
+
+Wanted: an opt-in coalesced work notification. The first producer wakes a sleeping host; while work remains the notification stays pending across slices (producers and continuations don't post more); after each slice the host lets winit dispatch pending input and presents a dirty frame, then resumes from a host-scheduled turn (a timer path when no frame is due or the window is hidden). Clearing and rechecking the pending state must be atomic with respect to producers. Immediately reposting one outstanding message after each slice is not enough: it still outranks input and paint.

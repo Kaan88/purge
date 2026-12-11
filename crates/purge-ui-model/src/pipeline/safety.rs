@@ -60,9 +60,9 @@ pub const TITLE: &str = "Safety net";
 /// Quarantine first.
 pub const QUARANTINE_FIRST: &str = "Leftovers go to quarantine first";
 
-/// The way back, for `days` days.
+/// The way back while files are held, and when they become eligible for deletion.
 pub fn put_back(days: u32) -> String {
-    format!("Put items back from History for {days} days")
+    format!("Put back held files from History; eligible for deletion after {days} days")
 }
 
 /// The days quarantined files can be put back (the vault's retention for files).
@@ -152,7 +152,7 @@ mod tests {
             [
                 "Planned: Restore point before high-risk changes",
                 "In place: Leftovers go to quarantine first",
-                "In place: Put items back from History for 30 days",
+                "In place: Put back held files from History; eligible for deletion after 30 days",
             ]
         );
         assert!(before.iter().all(|r| r.state != SafetyState::Done));

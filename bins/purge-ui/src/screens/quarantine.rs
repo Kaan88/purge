@@ -545,6 +545,10 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     let pal = ui.pal;
     let q = &m.quarantine;
     let page = &q.page;
+    if v.storage_session != q.selected {
+        v.storage_session.clone_from(&q.selected);
+        v.page_scroll = Default::default();
+    }
     ui.card(r);
     ui.reg(
         id("ItemsPanel"),
@@ -726,6 +730,7 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         y + (24.0 - LINK_H) / 2.0,
         "Details in History & undo",
     );
+    ui.key(id("VDetails"), Key::Session(b.id.clone()));
     y += 30.0;
 
     if !listed {

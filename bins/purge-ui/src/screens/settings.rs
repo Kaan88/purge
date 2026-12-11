@@ -63,10 +63,10 @@ enum Control {
     /// M4-SETTINGS: a switch, and its position.
     Switch(Id, bool),
     /// A switch the user cannot turn: what it says is a fact of this version.
-    Locked(Id, bool),
+    Locked(Id),
     Button(Id, &'static str),
     /// Lines of text under the title instead of a control.
-    Facts(&'static [&'static str]),
+    Facts(&'static str, &'static [&'static str]),
     /// The accent presets' swatches.
     Swatches,
 }
@@ -126,7 +126,7 @@ pub fn caption_id(n: usize) -> Id {
 const TICKS: &[&str] = &[
     "After an uninstall, Purge ticks only leftovers it rates Safe. Likely items and weak matches wait for your own tick, and Protected items can never be ticked.",
     "When the uninstaller failed or Purge could not check that the program is gone, the scan is a forced one and nothing is ticked.",
-    "You see the whole list and confirm it in Purge's security prompt before anything moves. Everything moved can be put back from History.",
+    "You see the whole list and confirm it in Purge's security prompt before anything moves. History shows which items you can still put back.",
 ];
 
 /// The three Appearance rows (DESIGN_1_0, Settings → Appearance; the mockup's words).
@@ -181,8 +181,13 @@ fn privacy_rows() -> Vec<Row> {
         },
         Row {
             title: "Purge sends no telemetry",
-            detail: "You review each assistant request before sending.".into(),
-            control: Control::Facts(&[]),
+            detail: String::new(),
+            control: Control::Facts(
+                "PrivacyFact",
+                &[
+                    "You review built-in requests before sending. Outside clients need your permission to read each scan. After that, the client controls onward sharing.",
+                ],
+            ),
         },
     ]
 }
@@ -196,11 +201,12 @@ fn control_room(ui: &mut Ui, row: &Row, w: f32) -> f32 {
 fn control_w(ui: &mut Ui, row: &Row, w: f32) -> f32 {
     match &row.control {
         Control::Dropdown(_) => DD_W.min(w * 0.4),
-        Control::Locked(..) | Control::Switch(..) => TOGGLE_W,
+        Control::Locked(..) => ui.p.measure(Face::Ui, 13.0, "Always required"),
+        Control::Switch(..) => TOGGLE_W,
         Control::Button(_, label) => ui.button_w(label, None),
         Control::Segments(_, labels, _) => segments::switch_width(ui.p, labels).min(w * 0.55),
         Control::Swatches => swatches_w(),
-        Control::Facts(_) => 0.0,
+        Control::Facts(..) => 0.0,
     }
 }
 
@@ -212,7 +218,7 @@ fn swatches_w() -> f32 {
 /// The height of a row: a fact row is as tall as its paragraphs, and a detail too long for one
 /// line wraps.
 fn row_h(ui: &mut Ui, row: &Row, w: f32) -> f32 {
-    if let Control::Facts(lines) = &row.control {
+    if let Control::Facts(_, lines) = &row.control {
         let tw = w - 36.0;
         let body: f32 = lines
             .iter()
@@ -383,7 +389,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         content.y + super::HEAD_CY,
         m.page.title(),
         id("SubtitleText"),
-        "Changes apply at once and are kept for next time",
+        "Preferences save as you change them. Save service edits in the editor.",
         room,
     );
     let top = content.y + super::BODY_TOP;
@@ -621,7 +627,15 @@ fn draw_part(
             }
         }
         Part::Assistant => {
-            if seen(card) {
+            v.script_assistant_card = card;
+            // Keep declaring the focused editor when its whole card is scrolled away.
+            let editing = m.assist.editor.is_some()
+                && (ui.focus.is_focused(super::assist::MODEL)
+                    || v.assist
+                        .edits
+                        .iter()
+                        .any(|edit| ui.focus.is_focused(edit.id)));
+            if seen(card) || editing {
                 super::assist::settings(ui, m, v, card, view);
             }
         }
@@ -853,8 +867,8 @@ fn uninstalling_rows(m: &Model) -> Vec<Row> {
     let mut rows = vec![
         row(
             "Ask before every uninstall",
-            "Always on: nothing reaches the uninstaller without the confirmation.",
-            Control::Locked(id("ConfirmEach"), true),
+            "Nothing reaches the uninstaller without the confirmation.",
+            Control::Locked(id("ConfirmEach")),
         ),
         row(
             "Prefer quiet uninstall",
@@ -892,7 +906,11 @@ fn uninstalling_rows(m: &Model) -> Vec<Row> {
             Control::Switch(id("PrefOtherProfilesSwitch"), p.other_profiles),
         ));
     }
-    rows.push(row("What Purge ticks for you", "", Control::Facts(TICKS)));
+    rows.push(row(
+        "What Purge ticks for you",
+        "",
+        Control::Facts("TickRule", TICKS),
+    ));
     rows
 }
 
@@ -1071,7 +1089,7 @@ fn setting(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, row: &Row) {
     let pal = ui.pal;
     let x = r.x + 18.0;
     let visible = ui.visible(r);
-    if let Control::Facts(lines) = &row.control {
+    if let Control::Facts(name, lines) = &row.control {
         let tw = r.w - 36.0;
         if visible {
             ui.p.text(Face::Ui, 14.0, x, r.y + 22.0, row.title, pal.text, tw);
@@ -1084,7 +1102,7 @@ fn setting(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, row: &Row) {
                 ui.p.paragraph_height(Face::Ui, 13.0, tw, line)
             };
             let at = Rect::new(x, y, tw, h);
-            ui.reg(Id("TickRule", i as u32 + 1), at, Role::Text, line, false);
+            ui.reg(Id(name, i as u32 + 1), at, Role::Text, line, false);
             y += h + 8.0;
         }
         return;
@@ -1112,9 +1130,25 @@ fn setting(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, row: &Row) {
                 _ => &v.dds.pref_restore,
             };
             ui.dropdown(*did, field, dd, row.title);
+            ui.describe(&row.detail);
         }
-        Control::Switch(sid, on) | Control::Locked(sid, on) => {
+        Control::Switch(sid, on) => {
             ui.switch(*sid, cx, r.cy(), *on, row.title);
+            ui.describe(&row.detail);
+        }
+        Control::Locked(sid) => {
+            let value = "Always required";
+            if visible {
+                draw_locked_value(ui.p, r, cx, pal.muted);
+            }
+            ui.reg(
+                *sid,
+                r,
+                Role::Text,
+                &format!("{}: {value}", row.title),
+                false,
+            );
+            ui.describe(&row.detail);
         }
         Control::Button(bid, label) => {
             let b = Rect::new(cx, r.cy() - BUTTON_H / 2.0, control_w, BUTTON_H);
@@ -1128,7 +1162,68 @@ fn setting(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, row: &Row) {
             let field = Rect::new(cx, r.cy() - SWATCH / 2.0, control_w, SWATCH);
             swatches(ui, m, v, field);
         }
-        Control::Facts(_) => {}
+        Control::Facts(..) => {}
+    }
+}
+
+/// Draw the reserved static value without losing a fractional pixel to row-width arithmetic.
+fn draw_locked_value(
+    p: &mut mdshared_ui::gfx::Painter<'_>,
+    r: Rect,
+    x: f32,
+    colour: mdshared_ui::gfx::Rgb,
+) {
+    let value = "Always required";
+    let width = p.measure(Face::Ui, 13.0, value);
+    p.text(Face::Ui, 13.0, x, r.cy(), value, colour, width);
+}
+
+#[cfg(test)]
+mod locked_value_tests {
+    use super::*;
+    use mdshared_text::Bitmap;
+    use mdshared_ui::gfx::{Gfx, Painter};
+
+    #[test]
+    fn fractional_widths_draw_the_complete_value() {
+        let mut gfx = Gfx::new();
+        for scale in [1.25, 1.5, 1.3333] {
+            let mut measured_bitmap = Bitmap::new(1000, 100);
+            let mut probe = Painter::new(&mut measured_bitmap, &mut gfx, scale);
+            let width = probe.measure(Face::Ui, 13.0, "Always required");
+            assert!(width > 0.0, "measurement at {scale}: {width}");
+            assert_ne!(
+                probe.elide(Face::Ui, 13.0, "Always required", width.next_down()),
+                "Always required"
+            );
+            let row_width = 487.371;
+            let r = Rect::new(0.0, 0.0, row_width, 40.0);
+            let mut actual = Bitmap::new(1000, 100);
+            let mut expected = Bitmap::new(1000, 100);
+            draw_locked_value(
+                &mut Painter::new(&mut actual, &mut gfx, scale),
+                r,
+                10.0,
+                [255, 255, 255],
+            );
+            Painter::new(&mut expected, &mut gfx, scale).text(
+                Face::Ui,
+                13.0,
+                10.0,
+                r.cy(),
+                "Always required",
+                [255, 255, 255],
+                f32::INFINITY,
+            );
+            assert!(
+                actual.pixels.iter().any(|p| *p != 0),
+                "the value must draw visible pixels"
+            );
+            assert_eq!(
+                actual.pixels, expected.pixels,
+                "value was elided at scale {scale} and width {row_width}"
+            );
+        }
     }
 }
 

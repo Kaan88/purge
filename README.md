@@ -1,8 +1,10 @@
 # Purge
 
-Purge is a Windows uninstaller and leftover cleaner. It runs an app's own uninstaller, then finds what the
-app left behind by proving ownership from what the app registered *before* it was removed, and moves the
-leftovers to a quarantine it can undo. Nothing is deleted outright, and only the user approves a removal.
+Purge is a Windows uninstaller and leftover cleaner. For a standard uninstall, the program's own uninstaller runs first. Afterwards,
+review leftovers before approving their move to quarantine. Put back restores items still in quarantine and
+available backups; it does not reinstall the program or recover permanently deleted files. Permanent deletion
+after quarantine or from Quarantine requires separate approval and cannot be undone.
+Purge uses evidence of what the program registered before removal to identify its leftovers.
 
 The engine plan is in `docs/ENGINE_PLAN.md`. The product UI runs from `bins/purge-ui`.
 

@@ -13,6 +13,7 @@ use purge_assist::{
 };
 use purge_model::agent::{ProbeVerdict, plain_text};
 use purge_rpc::methods::{CandidateRow, CandidatesParams, PageLimit};
+use purge_ui_model::assist::settings::ServiceSettingsIdentity;
 use purge_ui_model::assist::{
     AssistPane, AssistRequest, AssistSettings, Card, Endpoint, EndpointId, FailReason, PaneState,
     ProviderKind, Reach, Ready, Task, text,
@@ -54,7 +55,10 @@ pub enum Dialog {
         generation: u64,
     },
     Outbox,
-    Answer(usize),
+    Answer {
+        index: usize,
+        scan: Option<(ScanId, u64)>,
+    },
     ClearOutbox,
     ResetSettings(crate::prefs::ResetTarget, Opened),
     Shutdown(Opened),
@@ -166,11 +170,20 @@ impl Dialog {
     }
 }
 
+enum ServiceTarget {
+    New,
+    Saved(ServiceSettingsIdentity),
+    Removed,
+}
+
 pub struct ServiceEditor {
-    pub settings: AssistSettings,
-    pub id: EndpointId,
-    pub remove_key: bool,
+    pub original: Endpoint,
+    target: ServiceTarget,
+    pub conflicted: bool,
     pub destination: String,
+    remove_key: Option<Endpoint>,
+    removal_reset: bool,
+    key_needs_reentry: bool,
 }
 
 pub type DraftKey = (EndpointId, Secret);
@@ -210,10 +223,118 @@ pub enum ServiceSaveError {
 }
 
 impl ServiceEditor {
-    pub fn endpoint(&self) -> &Endpoint {
-        self.settings
-            .endpoint(self.id)
-            .expect("the draft has an endpoint")
+    pub fn new(original: Endpoint, identity: Option<ServiceSettingsIdentity>) -> Self {
+        Self {
+            destination: original.consent_key(),
+            original,
+            target: identity.map_or(ServiceTarget::New, ServiceTarget::Saved),
+            conflicted: false,
+            remove_key: None,
+            removal_reset: false,
+            key_needs_reentry: false,
+        }
+    }
+
+    pub fn stored_endpoint<'a>(&self, settings: &'a AssistSettings) -> Option<&'a Endpoint> {
+        let ServiceTarget::Saved(identity) = &self.target else {
+            return None;
+        };
+        if !settings.continues_service_history(identity) {
+            return None;
+        }
+        settings.endpoint(self.original.id).filter(|endpoint| {
+            endpoint.kind == self.original.kind && endpoint.preset == self.original.preset
+        })
+    }
+
+    fn rebase(&mut self, settings: &AssistSettings) {
+        let stored = self.stored_endpoint(settings);
+        if matches!(self.target, ServiceTarget::Saved(_)) {
+            self.target = if stored.is_some() {
+                ServiceTarget::Saved(settings.service_identity())
+            } else {
+                ServiceTarget::Removed
+            };
+        }
+        if self.remove_key.as_ref().is_some_and(|selected| {
+            !stored.is_some_and(|saved| {
+                saved.has_key
+                    && saved.consent_key() == selected.consent_key()
+                    && saved.credential_id == selected.credential_id
+                    && saved.key_generation == selected.key_generation
+            })
+        }) {
+            self.remove_key = None;
+            self.removal_reset = true;
+        }
+        self.conflicted = true;
+    }
+
+    pub fn removes_key(&self) -> bool {
+        self.remove_key.is_some()
+    }
+
+    pub fn toggle_key_removal(&mut self, settings: &AssistSettings) {
+        if self.remove_key.take().is_none() {
+            self.remove_key = self
+                .stored_endpoint(settings)
+                .filter(|e| e.has_key && e.consent_key() == self.destination)
+                .cloned();
+        }
+        self.removal_reset = false;
+        self.key_needs_reentry = false;
+    }
+
+    pub fn cancel_key_removal(&mut self) {
+        self.remove_key = None;
+        self.removal_reset = false;
+    }
+
+    pub fn key_removal_notice(&self, settings: &AssistSettings) -> Option<&'static str> {
+        self.removal_reset.then(|| {
+            if self.stored_endpoint(settings).is_some_and(|e| {
+                e.has_key && e.credential_id.is_some() && e.consent_key() == self.destination
+            }) {
+                text::DRAFT_KEY_REMOVAL_RESET
+            } else {
+                text::DRAFT_KEY_REMOVAL_NOT_APPLIED
+            }
+        })
+    }
+
+    pub fn key_cleared(&mut self) {
+        self.key_needs_reentry = true;
+    }
+
+    pub fn key_entered(&mut self) {
+        self.key_needs_reentry = false;
+        self.cancel_key_removal();
+    }
+
+    pub fn conflict_notice(&self) -> Option<&'static str> {
+        self.conflicted.then_some({
+            if matches!(self.target, ServiceTarget::Removed) {
+                text::DRAFT_SERVICE_REMOVED
+            } else {
+                text::DRAFT_SETTINGS_CHANGED
+            }
+        })
+    }
+
+    pub fn conflict_action(&self) -> Option<&'static str> {
+        self.conflicted.then(|| {
+            if matches!(self.target, ServiceTarget::Removed) {
+                "Save as new"
+            } else if self.original.kind == ProviderKind::Anthropic && self.removes_key() {
+                "Save changes"
+            } else {
+                "Reapply and use"
+            }
+        })
+    }
+
+    pub fn key_notice(&self) -> Option<&'static str> {
+        self.key_needs_reentry.then_some(text::DRAFT_KEY_REENTER)
     }
 }
 
@@ -488,15 +609,27 @@ impl AssistantUi {
         )));
     }
 
-    fn accept_disk_settings(&mut self, settings: &AssistSettings) {
+    pub(crate) fn accept_disk_settings(&mut self, settings: &AssistSettings) {
+        if self.settings.same_revision(settings) {
+            self.clear_settings_failure();
+        } else {
+            self.service_settings_changed(settings.clone());
+        }
+    }
+
+    pub(crate) fn service_settings_changed(&mut self, settings: AssistSettings) {
+        self.settings = settings;
         self.clear_settings_failure();
-        if !self.settings.same_revision(settings) {
-            self.settings = settings.clone();
-            self.settings_reloaded = true;
-            self.editor = None;
-            self.pending_settings = None;
+        self.settings_reloaded = true;
+        self.pending_settings = None;
+        if !self.shutdown_prompt() {
             self.dialog = None;
-            self.editor_generation = self.editor_generation.wrapping_add(1);
+        }
+        self.editor_generation = self.editor_generation.wrapping_add(1);
+        if let Some(editor) = &mut self.editor {
+            editor.rebase(&self.settings);
+            self.message = None;
+        } else {
             self.message = Some(text::SETTINGS_CHANGED_ELSEWHERE.into());
         }
     }
@@ -731,6 +864,7 @@ struct Flight {
 
 pub(super) struct Work {
     scan: Option<(ScanId, u64)>,
+    scan_generation: Option<u64>,
     broker: Option<(CallId, BrokerWork)>,
     rows: Vec<CandidateRow>,
     draft: Option<Draft>,
@@ -769,6 +903,7 @@ impl Work {
         let (tx, rx) = channel();
         Self {
             scan: None,
+            scan_generation: None,
             broker: None,
             rows: Vec::new(),
             draft: None,
@@ -958,10 +1093,12 @@ impl Link {
             .zip(self.broker.session(Owner::Leftovers))
             .filter(|_| leftovers.phase() == LeftoversPhase::Review)
             .map(|(scan, broker)| (scan.scan_id, broker.session()));
+        let generation = leftovers.scan_generation();
         let a = &mut model.assist;
         let mut changed = false;
-        if self.assist.scan != scan {
+        if self.assist.scan != scan || self.assist.scan_generation != generation {
             self.assist.scan = scan;
+            self.assist.scan_generation = generation;
             self.assist.broker = None;
             self.assist.queued_probes = None;
             self.assist.outside.reset(a);
@@ -987,7 +1124,10 @@ impl Link {
             a.results.clear();
             a.active_request = None;
             a.evidence_return = None;
-            if matches!(a.dialog, Some(Dialog::Preview { .. })) {
+            if matches!(
+                a.dialog,
+                Some(Dialog::Preview { .. } | Dialog::Answer { .. })
+            ) {
                 a.dialog = None;
             }
             a.pane = AssistPane::new();
@@ -1432,6 +1572,7 @@ impl Link {
                 .zip(self.broker.session(Owner::Leftovers))
                 .is_some_and(|(scan, broker)| {
                     self.assist.scan == Some((scan.scan_id, broker.session()))
+                        && self.assist.scan_generation == model.flow.leftovers.scan_generation()
                 });
         if !current {
             return None;
@@ -1776,6 +1917,81 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_closes_when_the_same_scan_id_is_loaded_again() {
+        use purge_client::Sink;
+        use purge_model::ScanMode;
+
+        let (tx, _rx) = channel();
+        let sample = Arc::new(crate::sample_broker::SampleBroker::new(
+            Sink::new(tx, Arc::new(|| {})),
+            HashMap::new(),
+            Default::default(),
+        ));
+        let mut link = Link::new(|| {});
+        link.broker.adopt(Owner::Leftovers, sample);
+        let mut model = Model::new(
+            crate::prefs::Prefs::default(),
+            crate::model::tests::sample_programs(),
+            true,
+        );
+        let scan_id = ScanId::from_bits(42);
+        let load_scan = |model: &mut Model| {
+            model
+                .flow
+                .leftovers
+                .show_scan(scan_id, ScanMode::Forced, "Sample", None);
+            model
+                .flow
+                .leftovers
+                .on_candidates(Ok(purge_rpc::methods::CandidatesPage {
+                    total: 0,
+                    offset: 0,
+                    items: Vec::new(),
+                }));
+        };
+        load_scan(&mut model);
+        link.assist_pump(&mut model);
+        let scan = link.assist.scan.expect("the link adopted the first scan");
+        let first = model.flow.leftovers.scan_identity().unwrap();
+        model.assist.dialog = Some(Dialog::Answer {
+            index: 0,
+            scan: Some(first),
+        });
+        link.assist_pump(&mut model);
+        assert!(matches!(model.assist.dialog, Some(Dialog::Answer { .. })));
+
+        load_scan(&mut model);
+        let next = model.flow.leftovers.scan_identity().unwrap();
+        assert_eq!(first.0, next.0);
+        assert_ne!(first.1, next.1);
+        link.assist_pump(&mut model);
+
+        assert_eq!(
+            link.assist.scan,
+            Some(scan),
+            "the ScanId and broker session were reused"
+        );
+        assert!(
+            model.assist.dialog.is_none(),
+            "the old answer remained open"
+        );
+    }
+
+    #[test]
+    fn a_service_save_conflict_preserves_the_shutdown_prompt() {
+        let mut a = AssistantUi::new(true);
+        a.dialog = Some(Dialog::Shutdown(Default::default()));
+        a.pending_settings = Some((a.settings.clone(), None));
+        let mut latest = a.settings.clone();
+        latest.advance_revision();
+
+        a.service_settings_changed(latest);
+
+        assert!(a.shutdown_prompt());
+        assert!(a.pending_settings.is_none());
+    }
 
     #[test]
     fn a_failed_dispatch_refreshes_the_window_and_allows_a_fresh_preview() {

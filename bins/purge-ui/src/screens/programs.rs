@@ -16,7 +16,7 @@ use mdshared_ui::controls::display::{
 };
 use mdshared_ui::expander;
 use mdshared_ui::focus::draw_ring;
-use mdshared_ui::gfx::{Face, Rect, Rgb, mix, rgb};
+use mdshared_ui::gfx::{Face, Rect, Rgb, Wrap, mix, rgb};
 use mdshared_ui::glyph;
 use mdshared_ui::infobar::{InfoBar, InfoFill, Severity};
 use mdshared_ui::picture::Picture;
@@ -154,12 +154,14 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     let mut tips = Vec::new();
     if v.footprint {
         v.list.area = Rect::default();
+        v.list.painted.clear();
         tips = super::footprint::draw(ui, m, v, list);
     } else {
         v.tiles.clear();
         v.tiles_labelled.clear();
         program_list(ui, m, v, list, fit);
     }
+    v.painted_details = None;
     if let Some(pane) = pane {
         details(ui, m, v, pane);
     } else {
@@ -516,7 +518,8 @@ fn toolbar(ui: &mut Ui, m: &Model, v: &mut View, left: f32, right: f32, y: f32, 
 /// The filter field: 32 high, radius 4, the search glyph, no shortcut.
 fn search_box(ui: &mut Ui, v: &mut View, r: Rect) {
     let pal = ui.pal;
-    let focused = ui.focus.is_focused(SEARCH) && ui.cx.focused();
+    let focused =
+        ui.focus.is_focused(SEARCH) && (ui.cx.focused() || v.script_search_window_focused);
     ui.reg(
         SEARCH,
         r,
@@ -547,18 +550,20 @@ fn search_box(ui: &mut Ui, v: &mut View, r: Rect) {
             scale: ui.p.scale,
         },
     ));
-    v.search.draw_blinking(
+    let caret_on = v
+        .search
+        .blink_caret(ui.cx.anim(), "search-caret", v.blink, focused);
+    v.search_ime_caret = Some(v.search.draw_highlighted(
         ui.p,
-        ui.cx.anim(),
-        "search-caret",
-        v.blink,
         area,
         Face::Ui,
         13.0,
         &colors,
+        mdshared_ui::tokens::highlight_pair(&pal, ui.hc),
         "Filter this list",
         focused,
-    );
+        caret_on,
+    ));
     ui.ring(SEARCH, r, 4.0);
 }
 
@@ -695,7 +700,11 @@ fn program_list(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, fit: Fit) {
     let empty_h = if count == 0 { 220.0 } else { 0.0 };
     v.list.area = view;
     v.list.row_h = ROW_H;
-    v.list.count = count;
+    let shown = pr.rows.iter().map(|&i| &pr.all[i].id);
+    if v.list.painted.iter().ne(shown.clone()) {
+        v.list.painted.clear();
+        v.list.painted.extend(shown.cloned());
+    }
     v.list.lead = lead;
     if let Some(id) = v.reveal_program.take()
         && let Some(row) = pr.row_of(&id)
@@ -742,10 +751,16 @@ fn program_list(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, fit: Fit) {
         empty_state(ui, m, x, y, w);
     }
     let list_ring = ui.ringed(LIST);
+    v.list.painted_cursor = pr
+        .sel()
+        .cursor()
+        .and_then(|i| v.list.painted.get(i))
+        .cloned();
+    v.list.painted_inventory = pr.page.inventory_generation();
     for i in v.list.visible() {
         let row = Rect::new(x, y + i as f32 * ROW_H, w, ROW_H);
         program_row(ui, m, v, row, i);
-        if list_ring && pr.sel.cursor() == Some(i) {
+        if list_ring && pr.sel().cursor() == Some(i) {
             draw_ring(ui.p, &pal, row.inset(1.0), 5.0);
         }
     }
@@ -795,7 +810,7 @@ fn list_header(ui: &mut Ui, m: &Model, v: &View, header: Rect) {
     let cell = |k: usize| v.table.cell(header, k);
     // The tri-state tick of the rows the list shows.
     let shown = pr.rows.len();
-    let on = pr.sel.len().min(shown);
+    let on = pr.sel().len().min(shown);
     let state = tick_state(on, shown);
     let c0 = cell(0);
     let checked = match state {
@@ -1096,7 +1111,7 @@ fn program_row(ui: &mut Ui, m: &Model, v: &View, row: Rect, i: usize) {
         return;
     };
     let g = &pr.all[at];
-    let ticked = pr.sel.contains(i);
+    let ticked = pr.sel().contains(i);
     let inspected = pr.current() == Some(at);
     let hot = v.list.hot == Some(i) && !v.list.bar_held;
     if inspected {
@@ -1292,58 +1307,49 @@ pub fn name_tile(ui: &mut Ui, r: Rect, name: &str, publisher: &str) {
 
 // ---- the details pane ------------------------------------------------------------------------
 
-/// Breaks a path or a command after a backslash or a space, so that no line is wider than `max`.
-pub fn wrap_path(ui: &mut Ui, size: f32, text: &str, max: f32) -> Vec<String> {
-    let mut lines = vec![String::new()];
-    for part in text.split_inclusive(['\\', ' ']) {
-        let line = lines.last().cloned().unwrap_or_default();
-        if !line.is_empty() && ui.p.measure(Face::Mono, size, &format!("{line}{part}")) > max {
-            lines.push(String::new());
-        }
-        if let Some(last) = lines.last_mut() {
-            last.push_str(part);
-        }
-    }
-    lines
-}
-
 fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
-    let pal = ui.pal;
     let pr = &m.programs;
     ui.card(r);
+    let open_scan = super::assist::open_program_scan(m);
+    const SCROLL: &str = "details-scroll";
     let (Some(g), Some(d)) = (pr.current().map(|i| &pr.all[i]), pr.view.details.as_ref()) else {
         ui.reg(id("DetailsCard"), r, Role::Text, "Details", false);
         v.details_area = Rect::default();
-        if let Some(program) = super::assist::open_program_scan(m) {
+        if let Some(program) = open_scan {
             let body = r.inset(1.0);
             let first = ui.ctls.len();
             v.details_area = body;
-            let off =
-                v.details_scroll
-                    .offset(ui.cx.anim(), "details-scroll", v.details_content, body.h);
+            let draw_body = |ui: &mut Ui, v: &mut View, off| {
+                ask_entry(
+                    ui,
+                    m,
+                    v,
+                    program,
+                    true,
+                    Rect::new(body.x + 12.0, body.y + 12.0 - off, body.w - 24.0, 0.0),
+                    body,
+                ) + off
+                    - body.y
+                    + 12.0
+            };
+            let content =
+                ui.measure_scrolled_body(v.details_scroll, SCROLL, |ui| draw_body(ui, v, 0.0));
+            let off = v
+                .details_scroll
+                .offset(ui.cx.anim(), SCROLL, content, body.h);
             let old = ui.clip(body);
-            let y = ask_entry(
-                ui,
-                m,
-                v,
-                program,
-                true,
-                Rect::new(body.x + 12.0, body.y + 12.0 - off, body.w - 24.0, 0.0),
-                body,
-            );
+            v.details_content = draw_body(ui, v, off);
             ui.p.restore(old);
-            v.details_content = (y + off - body.y + 12.0).max(0.0);
-            super::reveal_ringed(
-                ui,
+            reveal_details_focus(ui, v, first, body, off);
+            ui.scroll_targets(
                 first,
-                body,
-                off,
-                &mut v.details_scroll,
-                v.details_content,
+                crate::ui::ScrollTarget {
+                    pane: Pane::Details,
+                    view: body,
+                    offset: off,
+                    content: v.details_content,
+                },
             );
-            for ctl in &mut ui.ctls[first..] {
-                ctl.rect = within(ctl.rect, body);
-            }
             ui.scrollbar(
                 Pane::Details,
                 "details-bar",
@@ -1355,6 +1361,7 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
             );
             return;
         }
+        let pal = ui.pal;
         let cy = r.y + (r.h / 2.0).min(160.0);
         ui.p.icon(glyph::INFO, 20.0, r.cx(), cy - 24.0, pal.faint);
         let t = "Select a program to see what uninstalling it involves.";
@@ -1363,6 +1370,7 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         ui.para(Face::Ui, 13.0, r.x + 24.0, cy, r.w - 48.0, t, pal.muted);
         return;
     };
+    v.painted_details = Some(d.program_id.clone());
     ui.reg(
         id("DetailsCard"),
         r,
@@ -1373,13 +1381,49 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     // The body scrolls on its own (UI_TODO 14), its controls clipped to what shows.
     let body = Rect::new(r.x, r.y + 1.0, r.w, r.h - 2.0);
     v.details_area = body;
+    let content = ui.measure_scrolled_body(v.details_scroll, SCROLL, |ui| {
+        details_body(ui, m, v, (g, d), r, body, 0.0)
+    });
     let off = v
         .details_scroll
-        .offset(ui.cx.anim(), "details-scroll", v.details_content, body.h);
+        .offset(ui.cx.anim(), SCROLL, content, body.h);
     let old = ui.clip(body);
-    // The controls are declared whole, then brought into view when the keyboard is on one cut
-    // off, then clipped to what shows (`reveal_ringed`).
+    // Keep the full rectangles for keyboard reveal and clip pointer hits to the pane.
     let first = ui.ctls.len();
+    v.details_content = details_body(ui, m, v, (g, d), r, body, off);
+    ui.p.restore(old);
+    reveal_details_focus(ui, v, first, body, off);
+    ui.scroll_targets(
+        first,
+        crate::ui::ScrollTarget {
+            pane: Pane::Details,
+            view: body,
+            offset: off,
+            content: v.details_content,
+        },
+    );
+    ui.scrollbar(
+        Pane::Details,
+        "details-bar",
+        Rect::new(r.x, body.y + 4.0, r.w - 3.0, body.h - 8.0),
+        v.details_content,
+        body.h,
+        off,
+        false,
+    );
+}
+
+fn details_body(
+    ui: &mut Ui,
+    m: &Model,
+    v: &mut View,
+    (g, d): (&Program, &purge_ui_model::programs::page::DetailsView),
+    r: Rect,
+    body: Rect,
+    off: f32,
+) -> f32 {
+    let pal = ui.pal;
+    let pr = &m.programs;
     let x = r.x + 16.0;
     let w = r.w - 32.0;
     let top = r.y + 14.0 - off;
@@ -1481,35 +1525,53 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     // The mockup's `.fact`: an 86 label column, then 10 to the value.
     let label_w = 86.0 + 10.0;
     ui.p.text(Face::Ui, 12.5, x, y + 9.0, "Location", pal.muted, 86.0);
-    if d.location_tooltip.is_some() {
+    if d.location_tooltip.is_some() && !d.location.trim().is_empty() {
         // The folder opens in File Explorer; a long path wraps anywhere.
-        let lines = wrap_path(ui, 12.0, &d.location, w - label_w);
-        let lh = 18.0 * lines.len() as f32;
+        let lh = ui.p.paragraph_height_wrapped(
+            Face::Mono,
+            12.0,
+            w - label_w,
+            &d.location,
+            Wrap::Anywhere,
+        );
         let lr = Rect::new(x + label_w, y, w - label_w, lh);
         let lid = id("DLocationText");
         ui.reg(lid, lr, Role::Link, &d.location, true);
         let ink = ui.link_ink.unwrap_or(pal.accent);
-        for (k, line) in lines.iter().enumerate() {
-            ui.p.text(
+        ui.p.paragraph_wrapped(
+            Face::Mono,
+            12.0,
+            lr.x,
+            lr.y,
+            lr.w,
+            &d.location,
+            ink,
+            Wrap::Anywhere,
+        );
+        if ui.hot(lid) {
+            let px = ui.p.px();
+            for line in ui.p.paragraph_lines_wrapped(
                 Face::Mono,
                 12.0,
-                lr.x,
-                y + 9.0 + 18.0 * k as f32,
-                line,
-                ink,
                 lr.w,
-            );
-        }
-        if ui.hot(lid) {
-            let uw = lr.w.min(ui.p.measure(Face::Mono, 12.0, &lines[0]));
-            let px = ui.p.px();
-            let uy = y + 17.0 + 18.0 * (lines.len() - 1) as f32;
-            ui.p.fill(Rect::new(lr.x, uy, uw, px), ink);
+                &d.location,
+                ink,
+                Wrap::Anywhere,
+            ) {
+                let uw = line.stops.iter().copied().fold(0.0, f32::max).min(lr.w);
+                let uy = lr.y + line.y + line.height - px;
+                ui.p.fill(Rect::new(lr.x, uy, uw, px), ink);
+            }
         }
         ui.ring(lid, lr, 3.0);
         y += lh + 5.0;
     } else {
-        y = ui.fact(id("DLocation"), x, y, label_w, w, "", &d.location) - 1.0;
+        let location = if d.location.trim().is_empty() {
+            purge_ui_model::programs::strings::details::NOT_RECORDED
+        } else {
+            &d.location
+        };
+        y = ui.fact(id("DLocation"), x, y, label_w, w, "", location) - 1.0;
     }
     y = ui.fact(
         id("DInstalled"),
@@ -1534,28 +1596,30 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
 
     // "Commands and registry key" (TK-18): the commands in wells, wrapping anywhere.
     let cmd = id("Commands.Expander");
-    let mut lines: Vec<(&str, &str, String)> = vec![(
+    let mut lines = vec![(
         "Uninstall command",
         "DUninstall",
-        d.uninstall_command.clone(),
+        d.uninstall_command.as_str(),
     )];
     if !d.quiet_command.is_empty() && d.quiet_command != "None" {
-        lines.push(("Quiet command", "DQuiet", d.quiet_command.clone()));
+        lines.push(("Quiet command", "DQuiet", d.quiet_command.as_str()));
     }
     if let Some(code) = &d.product_code {
-        lines.push(("Product code", "DProductCode", code.clone()));
+        lines.push(("Product code", "DProductCode", code.as_str()));
     }
-    lines.push(("Registry key", "DKey", d.key_path.clone()));
-    let wrapped: Vec<(&str, &str, String, Vec<String>)> = lines
+    lines.push(("Registry key", "DKey", d.key_path.as_str()));
+    let text_w = w - 40.0;
+    let wrapped: Vec<_> = lines
         .into_iter()
         .map(|(l, n, t)| {
-            let parts = wrap_path(ui, 12.0, &t, w - 20.0 - 20.0);
-            (l, n, t, parts)
+            let h =
+                ui.p.paragraph_height_wrapped(Face::Mono, 12.0, text_w, t, Wrap::Anywhere);
+            (l, n, t, h)
         })
         .collect();
     let full: f32 = wrapped
         .iter()
-        .map(|l| 18.0 + 6.0 + 16.0 + 18.0 * l.3.len() as f32 + 6.0)
+        .map(|l| 18.0 + 6.0 + 16.0 + l.3 + 6.0)
         .sum::<f32>()
         + 4.0;
     let area = Rect::new(x, y, w, 34.0 + full);
@@ -1589,7 +1653,7 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     if body_r.h > 0.5 {
         let inner = ui.clip(body_r);
         let mut cy = body_r.y + 2.0;
-        for (label, name, text, parts) in &wrapped {
+        for &(label, name, text, height) in &wrapped {
             ui.p.text(
                 Face::Ui,
                 12.0,
@@ -1600,19 +1664,18 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                 w - 20.0,
             );
             cy += 18.0 + 6.0;
-            let well = Rect::new(x + 10.0, cy, w - 20.0, 16.0 + 18.0 * parts.len() as f32);
+            let well = Rect::new(x + 10.0, cy, w - 20.0, 16.0 + height);
             ui.well(well);
-            for (k, line) in parts.iter().enumerate() {
-                ui.p.text(
-                    Face::Mono,
-                    12.0,
-                    well.x + 10.0,
-                    well.y + 8.0 + 9.0 + 18.0 * k as f32,
-                    line,
-                    pal.text,
-                    well.w - 20.0,
-                );
-            }
+            ui.p.paragraph_wrapped(
+                Face::Mono,
+                12.0,
+                well.x + 10.0,
+                well.y + 8.0,
+                text_w,
+                text,
+                pal.text,
+                Wrap::Anywhere,
+            );
             ui.reg(id(name), well, Role::Text, text, false);
             cy = well.bottom() + 6.0;
         }
@@ -1635,28 +1698,29 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         ) + 10.0;
     }
 
-    ui.p.restore(old);
-    v.details_content = (y + off) - r.y + 4.0;
-    super::reveal_ringed(
-        ui,
-        first,
-        body,
-        off,
-        &mut v.details_scroll,
-        v.details_content,
-    );
-    for c in &mut ui.ctls[first..] {
-        c.rect = within(c.rect, body);
+    y + off - r.y + 4.0
+}
+
+fn reveal_details_focus(ui: &mut Ui, v: &mut View, first: usize, body: Rect, off: f32) {
+    if v.details_paging_focus != ui.focus.focused() {
+        v.details_paging_focus = None;
     }
-    ui.scrollbar(
-        Pane::Details,
-        "details-bar",
-        Rect::new(r.x, body.y + 4.0, r.w - 3.0, body.h - 8.0),
-        v.details_content,
-        body.h,
-        off,
-        false,
-    );
+    // The keyboard's focus event aligns a tall control once. A page key also lets the
+    // reader pass a short focused control without bringing it back on each frame.
+    if v.details_paging_focus.is_none()
+        && ui.ctls[first..]
+            .iter()
+            .any(|c| c.focusable && ui.ringed(c.id) && c.layout_rect.h <= body.h)
+    {
+        super::reveal_ringed(
+            ui,
+            first,
+            body,
+            off,
+            &mut v.details_scroll,
+            v.details_content,
+        );
+    }
 }
 
 /// "What Purge expects", its basis at the right, and the checklist; returns the y under it.
@@ -1937,6 +2001,7 @@ pub fn force_dialog(ui: &mut Ui, m: &Model, v: &mut View) {
         + super::DIALOG_PAD
         + super::DIALOG_FOOTER;
     let o = super::open_dialog(ui, "force", cw, ch);
+    v.force_rising = o.t < 1.0 && ui.p.origin().1 > 0;
     let x = o.card.x + super::DIALOG_PAD;
     let mut y = o.card.y + super::DIALOG_PAD;
     ui.p.paragraph(Face::Semibold, 20.0, x, y, cw, &title, pal.text);
@@ -2078,18 +2143,22 @@ fn path_field(ui: &mut Ui, v: &mut View, r: Rect) {
             scale: ui.p.scale,
         },
     ));
-    v.force_path.draw_blinking(
+    let active = focused && ui.cx.focused();
+    let caret_on = v
+        .force_path
+        .blink_caret(ui.cx.anim(), "force-path-caret", v.blink, active);
+    let caret = v.force_path.draw_highlighted(
         ui.p,
-        ui.cx.anim(),
-        "force-path-caret",
-        v.blink,
         area,
         Face::Ui,
         13.0,
         &colors,
+        mdshared_ui::tokens::highlight_pair(&pal, ui.hc),
         s::FORCE_PATH_PLACEHOLDER,
         focused,
+        caret_on,
     );
+    v.force_ime_caret = Some(super::client_rect(ui.p, caret));
     ui.ring(FORCE_PATH, r, 5.0);
 }
 

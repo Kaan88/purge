@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 mdshared-ui.workspace = true
 mdshared-app.workspace = true
+mdshared-text.workspace = true
 purge-client = { path = "../../crates/purge-client" }
 purge-ui-model = { path = "../../crates/purge-ui-model" }
 purge-rpc.workspace = true
