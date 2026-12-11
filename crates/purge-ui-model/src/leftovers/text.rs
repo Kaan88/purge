@@ -331,8 +331,7 @@ pub fn keep_ask_body(name: &str) -> String {
     format!("{name} will be left out of future selections. Manage keep rules in Settings.")
 }
 pub const KEEP_ASK_OK: &str = "Keep this item";
-/// The receipt after Skip (mockup rev 4).
-/// After the receipt's counts when files moved and none was deleted (mockup rev 4 receipt).
+/// After the receipt's counts when files moved and none was deleted.
 pub const MOVED_RECOVERY: &str = ". Put back restores what this cleanup still holds; it does not reinstall the program. History shows original locations and what you can still put back.";
 pub const SKIPPED_TITLE: &str = "Review skipped";
 pub const SKIPPED_TEXT: &str = "No items moved during this review.";
@@ -385,45 +384,38 @@ pub fn skipped_line(n: u32) -> String {
     format!("{n} were left alone.")
 }
 
-pub fn moved_title(moved: u32) -> String {
-    if moved == 1 {
-        "Moved 1 item to quarantine".into()
-    } else {
-        format!("Moved {moved} items to quarantine")
-    }
-}
-
-pub fn moved_of_title(moved: u32, asked: usize) -> String {
-    format!("Moved {moved} of {asked} items to quarantine")
-}
-
 pub fn restore_point(sequence: i64) -> String {
     format!("Restore point {sequence} made before the move.")
 }
 
 /// The undo button after a delete step that deleted something, or the usual one.
-pub const UNDO_KEPT: &str = "Put back what is still in quarantine…";
-pub const UNDO_REGISTRY: &str = "Review remaining changes in History…";
+pub const REVIEW_REMAINING: &str = "Review remaining changes in History…";
 pub const UNDO_ALL: &str = "Put back all";
 
 const KEPT: &str = "can be put back while Purge still holds the files; they become eligible for deletion after 30 days";
 
 /// The result line of the delete step. A failed walk may leave a partially deleted folder that
 /// cannot be restored; History records the outcome of each item.
-pub fn describe_delete_after(step: Option<&DeleteAfter>) -> String {
+pub fn describe_delete_after(step: Option<&DeleteAfter>, other_changes: bool) -> String {
     let Some(step) = step else {
         // An answer without the step (a broker that does not know the request): nothing was deleted.
         return format!("The delete step did not run. What was moved is in quarantine and {KEPT}.");
     };
     let (n, k) = (step.purged, step.kept);
     match step.outcome {
-        DeleteAfterOutcome::Deleted => format!(
-            "Then deleted for good, as you asked: {n} quarantined {}. \
-             That cannot be undone. Registry and other changes of this cleanup can still be undone.",
-            if n == 1 { "item" } else { "items" }
-        ),
+        DeleteAfterOutcome::Deleted => {
+            let other = if other_changes {
+                " Registry and other changes of this cleanup can still be undone."
+            } else {
+                ""
+            };
+            format!(
+                "Then deleted for good, as you asked: {n} quarantined {}. That cannot be undone.{other}",
+                if n == 1 { "item" } else { "items" }
+            )
+        }
         DeleteAfterOutcome::Partial => format!(
-            "Finished deleting {n} {} for good. See History for each item's outcome; {k} did not finish deleting.",
+            "Finished deleting {n} {} for good. See History for each item's outcome; {k} were not deleted.",
             if n == 1 { "item" } else { "items" }
         ),
         DeleteAfterOutcome::Declined => format!(

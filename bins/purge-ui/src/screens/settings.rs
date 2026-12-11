@@ -66,7 +66,7 @@ enum Control {
     Locked(Id),
     Button(Id, &'static str),
     /// Lines of text under the title instead of a control.
-    Facts(&'static [&'static str]),
+    Facts(&'static str, &'static [&'static str]),
     /// The accent presets' swatches.
     Swatches,
 }
@@ -182,9 +182,12 @@ fn privacy_rows() -> Vec<Row> {
         Row {
             title: "Purge sends no telemetry",
             detail: String::new(),
-            control: Control::Facts(&[
-                "You review built-in requests before sending. Outside clients need permission to read the current scan and control onward sharing.",
-            ]),
+            control: Control::Facts(
+                "PrivacyFact",
+                &[
+                    "You review built-in requests before sending. Outside clients need your permission to read each scan. After that, the client controls onward sharing.",
+                ],
+            ),
         },
     ]
 }
@@ -203,7 +206,7 @@ fn control_w(ui: &mut Ui, row: &Row, w: f32) -> f32 {
         Control::Button(_, label) => ui.button_w(label, None),
         Control::Segments(_, labels, _) => segments::switch_width(ui.p, labels).min(w * 0.55),
         Control::Swatches => swatches_w(),
-        Control::Facts(_) => 0.0,
+        Control::Facts(..) => 0.0,
     }
 }
 
@@ -215,7 +218,7 @@ fn swatches_w() -> f32 {
 /// The height of a row: a fact row is as tall as its paragraphs, and a detail too long for one
 /// line wraps.
 fn row_h(ui: &mut Ui, row: &Row, w: f32) -> f32 {
-    if let Control::Facts(lines) = &row.control {
+    if let Control::Facts(_, lines) = &row.control {
         let tw = w - 36.0;
         let body: f32 = lines
             .iter()
@@ -903,7 +906,11 @@ fn uninstalling_rows(m: &Model) -> Vec<Row> {
             Control::Switch(id("PrefOtherProfilesSwitch"), p.other_profiles),
         ));
     }
-    rows.push(row("What Purge ticks for you", "", Control::Facts(TICKS)));
+    rows.push(row(
+        "What Purge ticks for you",
+        "",
+        Control::Facts("TickRule", TICKS),
+    ));
     rows
 }
 
@@ -1082,7 +1089,7 @@ fn setting(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, row: &Row) {
     let pal = ui.pal;
     let x = r.x + 18.0;
     let visible = ui.visible(r);
-    if let Control::Facts(lines) = &row.control {
+    if let Control::Facts(name, lines) = &row.control {
         let tw = r.w - 36.0;
         if visible {
             ui.p.text(Face::Ui, 14.0, x, r.y + 22.0, row.title, pal.text, tw);
@@ -1095,11 +1102,6 @@ fn setting(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, row: &Row) {
                 ui.p.paragraph_height(Face::Ui, 13.0, tw, line)
             };
             let at = Rect::new(x, y, tw, h);
-            let name = if row.title == "Purge sends no telemetry" {
-                "PrivacyFact"
-            } else {
-                "TickRule"
-            };
             ui.reg(Id(name, i as u32 + 1), at, Role::Text, line, false);
             y += h + 8.0;
         }
@@ -1160,7 +1162,7 @@ fn setting(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, row: &Row) {
             let field = Rect::new(cx, r.cy() - SWATCH / 2.0, control_w, SWATCH);
             swatches(ui, m, v, field);
         }
-        Control::Facts(_) => {}
+        Control::Facts(..) => {}
     }
 }
 

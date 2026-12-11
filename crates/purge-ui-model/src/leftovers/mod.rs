@@ -768,10 +768,9 @@ impl LeftoversModel {
                     DeleteAfterOutcome::Partial | DeleteAfterOutcome::Failed
                 ) =>
             {
-                text::UNDO_REGISTRY
+                text::REVIEW_REMAINING
             }
-            Some(step) if step.purged > 0 && step.kept > 0 => text::UNDO_KEPT,
-            Some(step) if step.purged > 0 => text::UNDO_REGISTRY,
+            Some(step) if step.purged > 0 => text::REVIEW_REMAINING,
             _ => text::UNDO_ALL,
         }
     }
@@ -1670,8 +1669,10 @@ impl LeftoversModel {
                 self.pending = None;
                 self.build_result(&result);
                 if delete_after {
-                    self.delete_after_result =
-                        Some(text::describe_delete_after(result.delete_after.as_ref()));
+                    self.delete_after_result = Some(text::describe_delete_after(
+                        result.delete_after.as_ref(),
+                        changed_more_than_it_deleted(&result),
+                    ));
                 }
                 self.result = Some(result);
                 // Off again: the next move keeps its items unless the box is ticked again.
@@ -1813,6 +1814,16 @@ impl LeftoversModel {
         }
         self.result_title = Some(match result.outcome {
             Outcome::NotClosed => text::NOT_CLOSED.into(),
+            _ if counts.done == 0 => "Cleanup did not finish".into(),
+            _ if result.delete_after.is_some_and(|step| {
+                matches!(
+                    step.outcome,
+                    DeleteAfterOutcome::Partial | DeleteAfterOutcome::Failed
+                )
+            }) =>
+            {
+                "Cleanup partly finished".into()
+            }
             Outcome::Complete => "Cleanup finished".into(),
             _ => "Cleanup partly finished".into(),
         });

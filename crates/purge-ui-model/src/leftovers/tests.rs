@@ -97,11 +97,14 @@ fn deleted(outcome: DeleteAfterOutcome, purged: u32, kept: u32) -> ExecResult {
 #[test]
 fn delete_failure_reports_outcomes_without_promising_recovery() {
     for outcome in [DeleteAfterOutcome::Partial, DeleteAfterOutcome::Failed] {
-        let result = text::describe_delete_after(Some(&DeleteAfter {
-            outcome,
-            purged: 1,
-            kept: 1,
-        }));
+        let result = text::describe_delete_after(
+            Some(&DeleteAfter {
+                outcome,
+                purged: 1,
+                kept: 1,
+            }),
+            false,
+        );
         assert!(
             result.contains("1") && result.contains("History"),
             "{result}"
@@ -115,11 +118,14 @@ fn delete_failure_reports_outcomes_without_promising_recovery() {
 
 #[test]
 fn failed_delete_does_not_promise_recovery() {
-    let line = text::describe_delete_after(Some(&DeleteAfter {
-        outcome: DeleteAfterOutcome::Failed,
-        purged: 0,
-        kept: 1,
-    }));
+    let line = text::describe_delete_after(
+        Some(&DeleteAfter {
+            outcome: DeleteAfterOutcome::Failed,
+            purged: 0,
+            kept: 1,
+        }),
+        false,
+    );
     assert!(line.contains("History"), "{line}");
     assert!(
         !line.contains("safe") && !line.contains("can be put back"),
@@ -136,6 +142,47 @@ fn vanished_only_result_is_not_undoable_or_described_as_moved() {
     assert!(!model.can_undo());
     assert!(!model.result_title().unwrap().contains("Moved"));
     assert!(model.result_detail().unwrap().contains("1 already gone"));
+}
+
+#[test]
+fn review_regression_deleted_only_mentions_other_changes_when_they_exist() {
+    for (done, should_mention) in [(1, false), (2, true)] {
+        let mut broker = Broker::with_rows(vec![safe(1, true)]);
+        broker.execute = Box::new(move || {
+            let mut r = deleted(DeleteAfterOutcome::Deleted, 1, 0);
+            r.counts.done = done;
+            Ok(r)
+        });
+        let mut model = scanned_default(&mut broker);
+        model.set_delete_after(true);
+        moved(&mut broker, &mut model);
+        assert_eq!(
+            model
+                .delete_after_result()
+                .unwrap()
+                .contains("Registry and other changes"),
+            should_mention
+        );
+    }
+}
+
+#[test]
+fn review_regression_result_title_reflects_failed_delete_and_no_completed_work() {
+    let mut broker = Broker::with_rows(vec![safe(1, true)]);
+    broker.execute = Box::new(|| Ok(deleted(DeleteAfterOutcome::Failed, 0, 1)));
+    let mut model = scanned_default(&mut broker);
+    model.set_delete_after(true);
+    moved(&mut broker, &mut model);
+    assert_eq!(model.result_title(), Some("Cleanup partly finished"));
+
+    let mut none = complete(0, 0);
+    none.outcome = Outcome::Partial;
+    model.build_result(&none);
+    assert_eq!(model.result_title(), Some("Cleanup did not finish"));
+    let mut failed = deleted(DeleteAfterOutcome::Failed, 0, 1);
+    failed.counts.done = 0;
+    model.build_result(&failed);
+    assert_eq!(model.result_title(), Some("Cleanup did not finish"));
 }
 
 fn undo_complete() -> UndoResult {
@@ -1030,7 +1077,7 @@ fn the_tick_asks_the_broker_for_the_delete_step_and_the_result_says_what_it_did(
     assert!(said.starts_with(
         "Then deleted for good, as you asked: 1 quarantined item. That cannot be undone."
     ));
-    assert!(said.contains("Registry and other changes of this cleanup can still be undone"));
+    assert!(!said.contains("Registry and other changes of this cleanup can still be undone"));
     // Off again for the next move.
     assert!(!model.delete_after());
     assert!(broker.foreground[0] >= 1);
@@ -1073,7 +1120,15 @@ fn a_declined_or_failed_delete_step_leaves_the_items_in_quarantine_and_says_so()
 
         // The move's own result is unchanged; the delete line never claims a delete that did not happen.
         assert_eq!(model.phase(), LeftoversPhase::Result);
-        assert_eq!(model.result_title(), Some("Cleanup finished"));
+        let expected_title = if matches!(
+            outcome,
+            DeleteAfterOutcome::Partial | DeleteAfterOutcome::Failed
+        ) {
+            "Cleanup partly finished"
+        } else {
+            "Cleanup finished"
+        };
+        assert_eq!(model.result_title(), Some(expected_title));
         let said = model.delete_after_result().expect("the delete line");
         assert!(said.starts_with(starts), "{said}");
         if matches!(
@@ -1088,7 +1143,7 @@ fn a_declined_or_failed_delete_step_leaves_the_items_in_quarantine_and_says_so()
     }
 
     // An answer without the step at all (a broker that does not know the request) claims nothing.
-    let none = text::describe_delete_after(None);
+    let none = text::describe_delete_after(None, false);
     assert!(none.starts_with("The delete step did not run. What was moved is in quarantine"));
     assert!(!none.contains("deleted for good"));
 }

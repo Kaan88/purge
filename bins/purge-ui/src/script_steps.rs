@@ -5600,7 +5600,7 @@ fn flow_steps() -> Vec<Step> {
                     .collect();
                 want(
                     net[1] == "In place: Leftovers go to quarantine first"
-                        && net[2].starts_with("In place: Put items back from History")
+                        && net[2].starts_with("In place: Put back held files from History")
                         && net.iter().all(|r| !r.starts_with("Done")),
                     format!("the safety net says {net:?}"),
                 )?;
@@ -6092,7 +6092,7 @@ fn appearance_steps() -> Vec<Step> {
                 )?;
                 let fact = app.ctl(Id("PrivacyFact", 1)).ok_or("no privacy guidance")?;
                 want(
-                    fact.label.contains("Outside clients need permission")
+                    fact.label.contains("Outside clients need your permission")
                         && fact.rect.bottom() <= app.view.page_area.bottom(),
                     "the privacy guidance is visible",
                 )?;

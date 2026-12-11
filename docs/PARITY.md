@@ -77,7 +77,7 @@ Trial/registration, update checker, Control Panel applet, Total Commander integr
 
 ## Assistant: services, previews and outside clients
 
-Assistant services can be configured in Settings and built-in requests are previewed before sending. Outside clients connect through the MCP bridge, need permission to read the current scan and control onward sharing.
+Assistant services can be configured in Settings and built-in requests are previewed before sending. Outside clients connect through the MCP bridge. Outside clients need your permission to read each scan. After that, the client controls onward sharing.
 
 The broker supports report-only scanning of other user profiles, but the Settings control remains withheld pending a VM test.
 

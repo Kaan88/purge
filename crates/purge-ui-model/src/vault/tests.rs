@@ -409,7 +409,7 @@ fn once_the_files_are_deleted_the_row_says_only_the_registry_changes_can_be_undo
 
     let git = &model.batches()[0];
     assert!(git.registry_only);
-    assert_eq!(git.state, "Only undo backups remain.");
+    assert_eq!(git.state, "Only undo backups remain");
     assert_eq!(
         git.detail,
         format!(
@@ -737,7 +737,7 @@ fn the_backups_the_brokers_prompt_kept_are_not_said_to_be_deleted() {
     );
     assert_eq!(
         model.action_info(),
-        Some("2 items kept. You declined them or Purge could not delete them.")
+        Some("2 items were not deleted. See History for each item's outcome.")
     );
 }
 
@@ -839,12 +839,12 @@ fn the_delete_now_choice_offers_the_backups_only_while_there_are_some_and_is_off
 
     // Only registry backups left ("Registry undo only"): nothing to delete without the tick.
     let registry_only = batch(&[RetentionClass::Quarantine]);
-    assert_eq!(registry_only.state, "Only undo backups remain.");
+    assert_eq!(registry_only.state, "Only undo backups remain");
     assert!(!registry_only.can_delete_now(false));
     assert!(registry_only.can_delete_now(true));
     assert_eq!(
         registry_only.delete_now_intro(),
-        "Only undo backups remain."
+        "Only undo backups remain. Tick the box to delete them."
     );
 
     // The backups went early and the files are kept: no backup option.
@@ -974,7 +974,7 @@ fn choose_items_lists_the_cleanups_items_and_deletes_one_by_its_id() {
     assert_eq!(model.result_title(), Some("Nothing was deleted"));
     assert_eq!(
         model.action_info(),
-        Some("1 item kept. You declined it or Purge could not delete it.")
+        Some("1 item was not deleted. See History for each item's outcome.")
     );
     let ids: Vec<ExpiryId> = model.items().iter().map(|i| i.expiry_id).collect();
     assert_eq!(ids, [eid(2)]);

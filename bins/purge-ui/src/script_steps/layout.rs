@@ -574,7 +574,7 @@ pub(super) fn receipt_step() -> Step {
                 .clone()
                 .ok_or("held path not measured")??;
             want(
-                label_of_id(app, id("UndoAllButton")) == ltext::UNDO_REGISTRY,
+                label_of_id(app, id("UndoAllButton")) == ltext::REVIEW_REMAINING,
                 "the History review label is absent",
             )?;
             let mut rows = Vec::new();
