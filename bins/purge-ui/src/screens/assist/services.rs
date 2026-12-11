@@ -185,6 +185,99 @@ fn text_h(ui: &mut Ui, w: f32, text: &str) -> f32 {
     ui.p.paragraph_height_wrapped(Face::Ui, 12.0, w, text, Wrap::Anywhere) + 8.0
 }
 
+/// Vertical inset of the Assistant card.
+pub const CARD_INSET: f32 = 13.0;
+const OUTSIDE_HELP: &str = "Paste the configuration into your client's MCP servers settings and reconnect. You approve each scan revision. The client controls onward sharing.";
+const SAVED_TITLE: &str = "Saved services";
+const SAVED_ACTIONS_WIDTH: f32 = 135.0;
+const SAVED_ROW_GAP: f32 = 8.0;
+
+fn heading_h(ui: &mut Ui, w: f32, size: f32, text: &str) -> f32 {
+    ui.p.paragraph_height_wrapped(Face::Ui, size, w, text, Wrap::Anywhere) + 8.0
+}
+
+fn services_intro(a: &AssistantUi, e: Option<&Endpoint>) -> (&'static str, String) {
+    let heading = if a.settings.mode() == AssistMode::OutsideClient {
+        "Outside client"
+    } else if e.is_some() {
+        "Active service"
+    } else {
+        "Assistant off"
+    };
+    let detail = e.map_or_else(
+        || "Get a second opinion when you review a leftover scan.".into(),
+        |e| format!("{} · {}", e.name, service_line(e)),
+    );
+    (heading, detail)
+}
+
+fn outside_status(a: &AssistantUi) -> &'static str {
+    if a.mcp_unavailable {
+        text::MCP_UNAVAILABLE
+    } else if a.mcp_connected {
+        text::CLIENT_CONNECTED
+    } else {
+        text::NO_CLIENT
+    }
+}
+
+const KEY_STATE_PAD: f32 = 6.0;
+const LEGACY_GUIDANCE_GAP: f32 = 8.0;
+
+struct KeyState {
+    text: &'static str,
+    action: Option<(&'static str, f32)>,
+    width: f32,
+    height: f32,
+    legacy: bool,
+}
+
+fn key_state(
+    ui: &mut Ui,
+    a: &AssistantUi,
+    editor: &ServiceEditor,
+    v: &View,
+    e: &Endpoint,
+    stored: bool,
+    w: f32,
+) -> KeyState {
+    let mut draft = e.clone();
+    draft.address = v.assist.text(ADDRESS).trim().to_owned();
+    let saved = stored && e.has_key && e.consent_key() == draft.consent_key();
+    let legacy = !a.sample && saved && e.credential_id.is_none();
+    let removed = editor.removes_key();
+    let text = if removed && legacy {
+        "This profile will forget the key on save."
+    } else if removed {
+        "Key will be removed on save."
+    } else if saved {
+        text::KEY_SAVED
+    } else if stored && !e.has_key && e.credential_id.is_some() {
+        text::KEY_REENTER_PROFILE
+    } else {
+        text::KEY_NONE
+    };
+    let action = saved.then(|| {
+        let label = if removed {
+            "Keep saved key"
+        } else if legacy {
+            text::KEY_FORGET_PROFILE
+        } else {
+            "Remove saved key"
+        };
+        (label, ui.button_w(label, Some(glyph::KEY)))
+    });
+    let width = w - action.map_or(0.0, |(_, button_w)| button_w + 12.0);
+    let height = ROW.max(text_h(ui, width, text) + 2.0 * KEY_STATE_PAD);
+    KeyState {
+        text,
+        action,
+        width,
+        height,
+        legacy,
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "a positioned button with the same drawing inputs as Ui::button"
@@ -216,16 +309,20 @@ pub fn settings_height(ui: &mut Ui, m: &Model, v: &View, width: f32) -> f32 {
     let w = width - 36.0;
     let message = a.message.as_ref().map_or(0.0, |msg| text_h(ui, w, msg));
     if let Some(problem) = a.settings_unavailable {
-        return 36.0
+        return 2.0 * CARD_INSET
             + text_h(ui, w, problem)
             + if problem == text::SETTINGS_DIRECTORY_UNAVAILABLE {
-                ROW
+                8.0 + BUTTON_H
             } else {
                 0.0
             };
     }
     if a.settings_unreadable {
-        return 70.0 + text_h(ui, w, text::SETTINGS_UNREADABLE) + message;
+        return 2.0 * CARD_INSET
+            + text_h(ui, w, text::SETTINGS_UNREADABLE)
+            + message
+            + 8.0
+            + BUTTON_H;
     }
     if let Some(editor) = &a.editor {
         let saved_endpoint = editor.stored_endpoint(&a.settings);
@@ -234,55 +331,76 @@ pub fn settings_height(ui: &mut Ui, m: &Model, v: &View, width: f32) -> f32 {
             .conflict_notice()
             .map_or(0.0, |msg| text_h(ui, w, msg));
         let stored = stored_draft_values(a, editor).map_or(0.0, |msg| text_h(ui, w, &msg));
-        let key = editor.key_notice().map_or(0.0, |msg| text_h(ui, w, msg));
-        let removal = editor
-            .key_removal_notice(&a.settings)
-            .map_or(0.0, |msg| text_h(ui, w, msg));
-        let title =
-            ui.p.paragraph_height_wrapped(Face::Ui, 16.0, w, "Edit service", Wrap::Anywhere) + 8.0;
-        return 13.0
+        let title = heading_h(ui, w, 16.0, "Edit service");
+        return 2.0 * CARD_INSET
             + title
             + 61.0 * 3.0
             + BUTTON_H
-            + 13.0
             + ROW
             + if e.kind.is_cli() && matches!(a.catalogue, Catalogue::Idle) {
                 0.0
             } else {
                 text_h(ui, w, status(a, e.kind.is_cli()))
             }
-            + if e.kind.takes_key() { 61.0 + ROW } else { 0.0 }
+            + if e.kind.takes_key() {
+                let state = key_state(ui, a, editor, v, e, saved_endpoint.is_some(), w);
+                61.0 + state.height
+                    + editor.key_notice().map_or(0.0, |msg| text_h(ui, w, msg))
+                    + editor
+                        .key_removal_notice(&a.settings)
+                        .map_or(0.0, |msg| text_h(ui, w, msg))
+                    + if state.legacy {
+                        text_h(ui, w, text::KEY_LEGACY_GUIDANCE) + LEGACY_GUIDANCE_GAP
+                    } else {
+                        0.0
+                    }
+            } else {
+                0.0
+            }
             + text_h(ui, w, &endpoint_hint(v, e, saved_endpoint.is_some()))
             + notice
             + stored
-            + key
-            + removal
             + message;
     }
-    let details = active(a).map_or(0.0, |e| text_h(ui, w, &service_line(e)));
+    let e = active(a);
+    let outside = a.settings.mode() == AssistMode::OutsideClient;
+    let (heading, detail) = services_intro(a, e);
+    let tw = w - SAVED_ACTIONS_WIDTH;
     let saved: f32 = a
         .settings
         .endpoints()
         .iter()
-        .map(|e| 48.0 + text_h(ui, w - 135.0, &e.name) + text_h(ui, w - 135.0, &service_line(e)))
+        .map(|e| {
+            2.0 * SAVED_ROW_GAP
+                + (text_h(ui, tw, &e.name) + text_h(ui, tw, &service_line(e))).max(BUTTON_H)
+        })
         .sum();
-    157.0
-        + details
+    2.0 * CARD_INSET
+        + heading_h(ui, w, 16.0, heading)
+        + text_h(ui, w, &detail)
+        + text_h(ui, w, PRIVACY)
+        + ROW
+        + heading_h(ui, w, 14.0, SAVED_TITLE)
         + saved
         + message
-        + if a.settings.mode() == AssistMode::OutsideClient {
-            90.0
+        + if outside {
+            text_h(ui, w, outside_status(a)) + text_h(ui, w, OUTSIDE_HELP) + ROW
         } else {
             0.0
         }
-        + if active(a).is_some() { 42.0 } else { 0.0 }
+        + if e.is_some() { ROW } else { 0.0 }
+        + if e.is_some() || outside {
+            8.0 + BUTTON_H
+        } else {
+            0.0
+        }
 }
 
 pub fn settings(ui: &mut Ui, m: &Model, v: &mut View, card: Rect, viewport: Rect) {
     let a = &m.assist;
     let x = card.x + 18.0;
     let w = card.w - 36.0;
-    let mut y = card.y + 13.0;
+    let mut y = card.y + CARD_INSET;
     let first = ui.ctls.len();
     ui.card(card);
     if let Some(problem) = a.settings_unavailable {
@@ -319,13 +437,7 @@ pub fn settings(ui: &mut Ui, m: &Model, v: &mut View, card: Rect, viewport: Rect
     } else {
         let e = active(a);
         let outside = a.settings.mode() == AssistMode::OutsideClient;
-        let heading = if outside {
-            "Outside client"
-        } else if e.is_some() {
-            "Active service"
-        } else {
-            "Assistant off"
-        };
+        let (heading, detail) = services_intro(a, e);
         y += wrapped(
             ui,
             id("CardAssistant"),
@@ -334,25 +446,12 @@ pub fn settings(ui: &mut Ui, m: &Model, v: &mut View, card: Rect, viewport: Rect
             16.0,
             ui.pal.text,
         );
-        if let Some(e) = e {
-            y += paragraph(
-                ui,
-                id("AssistActiveService"),
-                x,
-                y,
-                w,
-                &format!("{} · {}", e.name, service_line(e)),
-            );
+        let detail_id = if e.is_some() {
+            "AssistActiveService"
         } else {
-            y += paragraph(
-                ui,
-                id("AssistCardDetail"),
-                x,
-                y,
-                w,
-                "Get a second opinion when you review a leftover scan.",
-            );
-        }
+            "AssistCardDetail"
+        };
+        y += paragraph(ui, id(detail_id), x, y, w, &detail);
         y += paragraph(ui, id("AssistPrivacyNote"), x, y, w, PRIVACY);
         let running = e.is_some() || outside;
         let ax = x + if running {
@@ -396,28 +495,8 @@ pub fn settings(ui: &mut Ui, m: &Model, v: &mut View, card: Rect, viewport: Rect
         );
         y += ROW;
         if outside {
-            y += paragraph(
-                ui,
-                id("McpStatusText"),
-                x,
-                y,
-                w,
-                if a.mcp_unavailable {
-                    text::MCP_UNAVAILABLE
-                } else if a.mcp_connected {
-                    text::CLIENT_CONNECTED
-                } else {
-                    text::NO_CLIENT
-                },
-            );
-            y += paragraph(
-                ui,
-                id("AssistOutsideHelp"),
-                x,
-                y,
-                w,
-                "Paste the configuration into your client's MCP servers settings and reconnect. You approve each scan revision. The client controls onward sharing.",
-            );
+            y += paragraph(ui, id("McpStatusText"), x, y, w, outside_status(a));
+            y += paragraph(ui, id("AssistOutsideHelp"), x, y, w, OUTSIDE_HELP);
             action(
                 ui,
                 id("CopyMcpConfigButton"),
@@ -457,15 +536,15 @@ pub fn settings(ui: &mut Ui, m: &Model, v: &mut View, card: Rect, viewport: Rect
             ui,
             id("AssistSavedTitle"),
             Rect::new(x, y + 2.0, w, 0.0),
-            "Saved services",
+            SAVED_TITLE,
             14.0,
             ui.pal.text,
         );
         for e in a.settings.endpoints() {
-            y += 8.0;
+            y += SAVED_ROW_GAP;
             ui.divider(x, y, w);
-            y += 8.0;
-            let tw = w - 135.0;
+            y += SAVED_ROW_GAP;
+            let tw = w - SAVED_ACTIONS_WIDTH;
             let name = paragraph(ui, Id("AssistServiceName", e.id.0), x, y, tw, &e.name);
             let detail = paragraph(
                 ui,
@@ -631,34 +710,8 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
         if let Some(notice) = editor.key_removal_notice(&a.settings) {
             y += paragraph(ui, id("AssistDraftRemovalNotice"), x, y, w, notice);
         }
-        let removed = editor.removes_key();
-        let mut draft_endpoint = e.clone();
-        draft_endpoint.address = v.assist.text(ADDRESS).trim().to_owned();
-        let saved =
-            stored.is_some() && e.has_key && e.consent_key() == draft_endpoint.consent_key();
-        let legacy = !a.sample && saved && e.credential_id.is_none();
-        let state = if removed && legacy {
-            "This profile will forget the key on save."
-        } else if removed {
-            "Key will be removed on save."
-        } else if saved {
-            text::KEY_SAVED
-        } else if stored.is_some() && !e.has_key && e.credential_id.is_some() {
-            text::KEY_REENTER_PROFILE
-        } else {
-            text::KEY_NONE
-        };
-        let mut state_w = w;
-        if saved {
-            let label = if removed {
-                "Keep saved key"
-            } else if legacy {
-                text::KEY_FORGET_PROFILE
-            } else {
-                "Remove saved key"
-            };
-            let button_w = ui.button_w(label, Some(glyph::KEY));
-            state_w -= button_w + 12.0;
+        let state = key_state(ui, a, editor, v, e, stored.is_some(), w);
+        if let Some((label, button_w)) = state.action {
             action(
                 ui,
                 id("AssistKeyRemove"),
@@ -670,8 +723,16 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
                 true,
             );
         }
-        y += ROW.max(paragraph(ui, id("AssistKeyState"), x, y + 6.0, state_w, state) + 12.0);
-        if legacy {
+        paragraph(
+            ui,
+            id("AssistKeyState"),
+            x,
+            y + KEY_STATE_PAD,
+            state.width,
+            state.text,
+        );
+        y += state.height;
+        if state.legacy {
             y += paragraph(
                 ui,
                 id("AssistLegacyKey"),
@@ -679,7 +740,7 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
                 y,
                 w,
                 text::KEY_LEGACY_GUIDANCE,
-            ) + 8.0;
+            ) + LEGACY_GUIDANCE_GAP;
         }
     }
     let load = match a.catalogue {

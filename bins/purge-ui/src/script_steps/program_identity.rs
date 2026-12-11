@@ -104,6 +104,9 @@ fn ready_list(app: &mut PurgeApp) {
     app.go(Page::Programs);
     app.view.footprint = false;
     app.view.list.jump_top();
+    // These fixtures click the Details header. Start there regardless of where a
+    // preceding walk left the pane.
+    app.view.details_scroll = Default::default();
     app.view.page_dirty = true;
     app.model.programs.clear_filters();
     app.view.search.clear();

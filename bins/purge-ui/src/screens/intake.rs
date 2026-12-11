@@ -342,6 +342,7 @@ fn sheet(ui: &mut Ui, p: &intake::DropPlan, model: Option<&mut Sheet<Id>>, conte
             p.folder.is_some(),
         ),
     ];
+    let value_width = |k| if k == 3 { vw - 70.0 } else { vw };
     let fh: Vec<f32> = facts
         .iter()
         .enumerate()
@@ -351,7 +352,8 @@ fn sheet(ui: &mut Ui, p: &intake::DropPlan, model: Option<&mut Sheet<Id>>, conte
             } else {
                 (Face::Ui, 12.5)
             };
-            let h = ui.p.paragraph_height(face, size, vw - 4.0, v).max(18.0);
+            let width = if k == 3 { value_width(k) } else { vw - 4.0 };
+            let h = ui.p.paragraph_height(face, size, width, v).max(18.0);
             if k == 0 && !suffix.is_empty() && !one_line {
                 h + 18.0
             } else {
@@ -424,7 +426,7 @@ fn sheet(ui: &mut Ui, p: &intake::DropPlan, model: Option<&mut Sheet<Id>>, conte
             (Face::Ui, 12.5)
         };
         let vx = x + label_w;
-        let room = if k == 3 { vw - 70.0 } else { vw };
+        let room = value_width(k);
         let h = if k == 0 && !suffix.is_empty() {
             if one_line {
                 let pw = ui.p.text(face, size, vx, y + 9.0, value, pal.text, room);
