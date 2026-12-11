@@ -835,10 +835,7 @@ fn the_delete_now_choice_offers_the_backups_only_while_there_are_some_and_is_off
     let full = batch(&[]);
     assert!(full.can_delete_now(false));
     assert!(full.can_delete_backups());
-    assert!(
-        full.delete_now_intro()
-            .contains("asks you to approve the deletion")
-    );
+    assert!(full.delete_now_intro().contains("This cannot be undone"));
 
     // Only registry backups left ("Registry undo only"): nothing to delete without the tick.
     let registry_only = batch(&[RetentionClass::Quarantine]);

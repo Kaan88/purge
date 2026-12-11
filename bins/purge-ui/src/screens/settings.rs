@@ -384,7 +384,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         content.y + super::HEAD_CY,
         m.page.title(),
         id("SubtitleText"),
-        "Changes apply at once and are kept for next time",
+        "Changes apply at once; service edits apply when saved.",
         room,
     );
     let top = content.y + super::BODY_TOP;

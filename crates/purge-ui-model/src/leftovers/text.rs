@@ -334,7 +334,7 @@ pub const KEEP_ASK_OK: &str = "Keep this item";
 /// The receipt after Skip (mockup rev 4).
 /// After the receipt's counts when files moved and none was deleted (mockup rev 4 receipt).
 pub const MOVED_RECOVERY: &str =
-    ". The files are held for recovery. History shows their original locations.";
+    ". Put back restores items still in quarantine, not the program or permanently deleted files.";
 pub const SKIPPED_TITLE: &str = "Review skipped";
 pub const SKIPPED_TEXT: &str = "No items moved during this review.";
 

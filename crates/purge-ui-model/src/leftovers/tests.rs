@@ -1399,7 +1399,7 @@ fn complete_result_names_moved_and_already_gone() {
     assert!(detail.contains("1 already gone"));
     assert!(
         detail.ends_with(
-            ". The files are held for recovery. History shows their original locations."
+            ". Put back restores items still in quarantine, not the program or permanently deleted files."
         ),
         "the receipt says where the moved files are: {detail}"
     );

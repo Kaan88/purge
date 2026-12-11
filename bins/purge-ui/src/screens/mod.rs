@@ -1341,7 +1341,7 @@ fn confirm(ui: &mut Ui, m: &Model, v: &mut View) {
         x,
         y,
         cw,
-        "Nothing is moved or removed by Purge until you confirm the list on the next page.",
+        "The program's uninstaller runs next. Afterwards, review leftover items before Purge moves them to quarantine.",
         pal.muted,
     );
     ui.p.restore(clip);

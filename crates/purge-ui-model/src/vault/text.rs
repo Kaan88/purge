@@ -85,7 +85,7 @@ pub const DELETE_NOW_BACKUPS_ONLY: &str = "This cleanup holds registry or other 
 /// The choice for a legacy index entry that does not record what is held.
 pub const DELETE_NOW_CHECK_HELD: &str = "Purge checks whether this cleanup still holds any files. Its security prompt names everything it offers to delete for good.";
 /// The "Delete now" choice's intro.
-pub const DELETE_NOW_INTRO: &str = "Delete this cleanup’s quarantined files for good. The security prompt lists each file and asks you to approve the deletion.";
+pub const DELETE_NOW_INTRO: &str = "Permanently delete this cleanup's quarantined files? This cannot be undone. The security prompt lists each file for approval.";
 /// The "Delete now" choice's button.
 pub const CONTINUE_TO_PROMPT: &str = "Continue to the security prompt…";
 
