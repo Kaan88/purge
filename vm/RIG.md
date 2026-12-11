@@ -2904,10 +2904,12 @@ Package A tests the second half of the M4/M6 UI flows on `Inbound-Win11-Test` st
 at `purge-022-base`: force remove of a listed program (Notepad++ via `DMoreButton` -> More menu -> `ForceUnderstandBox`),
 force remove of a folder (Windows and installed-app refusals via `ForcePathError`, then a portable folder under
 `C:\Tools\PurgeRigPortable`), external removal (`RecordNowButton` -> `RecordStateText` -> vendor uninstall of 7-Zip
-outside Purge -> `RemovedCheck_0` -> "Removed outside Purge."), Assistant offline (`127.0.0.1:11438` with no server),
-and Assistant suggestion (loopback `vm/guest/ui-run-provider.ps1 -AnswerFile` with one accepted place matching
-`crates/purge-scan/tests/probe/main.rs` and one refused place, verifying the `AI` badge, refusal reason, `requests == 1`,
-and `"suggested by the assistant"` in the broker consent prompt).
+outside Purge -> restart Purge -> `RemovedCheck_0` "Review leftovers" -> "Removed outside Purge."), Assistant offline
+(`http://127.0.0.1:11438` with no server), and Assistant suggestion (loopback `vm/guest/ui-run-provider.ps1 -AnswerFile`
+using `purge.assist-out/1` + `purge.probes/1` with one accepted place matching `crates/purge-scan/tests/probe/main.rs`
+and one refused place, verifying the `"Suggested"` badge / `AssistBadge_<n>`, refusal reason, `requests == 1`,
+and `"suggested by the assistant"` in the broker consent prompt). `-DryRun` runs the full suite and records
+`mode = "dry-run"` in `summary.json`.
 
 ### Building the setup under test on the PC (no upload or release)
 

@@ -25,12 +25,17 @@ try {
                 'POST /api/chat' {
                     $requests++
                     $reader = New-Object IO.StreamReader($ctx.Request.InputStream)
-                    try { $request = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+                    try { $rawReq = $reader.ReadToEnd() } finally { $reader.Dispose() }
+                    $request = $rawReq | ConvertFrom-Json
                     if ($request.model -ne 'purge-rig-fake' -or $request.stream) { throw 'Unexpected request to the rig provider' }
                     $answer = if ($AnswerFile) {
-                        [IO.File]::ReadAllText($AnswerFile, [Text.Encoding]::UTF8).Trim()
+                        $tpl = [IO.File]::ReadAllText($AnswerFile, [Text.Encoding]::UTF8).Trim()
+                        if ($tpl -match '__SCAN_ID__' -and $rawReq -match '"scan_id"\s*:\s*\\?"([^"\\]+)') {
+                            $tpl = $tpl.Replace('__SCAN_ID__', $Matches[1])
+                        }
+                        $tpl
                     } else {
-                        '{"opinions":[],"places":[],"warnings":[],"answer":"Purge VM rig fake provider answered this request."}'
+                        '{"schema":"purge.assist-out/1","flags":[],"answer":"Purge VM rig fake provider answered this request."}'
                     }
                     $body = @{ message = @{ content = $answer }; done = $true } | ConvertTo-Json -Compress
                     $rec = [ordered]@{ provider = 'Purge VM rig fake provider'; route = $route; model = $request.model; requests = $requests }

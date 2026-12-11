@@ -47,7 +47,9 @@ function Find-VBoxManage {
 }
 
 function Format-CmdArg([string]$Arg) {
-    if ($Arg -match '["%]') { throw "Unsupported character in launcher argument: $Arg" }
+    if ([string]::IsNullOrEmpty($Arg)) { throw 'Empty launcher argument is not supported' }
+    if ($Arg -match '["%&|<>^]') { throw "Unsupported cmd metacharacter in launcher argument: $Arg" }
+    if ($Arg.EndsWith('\')) { throw "Trailing backslash in launcher argument is not supported: $Arg" }
     if ($Arg -match '\s') { return ('"{0}"' -f $Arg) }
     return $Arg
 }
@@ -77,8 +79,15 @@ function Invoke-Preflight {
     if ($ramFreeGiB -lt $RamReserveGiB) { Write-Host "  FAIL free RAM below $RamReserveGiB GiB"; $ok = $false }
 
     $vbox = Find-VBoxManage
-    $raw = & $vbox snapshot $VmName list --machinereadable 2>&1
-    if ($LASTEXITCODE -ne 0) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $raw = & $vbox snapshot $VmName list --machinereadable 2>&1
+        $vbCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($vbCode -ne 0) {
         Write-Host ("  FAIL VBoxManage snapshot list failed: {0}" -f ($raw -join ' '))
         $ok = $false
     } else {
@@ -108,6 +117,15 @@ function Invoke-Preflight {
 }
 
 if ($Require19GiB -and $MinEGiB -lt 19) { $MinEGiB = 19 }
+if ($CReserveGiB -lt 1 -or $EReserveGiB -lt 1 -or $RamReserveGiB -lt 1 -or $TimeoutHours -lt 1) {
+    throw 'Reserves (CReserveGiB, EReserveGiB, RamReserveGiB) and TimeoutHours must be >= 1'
+}
+if ($MinEGiB -lt $EReserveGiB) {
+    throw "MinEGiB ($MinEGiB) must be >= EReserveGiB ($EReserveGiB)"
+}
+if (-not [IO.Path]::IsPathRooted($EvidenceRoot)) {
+    throw "EvidenceRoot must be an absolute path: $EvidenceRoot"
+}
 
 if ($Preflight) {
     exit (Invoke-Preflight)
@@ -132,7 +150,7 @@ if ($Scorer) {
 }
 
 foreach ($p in $CheckoutPath, $EvidenceRoot, $driverPath, $scorerPath, $PasswordFile) {
-    if ($p -and $p -match '["%]') { throw "Unsupported launcher path: $p" }
+    if ($p -and ($p -match '["%&|<>^]' -or $p.EndsWith('\'))) { throw "Unsupported launcher path: $p" }
 }
 
 if (Get-ScheduledTask -TaskName 'Purge*' -ErrorAction SilentlyContinue | Where-Object State -eq 'Running') {
@@ -159,8 +177,11 @@ if (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue) {
 }
 
 # Look up the principal before writing anything so no launcher is left behind when it is missing.
-$principal = (Get-ScheduledTask -TaskName $PrincipalTask -ErrorAction Stop).Principal
-if (-not $principal) { throw "No principal on the task $PrincipalTask" }
+$principalTasks = @(Get-ScheduledTask -TaskName $PrincipalTask -ErrorAction Stop)
+if ($principalTasks.Count -ne 1 -or -not $principalTasks[0].Principal) {
+    throw "Expected exactly one task with a principal for $PrincipalTask (found $($principalTasks.Count))"
+}
+$principal = $principalTasks[0].Principal
 
 if (-not (Test-Path -LiteralPath $PasswordFile -PathType Leaf)) {
     throw "VirtualBox password file not found: $PasswordFile"

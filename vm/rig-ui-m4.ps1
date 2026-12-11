@@ -15,7 +15,12 @@ param(
     [switch]$KeepFailedState
 )
 $ErrorActionPreference = 'Stop'
+# Save parameters before dot-sourcing rig-m3.ps1 (which declares its own $Setup and $DryRun).
+$m4SetupArg = $Setup
 $m4EvidenceArg = $Evidence
+$m4DryRunArg = [bool]$DryRun
+$m4KeepFailedArg = [bool]$KeepFailedState
+
 . (Join-Path $PSScriptRoot 'rig-m3.ps1')
 . (Join-Path $PSScriptRoot 'rig-ui-run.ps1')
 
@@ -24,8 +29,17 @@ function Send-M4File([string]$Source, [string]$Destination) {
     if ($r.code -ne 0) { throw "Could not copy $Source to guest: $($r.out -join ' ')" }
 }
 
+function Assert-M4Disk {
+    try {
+        Assert-UiDisk
+    } catch {
+        $script:M4ReserveStop = $true
+        throw
+    }
+}
+
 function Invoke-M4Guest([string]$Phase, [string]$Arguments = '', [string]$Shot = '', [int]$TimeoutSec = 180) {
-    Assert-UiDisk
+    Assert-M4Disk
     $job = Invoke-GuestJob -Text "& 'C:\cr\guest\ui-m4.ps1' -Phase '$Phase' $Arguments" `
         -Name "ui-m4-$Phase" -TimeoutSec $TimeoutSec -LogCopy (Join-Path $uiEvidence "$Phase.log")
     if ($Shot) { Save-M3E2eShot $Shot }
@@ -34,7 +48,7 @@ function Invoke-M4Guest([string]$Phase, [string]$Arguments = '', [string]$Shot =
     }
 }
 
-$setupFile = Get-Item -LiteralPath $Setup
+$setupFile = Get-Item -LiteralPath $m4SetupArg
 if ($setupFile.PSIsContainer) { throw '-Setup must be an installer file' }
 $setupVersion = $setupFile.VersionInfo.ProductVersion.Trim()
 $setupSha = (Get-FileHash -LiteralPath $setupFile.FullName -Algorithm SHA256).Hash
@@ -50,9 +64,10 @@ $script:E2eNull = $false
 
 $uiSummary = [ordered]@{
     package = 'A'
-    mode = $(if ($DryRun) { 'dry-run' } else { 'scored' })
+    mode = $(if ($m4DryRunArg) { 'dry-run' } else { 'scored' })
     vm = $M3Vm
     snapshot = $UiSnapshot
+    snapshot_restored = $false
     setup_path = $setupFile.FullName
     setup_version = $setupVersion
     setup_sha256 = $setupSha
@@ -68,25 +83,34 @@ if ([IO.File]::ReadAllText($env:VMPWFILE) -match '(?im)^\s*password\s*=') { thro
 $script:PwFile = $env:VMPWFILE
 
 $ownsVm = $false
-$script:M4DiskLow = $false
+$script:M4ReserveStop = $false
+# Chain rig.ps1's existing poll hook (C:/E:/RAM env reserves) rather than replacing it.
+$prevPollCheck = $script:RigGuestPollCheck
 $script:RigGuestPollCheck = {
-    $free = (Get-PSDrive E).Free
-    if ($free -lt 5GB) {
-        $script:M4DiskLow = $true
-        throw "E: reached the 5 GiB free-space floor ($free bytes remain)"
+    try {
+        if ($prevPollCheck) { & $prevPollCheck }
+        $free = (Get-PSDrive E).Free
+        if ($free -lt 5GB) {
+            throw "E: reached the 5 GiB free-space floor ($free bytes remain)"
+        }
+    } catch {
+        $script:M4ReserveStop = $true
+        throw
     }
 }
 
 try {
     Assert-M3Start
-    Assert-UiDisk
+    Assert-M4Disk
     if ($uiSummary.disk[0].E -lt 8GB) { throw 'Need 8 GiB free on E: before starting the VM' }
     if ((Get-VmState) -ne 'poweroff') { throw "$M3Vm must be powered off before restore" }
 
     $prepPath = 'E:\purge-evidence\ui-run-snapshot-prep\setup.json'
     $prep = Read-M3Json $prepPath
     $baseSha = $prep.files.'Purge.exe'.sha256
-    if (-not $prep.ok -or $prep.upgrade -or $prep.version -ne '0.2.2' -or $baseSha -notmatch '^[0-9a-f]{64}$') {
+    if (-not $prep.ok -or $prep.upgrade -or $prep.version -ne '0.2.2' -or
+        $prep.sha256 -ne '8F1010A748AE81CE51E4CA9EE4F88E5B2EF9B748993F696F7DF69B4F4672A753' -or
+        $baseSha -notmatch '^[0-9a-f]{64}$') {
         throw 'Invalid offline snapshot provenance'
     }
 
@@ -125,54 +149,53 @@ try {
     # Flow 1: Forced remove of a listed program (Notepad++).
     Invoke-M4Guest 'forced-program-open' '' '01-forced-program-dialog'
     $null = Invoke-M3E2eUac '02-forced-program-uac' 'npp' 'run'
-    Invoke-M4Guest 'forced-program-review' '' '03-forced-program-leftovers'
+    Invoke-M4Guest 'forced-program-review' '' '03-forced-program-leftovers' -TimeoutSec 300
     $null = Invoke-M3E2eUac '04-forced-program-move-uac' 'npp' 'plan'
     Wait-UiConsent 'npp' 'plan' '05-forced-program-consent'
     $null = Invoke-M3E2eStep 'consent-approve' 'npp' 'plan' -TimeoutSec 100
-    $null = Invoke-M3E2eStep 'ui-wait-result' 'npp' -WaitSec 90 -TimeoutSec 130 -Shot '06-forced-program-result'
-    Invoke-UiGuest 'history-open' 'npp' '07-forced-program-history'
-    Invoke-UiGuest 'restore-start' 'npp'
-    $null = Invoke-M3E2eUac '08-forced-program-restore-uac' 'npp' 'undo'
-    Wait-UiConsent 'npp' 'undo' '09-forced-program-restore-consent'
+    Invoke-M4Guest 'forced-program-history' '' '06-forced-program-history' -TimeoutSec 180
+    $null = Invoke-M3E2eUac '07-forced-program-restore-uac' 'npp' 'undo'
+    Wait-UiConsent 'npp' 'undo' '08-forced-program-restore-consent'
     $null = Invoke-M3E2eStep 'consent-approve' 'npp' 'undo' -TimeoutSec 100
-    Invoke-UiGuest 'restored' 'npp' '10-forced-program-restored'
-    Invoke-M4Guest 'forced-program-restore'
+    Invoke-M4Guest 'forced-program-restore' '' '09-forced-program-restored'
     $uiSummary.checks.forced_program = $true
 
     # Flow 2: Forced remove of a folder (refusals + portable folder).
-    Invoke-M4Guest 'forced-folder-refusals' '' '11-forced-folder-dialog'
-    $null = Invoke-M3E2eUac '12-forced-folder-uac' 'npp' 'run'
-    Invoke-M4Guest 'forced-folder-scan' '' '13-forced-folder-leftovers'
+    Invoke-M4Guest 'forced-folder-refusals' '' '10-forced-folder-dialog'
+    $null = Invoke-M3E2eUac '11-forced-folder-uac' 'npp' 'run'
+    Invoke-M4Guest 'forced-folder-scan' '' '12-forced-folder-leftovers' -TimeoutSec 300
     $uiSummary.checks.forced_folder = $true
 
     # Flow 3: External (Record now -> outside vendor uninstall of 7-Zip -> Removed group -> external scan).
-    Invoke-M4Guest 'external-record' '' '14-external-record'
+    Invoke-M4Guest 'external-record' '' '13-external-record' -TimeoutSec 240
     Invoke-M4Guest 'external-vendor-uninstall'
-    Invoke-M4Guest 'external-open' '' '15-external-removed-group'
-    $null = Invoke-M3E2eUac '16-external-uac' '7zip' 'run'
-    Invoke-M4Guest 'external-review' '' '17-external-leftovers'
+    Invoke-M4Guest 'external-open' '' '14-external-removed-group'
+    $null = Invoke-M3E2eUac '15-external-uac' '7zip' 'run'
+    Invoke-M4Guest 'external-review' '' '16-external-leftovers' -TimeoutSec 300
     $uiSummary.checks.external = $true
 
     # Flow 4: Assistant offline (loopback, no server).
     Invoke-M4Guest 'assist-offline-setup'
-    Invoke-M4Guest 'assist-offline-ask' '' '18-assist-offline'
+    Invoke-M4Guest 'assist-offline-ask' '' '17-assist-offline'
     $uiSummary.checks.assist_offline = $true
 
     # Flow 5: Assistant suggestion (one accepted, one refused, consent mark).
     Invoke-M4Guest 'assist-suggest-setup'
-    Invoke-M4Guest 'assist-suggest-ask' '' '19-assist-suggest'
+    Invoke-M4Guest 'assist-suggest-ask' '' '18-assist-suggest'
     Invoke-M4Guest 'assist-suggest-tick'
-    $null = Invoke-M3E2eUac '20-assist-suggest-uac' '7zip' 'plan'
-    Wait-UiConsent '7zip' 'plan' '21-assist-suggest-consent'
+    $null = Invoke-M3E2eUac '19-assist-suggest-uac' '7zip' 'plan'
+    Wait-UiConsent '7zip' 'plan' '20-assist-suggest-consent'
     Invoke-M4Guest 'assist-suggest-consent'
-    $null = Invoke-M3E2eStep 'consent-cancel' '7zip' 'plan' -TimeoutSec 60
+    if (-not (Send-M3Keys 'esc')) { throw 'Could not cancel assistant suggestion consent dialog with Esc' }
+    Start-Sleep -Seconds 2
     Invoke-M4Guest 'close'
     $uiSummary.checks.assist_suggest = $true
 
-    Assert-UiDisk
+    Assert-M4Disk
     $uiSummary.result = 'passed'
 } catch {
     $uiSummary.error = $_.Exception.Message
+    if ($uiSummary.error -match 'reserve|free-space floor|RAM') { $script:M4ReserveStop = $true }
     Write-RigLog $uiSummary.error
     if ($ownsVm -and (Get-VmState) -eq 'running') { Save-M3E2eShot 'failure' }
 } finally {
@@ -191,13 +214,16 @@ try {
                 Stop-UiVm
                 if ($evidenceSaveFailed) {
                     Write-RigLog "  kept the state of ${M3Vm}: required guest evidence was not saved (no restore of $UiSnapshot)"
-                } elseif (-not $script:M4DiskLow -and (-not $KeepFailedState -or $uiSummary.result -eq 'passed')) {
+                } elseif ($script:M4ReserveStop) {
+                    Write-RigLog "  kept the state of ${M3Vm}: reserve/disk/RAM stop (no restore of $UiSnapshot)"
+                } elseif (-not $m4KeepFailedArg -or $uiSummary.result -eq 'passed') {
                     $r = Invoke-VBox @('snapshot', $M3Vm, 'restore', $UiSnapshot)
                     if ($r.code -ne 0) { throw ($r.out -join ' ') }
+                    $uiSummary.snapshot_restored = $true
                 }
                 Wait-UiPoweroff
                 $uiSummary.vm_final_state = Get-VmState
-                Assert-UiDisk
+                Assert-M4Disk
             }
         }
         if ($script:E2eShots.Count) { Assert-UiScreenshots }

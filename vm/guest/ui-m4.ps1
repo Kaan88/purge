@@ -5,7 +5,8 @@
 #>
 param(
     [Parameter(Mandatory)][ValidateSet(
-        'prepare-portable', 'forced-program-open', 'forced-program-review', 'forced-program-restore',
+        'prepare-portable', 'forced-program-open', 'forced-program-review',
+        'forced-program-history', 'forced-program-restore',
         'forced-folder-refusals', 'forced-folder-scan',
         'external-record', 'external-vendor-uninstall', 'external-open', 'external-review',
         'assist-offline-setup', 'assist-offline-ask',
@@ -31,6 +32,25 @@ function Invoke-M4Control([string]$Id, [int]$TimeoutSec = 25) {
     $w = Wait-E2eElement { Find-E2eById $win $Id } $TimeoutSec -Enabled
     if (-not $w -or -not (Invoke-E2eElement $w.el)) { throw "Could not invoke $Id" }
     $w.el
+}
+
+function Invoke-M4DismissDialogs {
+    # Handle "This needs administrator permission" Continue dialog or takeover ("End it") if shown.
+    for ($i = 0; $i -lt 4; $i++) {
+        $takeover = Find-E2eById $win 'TakeoverEndButton'
+        if ($takeover -and $takeover.Current.IsEnabled) {
+            $null = Invoke-E2eElement $takeover
+            Start-Sleep -Milliseconds 400
+            continue
+        }
+        $cont = Find-E2eDialogButton $win 'Continue'
+        if ($cont -and $cont.Current.IsEnabled) {
+            $null = Invoke-E2eElement $cont
+            Start-Sleep -Milliseconds 400
+            continue
+        }
+        break
+    }
 }
 
 function Set-M4TextField([string]$Id, [string]$Text) {
@@ -76,6 +96,20 @@ function Read-M4Ticks {
     }
 }
 
+function Show-M4LeftoverRow($Row) {
+    # Row activation opens the detail pane and toggles a movable item's checkbox; restore prior state.
+    $null = Invoke-M4Control "Item_$($Row.n)"
+    Start-Sleep -Milliseconds 350
+    $tick = Find-E2eById $win $Row.id
+    if ($Row.enabled -and (Get-E2eToggle $tick) -ne $Row.state) {
+        $null = Invoke-M4Control $Row.id
+        Start-Sleep -Milliseconds 350
+    }
+    if ((Get-E2eToggle (Find-E2eById $win $Row.id)) -ne $Row.state) {
+        throw "Detail inspection changed the tick on $($Row.id)"
+    }
+}
+
 function Get-M4PurgeWindow {
     $proc = Get-Process -Name 'Purge' -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $proc) { throw 'Purge.exe is not running' }
@@ -84,7 +118,11 @@ function Get-M4PurgeWindow {
     $w
 }
 
-function Ensure-M4PurgeWindow {
+function Ensure-M4PurgeWindow([switch]$Restart) {
+    if ($Restart) {
+        Get-Process -Name 'Purge' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 600
+    }
     $proc = Get-Process -Name 'Purge' -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $proc) {
         $launch = LaunchMedium -Exe 'C:\Program Files\Purge\Purge.exe' -Arguments '' -TaskName 'PurgeRigM4Ui'
@@ -108,44 +146,58 @@ try {
         'forced-program-open' {
             $win = Ensure-M4PurgeWindow
             $null = Invoke-M4Control 'NavPrograms'
-            Set-M4TextField 'SearchBox' 'Notepad++'
-            Start-Sleep -Milliseconds 600
-            $row = (Wait-E2eElement {
-                $win.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) |
-                    Where-Object { $_.Current.AutomationId -match '^Program_\d+$' -and $_.Current.Name -match 'Notepad\+\+' } |
-                    Select-Object -First 1
-            } 20).el
-            if (-not $row -or -not (Invoke-E2eElement $row)) { throw 'Could not select Notepad++ in Programs list' }
+            $row = Select-E2eProgramRow $win 'Notepad++' 'Notepad\+\+' 60
+            if (-not $row) { throw 'Could not select Notepad++ in Programs list' }
             Start-Sleep -Milliseconds 500
             Invoke-M4MenuItem 'DMoreButton' 'Force remove'
             $null = Invoke-M4Control 'ForceUnderstandBox'
             # DialogPrimaryButton waits for ARM_DELAY after ForceUnderstandBox is ticked.
             $null = Invoke-M4Control 'DialogPrimaryButton' 30
+            Start-Sleep -Milliseconds 400
+            Invoke-M4DismissDialogs
+            # Capture Step_2 text while the stepper is visible (if already painted).
+            $s2 = Find-E2eById $win 'Step_2'
+            if ($s2) { $record.step2_text = Get-E2eName $s2 }
             $record.program = 'Notepad++'
         }
         'forced-program-review' {
             $win = Get-M4PurgeWindow
+            $step2Text = ''
             $seen = Watch-E2eWindow $win {
-                $texts = Get-E2eTexts $win
-                if ($texts -contains 'Forced scan') { return 'forced' }
+                $s2 = Find-E2eById $win 'Step_2'
+                if ($s2) {
+                    $t = Get-E2eName $s2
+                    if ($t) { $script:capturedStep2 = $t }
+                }
+                $texts = @(Get-E2eTexts $win)
+                if ($texts | Where-Object { $_ -match '^Forced scan\b' }) { return 'forced' }
                 $null
-            } 60
+            } 240
             if ($seen.state -ne 'forced') { throw 'Leftovers page did not show Forced scan' }
             $texts = @(Get-E2eTexts $win)
+            $subtitle = ($texts | Where-Object { $_ -match '^Forced scan\s*·\s*\d+\s+items?$' } | Select-Object -First 1)
+            if (-not $subtitle) { $subtitle = ($texts | Where-Object { $_ -match '^Forced scan\b' } | Select-Object -First 1) }
+            $openRecPath = Join-Path $out 'forced-program-open.json'
+            if ($script:capturedStep2) { $step2Text = $script:capturedStep2 }
+            elseif (Test-Path -LiteralPath $openRecPath) {
+                $or = Read-M4Json $openRecPath
+                if ($or.step2_text) { $step2Text = "$($or.step2_text)" }
+            }
             $ticks = @(Read-M4Ticks)
             $ticked = @($ticks | Where-Object state -eq 'On')
-            $record.forced_banner = ($texts -contains 'Forced scan')
-            $record.step2_skipped = [bool]($texts | Where-Object { $_ -match '(?i)skipped' })
+            $record.forced_subtitle = "$subtitle"
+            $record.forced_banner = ($subtitle -match '^Forced scan\s*·\s*\d+\s+items?$')
+            $record.step2_text = $step2Text
+            $record.step2_skipped = ($step2Text -match 'Not run,\s*skipped')
             $record.initial_tick_count = $ticked.Count
             $record.total_rows = $ticks.Count
             if (-not $record.forced_banner -or $ticked.Count -ne 0) {
-                throw "Expected Forced scan with 0 ticks, got banner=$($record.forced_banner) ticked=$($ticked.Count)"
+                throw "Expected 'Forced scan · N items' with 0 ticks, got subtitle='$subtitle' ticked=$($ticked.Count)"
             }
-            # Hand-tick one file belonging to Notepad++ and record its SHA-256.
+            # Hand-tick exactly one file belonging to Notepad++; untick every inspected row first.
             $choice = $null
             foreach ($r in @($ticks | Where-Object { $_.enabled })) {
-                $null = Invoke-M4Control "Item_$($r.n)"
-                Start-Sleep -Milliseconds 350
+                Show-M4LeftoverRow $r
                 $p = Get-E2eName (Find-E2eById $win 'DPath')
                 if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) {
                     $choice = $r
@@ -155,14 +207,55 @@ try {
                 }
             }
             if (-not $choice) { throw 'No movable file row found in forced scan of Notepad++' }
-            $curState = Get-E2eToggle (Find-E2eById $win $choice.id)
-            if ($curState -ne 'On') { $null = Invoke-M4Control $choice.id }
+            foreach ($t in @(Read-M4Ticks)) {
+                if (($t.state -eq 'On') -ne ($t.id -eq $choice.id)) {
+                    $null = Invoke-M4Control $t.id
+                    Start-Sleep -Milliseconds 250
+                }
+            }
+            $finalTicks = @(Read-M4Ticks | Where-Object state -eq 'On')
+            $footer = Get-E2eName (Find-E2eById $win 'FooterCount')
+            if ($finalTicks.Count -ne 1 -or $finalTicks[0].id -ne $choice.id -or $footer -notmatch '^1 of \d+ selected\b') {
+                throw "Expected exactly 1 selected item before Move, got count=$($finalTicks.Count) footer='$footer'"
+            }
             $record.selected_id = $choice.id
+            $record.selected_tick_count = $finalTicks.Count
+            $record.footer = $footer
+            $record.sessions_before = @(Get-M2Sessions)
             Write-JsonFile $record (Join-Path $out 'forced-program-selected.json')
             $null = Invoke-M4Control 'MoveButton'
+            Start-Sleep -Milliseconds 400
+            Invoke-M4DismissDialogs
+        }
+        'forced-program-history' {
+            $win = Get-M4PurgeWindow
+            $sel = Read-M4Json (Join-Path $out 'forced-program-selected.json')
+            $openHist = (Wait-E2eElement { Find-E2eById $win 'OpenHistory' } 120 -Enabled).el
+            if (-not $openHist) { throw 'Result page did not show OpenHistory' }
+            $newSessions = @(Get-M2Sessions | Where-Object { $_ -notin @($sel.sessions_before) })
+            if ($newSessions.Count -ne 1) { throw "Expected 1 new session after forced move, found $($newSessions.Count)" }
+            $record.session = $newSessions[0]
+            $journalDir = Join-Path $out 'journals'
+            $null = New-Item -ItemType Directory -Force -Path $journalDir
+            $null = Copy-M2Session $record.session $journalDir 'forced-program'
+            if (-not (Invoke-E2eElement $openHist)) { throw 'Could not click OpenHistory' }
+            Start-Sleep -Milliseconds 600
+            $putBack = (Wait-E2eElement {
+                $win.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) |
+                    Where-Object { $_.Current.Name -match '^Put back\b' -and $_.Current.IsEnabled } |
+                    Select-Object -First 1
+            } 30).el
+            if (-not $putBack -or -not (Invoke-E2eElement $putBack)) { throw 'Could not click Put back in History' }
+            Start-Sleep -Milliseconds 400
+            Invoke-M4DismissDialogs
         }
         'forced-program-restore' {
+            $win = Get-M4PurgeWindow
             $sel = Read-M4Json (Join-Path $out 'forced-program-selected.json')
+            $deadline = (Get-Date).AddSeconds(90)
+            while ((Get-Date) -lt $deadline -and -not (Test-Path -LiteralPath $sel.selected_path -PathType Leaf)) {
+                Start-Sleep -Milliseconds 500
+            }
             if (-not (Test-Path -LiteralPath $sel.selected_path -PathType Leaf)) {
                 throw "Restored file not found at $($sel.selected_path)"
             }
@@ -177,57 +270,90 @@ try {
             $win = Ensure-M4PurgeWindow
             $null = Invoke-M4Control 'NavPrograms'
             Invoke-M4MenuItem 'Commands' 'Force remove a folder'
+
+            # Refusal 1: Windows folder (submit through broker if error is not shown immediately).
             Set-M4TextField 'ForcePathField' 'C:\Windows'
-            Start-Sleep -Milliseconds 500
             $winErr = Get-E2eName (Find-E2eById $win 'ForcePathError')
-            if ([string]::IsNullOrWhiteSpace($winErr)) { throw 'Expected ForcePathError for C:\Windows' }
-            $record.windows_folder_error = $winErr
+            if ([string]::IsNullOrWhiteSpace($winErr)) {
+                $box = Find-E2eById $win 'ForceUnderstandBox'
+                if ($box -and (Get-E2eToggle $box) -ne 'On') { $null = Invoke-M4Control 'ForceUnderstandBox' }
+                $null = Invoke-M4Control 'DialogPrimaryButton' 30
+                Start-Sleep -Milliseconds 600
+                $winErr = Get-E2eName (Find-E2eById $win 'ForcePathError')
+            }
+            $record.windows_folder_error = "$winErr"
+            if ($record.windows_folder_error -ne 'This is a Windows folder.') {
+                throw "Unexpected Windows folder refusal: '$($record.windows_folder_error)'"
+            }
 
+            # Refusal 2: Installed app's folder (7-Zip).
             Set-M4TextField 'ForcePathField' $InstalledAppDir
-            Start-Sleep -Milliseconds 500
             $appErr = Get-E2eName (Find-E2eById $win 'ForcePathError')
-            if ([string]::IsNullOrWhiteSpace($appErr)) { throw "Expected ForcePathError for $InstalledAppDir" }
-            $record.installed_app_error = $appErr
+            if ([string]::IsNullOrWhiteSpace($appErr)) {
+                $box = Find-E2eById $win 'ForceUnderstandBox'
+                if ($box -and (Get-E2eToggle $box) -ne 'On') { $null = Invoke-M4Control 'ForceUnderstandBox' }
+                $null = Invoke-M4Control 'DialogPrimaryButton' 30
+                Start-Sleep -Milliseconds 600
+                $appErr = Get-E2eName (Find-E2eById $win 'ForcePathError')
+            }
+            $record.installed_app_error = "$appErr"
+            if ($record.installed_app_error -notmatch '^This folder belongs to .+, which is installed\. Use Uninstall\.$') {
+                throw "Unexpected installed app folder refusal: '$($record.installed_app_error)'"
+            }
 
+            # Portable folder: error clears, submit to start forced scan.
             Set-M4TextField 'ForcePathField' $PortableDir
             Start-Sleep -Milliseconds 500
             $portErr = Get-E2eName (Find-E2eById $win 'ForcePathError')
             if (-not [string]::IsNullOrWhiteSpace($portErr)) { throw "Unexpected ForcePathError for $PortableDir`: $portErr" }
-            $null = Invoke-M4Control 'ForceUnderstandBox'
+            $box = Find-E2eById $win 'ForceUnderstandBox'
+            if ($box -and (Get-E2eToggle $box) -ne 'On') { $null = Invoke-M4Control 'ForceUnderstandBox' }
             $null = Invoke-M4Control 'DialogPrimaryButton' 30
+            Start-Sleep -Milliseconds 400
+            Invoke-M4DismissDialogs
             $record.portable_dir = $PortableDir
         }
         'forced-folder-scan' {
             $win = Get-M4PurgeWindow
             $seen = Watch-E2eWindow $win {
-                if ((Get-E2eTexts $win) -contains 'Forced scan') { return 'forced' }
+                if ((Get-E2eTexts $win) | Where-Object { $_ -match '^Forced scan\b' }) { return 'forced' }
                 $null
-            } 60
+            } 240
             if ($seen.state -ne 'forced') { throw 'Portable folder scan did not show Forced scan' }
+            $texts = @(Get-E2eTexts $win)
+            $subtitle = ($texts | Where-Object { $_ -match '^Forced scan\s*·\s*\d+\s+items?$' } | Select-Object -First 1)
             $ticks = @(Read-M4Ticks)
             $ticked = @($ticks | Where-Object state -eq 'On')
             $folderRow = $ticks | Where-Object { $_.name -match [regex]::Escape($PortableDir) -or $_.name -match 'PurgeRigPortable' } | Select-Object -First 1
-            $record.forced_banner = $true
+            $record.forced_subtitle = "$subtitle"
+            $record.forced_banner = ($subtitle -match '^Forced scan\s*·\s*\d+\s+items?$')
             $record.initial_tick_count = $ticked.Count
             $record.folder_row_found = ($null -ne $folderRow)
             $record.folder_row_unticked = ($null -ne $folderRow -and $folderRow.state -eq 'Off')
-            if ($ticked.Count -ne 0 -or -not $record.folder_row_unticked) {
-                throw "Expected 0 ticks and unticked portable folder row; ticked=$($ticked.Count) found=$($record.folder_row_found)"
+            if (-not $record.forced_banner -or $ticked.Count -ne 0 -or -not $record.folder_row_unticked) {
+                throw "Expected 'Forced scan · N items' with 0 ticks and unticked portable folder row; subtitle='$subtitle' ticked=$($ticked.Count)"
             }
         }
         'external-record' {
             $win = Ensure-M4PurgeWindow
+            $record.sevenzip_installed = [bool](UninstallEntries | Where-Object { $_.name -match '7-Zip' })
+            if (-not $record.sevenzip_installed) { throw '7-Zip must be installed before Record now' }
             $null = Invoke-M4Control 'NavSettings'
             $null = Invoke-M4Control 'RecordNowButton'
+            Start-Sleep -Milliseconds 400
+            Invoke-M4DismissDialogs
             $done = Watch-E2eWindow $win {
+                Invoke-M4DismissDialogs
                 if (Find-E2eById $win 'RecordNowButton') {
                     $st = Get-E2eName (Find-E2eById $win 'RecordStateText')
-                    if ($st -and $st -match '\d+') { return 'recorded' }
+                    if ($st -and $st -match '\b([1-9]\d*)\s+program') { return 'recorded' }
                 }
                 $null
-            } 120
+            } 180
             if ($done.state -ne 'recorded') { throw 'Record now did not complete' }
-            $record.record_state_text = Get-E2eName (Find-E2eById $win 'RecordStateText')
+            $stText = Get-E2eName (Find-E2eById $win 'RecordStateText')
+            $record.record_state_text = "$stText"
+            $record.recorded_count = if ($stText -match '\b(\d+)\s+program') { [int]$Matches[1] } else { 0 }
         }
         'external-vendor-uninstall' {
             $entries = @(UninstallEntries | Where-Object { $_.name -match '7-Zip' })
@@ -239,20 +365,25 @@ try {
             $record.exit_code = $p.ExitCode
         }
         'external-open' {
-            $win = Ensure-M4PurgeWindow
+            # Restart Purge so startup inventory.changes computes the Removed group.
+            $win = Ensure-M4PurgeWindow -Restart
             $null = Invoke-M4Control 'NavPrograms'
-            $btn = (Wait-E2eElement { Find-E2eById $win 'RemovedCheck_0' } 30 -Enabled).el
-            if (-not $btn) { throw 'RemovedCheck_0 ("Check for leftovers") not found in Removed group' }
+            $btn = (Wait-E2eElement { Find-E2eById $win 'RemovedCheck_0' } 45 -Enabled).el
+            if (-not $btn) { throw 'RemovedCheck_0 ("Review leftovers") not found in Removed group' }
             $record.removed_button_name = Get-E2eName $btn
+            if ($record.removed_button_name -ne 'Review leftovers') {
+                throw "Expected RemovedCheck_0 label 'Review leftovers', got '$($record.removed_button_name)'"
+            }
             if (-not (Invoke-E2eElement $btn)) { throw 'Could not invoke RemovedCheck_0' }
+            Start-Sleep -Milliseconds 400
+            Invoke-M4DismissDialogs
         }
         'external-review' {
             $win = Get-M4PurgeWindow
             $seen = Watch-E2eWindow $win {
-                $texts = Get-E2eTexts $win
-                if ($texts -contains 'Removed outside Purge.') { return 'external' }
+                if ((Get-E2eTexts $win) -contains 'Removed outside Purge.') { return 'external' }
                 $null
-            } 60
+            } 240
             if ($seen.state -ne 'external') { throw 'External scan bar did not read "Removed outside Purge."' }
             $ticks = @(Read-M4Ticks)
             $ticked = @($ticks | Where-Object state -eq 'On')
@@ -288,7 +419,7 @@ try {
                 if ((Get-E2eName $b) -in 'Send to Purge VM rig fake provider', 'Send request') { $b }
             } 15 -Enabled).el
             if (-not $send -or -not (Invoke-E2eElement $send)) { throw 'Could not confirm offline assistant request' }
-            $expected = 'No answer from 127.0.0.1:11438. The rest of Purge works without it.'
+            $expected = 'No answer from http://127.0.0.1:11438. The rest of Purge works without it.'
             $seen = Watch-E2eWindow $win {
                 if ((Get-E2eTexts $win) -contains $expected) { return 'offline' }
                 $null
@@ -306,13 +437,18 @@ try {
             $null = New-Item -ItemType Directory -Force -Path $probeDir
             [IO.File]::WriteAllText((Join-Path $probeDir 'probe.txt'), 'probe', (New-Object Text.UTF8Encoding($false)))
             $answerPath = Join-Path $out 'scripted-answer.json'
-            $scripted = @{
-                opinions = @()
-                places = @(
-                    @{ kind = 'dir'; base = 'AppData'; segments = @('7-Zip', 'PurgeRigProbe'); reason = 'Rig positive probe' }
-                    @{ kind = 'dir'; base = 'Windows'; segments = @('System32'); reason = 'Rig refused probe' }
-                )
-                warnings = @()
+            $scripted = [ordered]@{
+                schema = 'purge.assist-out/1'
+                probes = [ordered]@{
+                    schema = 'purge.probes/1'
+                    scan_id = '__SCAN_ID__'
+                    model = 'purge-rig-fake'
+                    probes = @(
+                        [ordered]@{ id = 1; kind = 'dir'; base = '%APPDATA%'; rest = @('7-Zip', 'PurgeRigProbe'); reason = 'named_after_app' }
+                        [ordered]@{ id = 2; kind = 'key'; base = 'HKLM\SOFTWARE'; rest = @('Microsoft', 'Windows', 'CurrentVersion', 'Run'); reason = 'registration' }
+                    )
+                }
+                flags = @()
                 answer = 'Purge VM rig scripted suggestion response.'
             }
             Write-JsonFile $scripted $answerPath
@@ -334,20 +470,23 @@ try {
             } 15 -Enabled).el
             if (-not $send -or -not (Invoke-E2eElement $send)) { throw 'Could not confirm scripted assistant request' }
             $seen = Watch-E2eWindow $win {
-                $texts = Get-E2eTexts $win
+                $texts = @(Get-E2eTexts $win)
                 if ($texts -contains "Done. Every suggestion went through Purge's own rules.") { return 'done' }
                 $null
-            } 45
+            } 60
             if ($seen.state -ne 'done') { throw 'Assistant suggestion evaluation did not finish' }
             $texts = @(Get-E2eTexts $win)
             $ticks = @(Read-M4Ticks)
             $aiRow = $ticks | Where-Object { $_.name -match 'PurgeRigProbe' } | Select-Object -First 1
+            $badgeEl = if ($aiRow) { Find-E2eById $win "AssistBadge_$($aiRow.n)" } else { $null }
+            $badgeLabel = if ($badgeEl) { Get-E2eName $badgeEl } else { '' }
             $record.accepted_found = ($null -ne $aiRow)
             $record.accepted_unticked = ($null -ne $aiRow -and $aiRow.state -eq 'Off')
-            $record.ai_mark_present = [bool]($texts -contains 'AI')
-            $record.refused_shown = [bool]($texts | Where-Object { $_ -match 'System32' })
+            $record.suggested_badge = $badgeLabel
+            $record.suggested_mark_present = ($badgeLabel -eq 'Suggested') -or [bool]($texts -contains 'Suggested')
+            $record.refused_shown = [bool]($texts | Where-Object { $_ -match 'CurrentVersion\\Run|reg\.run|refused' })
             $record.provider = Read-M4Json (Join-Path $out 'provider.json')
-            if (-not $record.accepted_unticked -or -not $record.ai_mark_present -or -not $record.refused_shown -or $record.provider.requests -ne 1) {
+            if (-not $record.accepted_unticked -or -not $record.suggested_mark_present -or -not $record.refused_shown -or $record.provider.requests -ne 1) {
                 throw 'Assistant suggestion verification failed'
             }
             $record.accepted_id = $aiRow.id
@@ -356,9 +495,21 @@ try {
         'assist-suggest-tick' {
             $win = Get-M4PurgeWindow
             $st = Read-M4Json (Join-Path $out 'assist-suggest-state.json')
-            $null = Invoke-M4Control $st.accepted_id
+            foreach ($t in @(Read-M4Ticks)) {
+                if (($t.state -eq 'On') -ne ($t.id -eq $st.accepted_id)) {
+                    $null = Invoke-M4Control $t.id
+                    Start-Sleep -Milliseconds 250
+                }
+            }
+            $finalTicks = @(Read-M4Ticks | Where-Object state -eq 'On')
+            if ($finalTicks.Count -ne 1 -or $finalTicks[0].id -ne $st.accepted_id) {
+                throw "Expected exactly 1 ticked suggested row, got $($finalTicks.Count)"
+            }
             $null = Invoke-M4Control 'MoveButton'
+            Start-Sleep -Milliseconds 400
+            Invoke-M4DismissDialogs
             $record.ticked_id = $st.accepted_id
+            $record.ticked_count = $finalTicks.Count
         }
         'assist-suggest-consent' {
             $dialog = Read-M4Json 'C:\cr\out\m3-e2e\7zip\dialog-plan.json'

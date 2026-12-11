@@ -168,9 +168,9 @@ Read-only planning; nothing was run or changed. Line numbers are at `de88149e`. 
 - **Preflight** lists the five snapshots, and the reserve-stop rehearsal leaves the VM state in place.
 - **Forced, listed program:** step 2 reads as skipped, the Leftovers page shows "Forced scan" and zero ticks. One hand-ticked file moves after the broker's consent and is put back with the same SHA-256.
 - **Forced, folder:** the Windows folder and the installed app's folder are refused with their texts. The portable folder scans forced with zero ticks, and the folder itself is one unticked row.
-- **External:** `RecordStateText` counts 7-Zip after "Record now". After the vendor uninstall the removed group offers "Check for leftovers" and the bar reads "Removed outside Purge." Nothing outside truth is ticked.
-- **Assistant offline:** the pane shows "No answer from 127.0.0.1:11438. The rest of Purge works without it." (`crates/purge-ui-model/src/assist/text.rs:172-176`), and the ticks are unchanged before and after.
-- **Assistant suggestion:** one place is added unticked with the AI mark, and one is refused with its reason. After a hand tick the consent screenshot shows "suggested by the assistant". The provider log shows exactly the expected request count.
+- **External:** `RecordStateText` counts 7-Zip after "Record now". After the vendor uninstall (and restarting Purge so startup `inventory.changes` builds the Removed group), the removed group offers "Review leftovers" (`RemovedCheck_0`) and the bar reads "Removed outside Purge." Nothing outside truth is ticked.
+- **Assistant offline:** the pane shows "No answer from http://127.0.0.1:11438. The rest of Purge works without it." (`crates/purge-ui-model/src/assist/text.rs:172-176`, with the configured scheme), and the ticks are unchanged before and after.
+- **Assistant suggestion:** one place is added unticked with the "Suggested" badge (`AssistBadge_<n>`), and one is refused with its reason. After a hand tick the consent screenshot shows "suggested by the assistant". The provider log shows exactly the expected request count.
   - The builder picks the accepted place from the positive case in `crates/purge-scan/tests/probe/main.rs` and plants the same shape in the guest.
 - **Safety:** both drives finish above 5 GiB, the VM ends powered off at `purge-022-base`, and every screenshot passes the size and variation check (`rig-ui-run.ps1:72-90`).
 - **Evidence:** `C:\purge-build\m4m6\ui-m4-<name>\` with phase logs, screenshots, guest records, journals, `summary.json` and `SHA256SUMS.txt`.
