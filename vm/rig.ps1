@@ -157,13 +157,20 @@ $script:RigLogFile = $null
 $script:RigGuestPollCheck = $null
 $script:RigDiskStop = $false
 $script:RigRamStop = $false
-if ($script:OnWindows -and $env:RIG_E_RESERVE_GIB) {
-    $script:RigEReserve = [double]$env:RIG_E_RESERVE_GIB * 1GB
+if ($script:OnWindows -and ($env:RIG_C_RESERVE_GIB -or $env:RIG_E_RESERVE_GIB)) {
+    $script:RigDriveReserves = @{
+        C = [double]$env:RIG_C_RESERVE_GIB * 1GB
+        E = [double]$env:RIG_E_RESERVE_GIB * 1GB
+    }
     $script:RigGuestPollCheck = {
-        $free = (Get-PSDrive -Name E).Free
-        if ($free -lt $script:RigEReserve) {
-            $script:RigDiskStop = $true
-            throw "E: reached the VM run's free-space reserve ($free bytes remain)"
+        foreach ($drive in 'C', 'E') {
+            $reserve = $script:RigDriveReserves[$drive]
+            if ($reserve -le 0) { continue }
+            $free = (Get-PSDrive -Name $drive).Free
+            if ($free -lt $reserve) {
+                $script:RigDiskStop = $true
+                throw "${drive}: reached the VM run's free-space reserve ($free bytes remain)"
+            }
         }
     }
 }
