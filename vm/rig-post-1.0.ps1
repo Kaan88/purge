@@ -145,15 +145,20 @@ try {
 } finally {
     try {
         if ($ownsVm) {
+            # A required save that failed keeps the VM state (no restore): the evidence is still on its disk.
+            $evidenceSaveFailed = $false
             try {
                 if ((Get-VmState) -eq 'running') {
-                    Save-UiGuestEvidence 'post-release phases' 'post-1.0' -Required:($uiSummary.result -eq 'passed')
-                    Save-UiGuestEvidence 'release setup' 'ui-run' -Required:($uiSummary.result -eq 'passed')
+                    try {
+                        Save-UiGuestEvidence 'post-release phases' 'post-1.0' -Required:($uiSummary.result -eq 'passed')
+                        Save-UiGuestEvidence 'release setup' 'ui-run' -Required:($uiSummary.result -eq 'passed')
+                    } catch { $evidenceSaveFailed = $true; throw }
                     if ($Check -eq 'downgrade') { Save-UiGuestEvidence 'quarantine phases' 'm3-e2e' }
                 }
             } finally {
                 Stop-UiVm
-                if (-not $script:PostDiskLow -and (-not $KeepFailedState -or $uiSummary.result -eq 'passed')) {
+                if ($evidenceSaveFailed) { Write-RigLog "  kept the state of ${M3Vm}: required guest evidence was not saved (no restore of $UiSnapshot)" }
+                elseif (-not $script:PostDiskLow -and (-not $KeepFailedState -or $uiSummary.result -eq 'passed')) {
                     $r = Invoke-VBox @('snapshot', $M3Vm, 'restore', $UiSnapshot)
                     if ($r.code -ne 0) { throw ($r.out -join ' ') }
                 }

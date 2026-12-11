@@ -1072,7 +1072,18 @@ function Invoke-M3E2eApp($AppDef, [bool]$Undo, [string]$Base, [string]$Dir = '',
         Write-RigLog "  !! $id`: $($rec.error)"
         $script:M3Fail = $true
     } finally {
-        if ($booted -and (Get-VmState) -eq 'running') {
+        if ($booted -and (Get-VmState) -eq 'running' -and ($script:RigDiskStop -or $script:RigRamStop)) {
+            # Stopped at the laptop reserve: no finish job (its poll would stop again), the app's guest folder as it is.
+            $rec.stopped = $true
+            $script:M3Fail = $true
+            try {
+                $g = Join-Path $script:E2eDir 'guest'
+                if (Test-Path -LiteralPath $g) { Remove-Item -LiteralPath $g -Recurse -Force }
+                $c = Invoke-Guest @('copyfrom', '--recursive', "C:\cr\out\m3-e2e\$id", $g)
+                if ($c.code -eq 0) { $rec.pulled = 'partial'; Write-RigLog "  partial guest outputs in $g" }
+                else { Write-RigLog "  !! partial guest copy of $id failed: $($c.out -join ' ')" }
+            } catch { Write-RigLog "  !! partial guest copy of $id`: $($_.Exception.Message)" }
+        } elseif ($booted -and (Get-VmState) -eq 'running') {
             try {
                 $null = Invoke-M3E2ePhase 'finish' $id -TimeoutSec 1800
                 $zip = Join-Path $script:E2eDir 'guest.zip'
@@ -1203,6 +1214,13 @@ function Invoke-M3E2e {
         $skip = $(if ($smoke -and $smoke.skips -and $smoke.skips.Contains("$($a.id)")) { "$($smoke.skips["$($a.id)"])" } else { '' })
         $sum.apps += Invoke-M3E2eApp $a ($undo -contains "$($a.id)") $base -Ambient $ambRec -SkipReason $skip
         [IO.File]::WriteAllText((Join-Path $M3.evidence 'summary.json'), (ConvertTo-Json $sum -Depth 10), (New-Object System.Text.UTF8Encoding($false)))
+        if ($script:RigDiskStop -or $script:RigRamStop) {
+            # No next app: its restore is refused (Restore-BaseOnce) and the guest keeps what was pulled.
+            $sum.stopped = "laptop resource reserve after $($a.id)"
+            $script:M3Fail = $true
+            Write-RigLog "  !! stopped at the laptop resource reserve after $($a.id); the remaining apps are not run"
+            break
+        }
     }
     $sum.ended = (Get-Date).ToString('o')
     $sum.failed_step = $script:M3Fail

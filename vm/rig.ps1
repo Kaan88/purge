@@ -338,6 +338,9 @@ function Save-BootDiag([string]$Dir = '', [string]$Tag = 'boot') {
 # One restore and boot (Restore-Base's body before the retry).
 function Restore-BaseOnce {
     param([string]$Snapshot = 'rig-base', [int]$AgentTimeoutSec = 300, [string]$ExecutionEngine = '', [switch]$No3D)
+    # Once the laptop reserve stopped the run, nothing is powered off or restored: the running guest may still hold the
+    # evidence the caller pulls (Restore-Base does not retry this).
+    if ($script:RigDiskStop -or $script:RigRamStop) { throw "restore of $Snapshot refused: the run stopped at the laptop resource reserve" }
     $measureSpace = $script:OnWindows -and $env:RIG_E_RESERVE_GIB
     if ($measureSpace) { $freeBefore = (Get-PSDrive -Name E).Free }
     $st = Get-VmState

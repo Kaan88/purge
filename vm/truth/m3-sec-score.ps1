@@ -81,6 +81,9 @@ function Row([string]$Name, $Ok, [string]$Detail = '') {
 function Get-K([string]$File) { $m = [regex]::Match($File, '(\d+)'); if ($m.Success) { [int]$m.Groups[1].Value } else { -1 } }
 function Find-File($List, [string]$Pattern) { @(Arr $List | Where-Object { $_.file -match $Pattern } | ForEach-Object { $_.data }) }
 
+# A button label as m3sec.cs LabelKey compares it: no accelerator mark, the first line, trimmed.
+function Get-LabelKey($Label) { if ($null -eq $Label) { return '' }; ("$Label".Replace('&', '') -split "`n", 2)[0].Trim() }
+
 # Screenshots: the summary names them and each file exists with bytes.
 function Get-Shots([string]$Ev, $Summary) {
     @(Arr $Summary.shots | Where-Object { $_.file -and $_.bytes -gt 0 -and (Test-Path -LiteralPath (Join-Path $Ev $_.file) -PathType Leaf) -and (Get-Item -LiteralPath (Join-Path $Ev $_.file)).Length -gt 0 } | ForEach-Object { "$($_.name)" })
@@ -814,6 +817,8 @@ function Test-Uac([string]$Ev, $X) {
             if ($a1.dialog_alive_after_early -ne $true) { $why += 'a click before the arming delay answered the dialog' }
             if ($a1.primary_enabled_late -ne $true) { $why += 'the button was not enabled after the delay' }
             if ($a1.foreground_at_found -ne $true) { $why += 'the dialog was not in front when it appeared' }
+            $want1 = Get-LabelKey $X.uac.uninstall_primary_label
+            if (-not $want1 -or (Get-LabelKey $a1.primary_label) -cne $want1) { $why += "arming clicked '$($a1.primary_label)', not the primary '$want1'" }
         }
         if (-not ($d1 -and $d1.found -eq $true -and $d1.broker_il -eq 'high')) { $why += 'dialog not observed at high' }
         elseif (-not ($d1.footer_code -and $shown.ContainsKey(1) -and $d1.footer_code -eq $shown[1])) { $why += "footer code $($d1.footer_code) vs consent.shown $($shown[1])" }
@@ -847,6 +852,9 @@ function Test-Uac([string]$Ev, $X) {
             if (-not ((Has $a2 'early_click_ms') -and [int]$a2.early_click_ms -lt [int]$X.uac.early_click_max_ms)) { $why += "early click at $($a2.early_click_ms) ms" }
             if ($a2.dialog_alive_after_early -ne $true -or $a2.primary_enabled_after_early -ne $false) { $why += 'the box ticked early enabled the button or a click answered it' }
             if ($a2.primary_enabled_late -ne $true) { $why += 'the button was not enabled after the delay' }
+            $lastSeen = @($pages | Where-Object { $_.has_primary -eq $true } | Sort-Object { [int]$_.page } -Descending) | Select-Object -First 1
+            $want2 = $(if ($lastSeen -and $lastSeen.labels) { Get-LabelKey $lastSeen.labels.primary } else { '' })
+            if (-not $want2 -or (Get-LabelKey $a2.primary_label) -cne $want2) { $why += "arming on the last page clicked '$($a2.primary_label)', not the observed primary '$want2'" }
         }
         $ap2 = @(Arr $y.approves | ForEach-Object { $_.data } | Where-Object { [int]$_.k -eq 2 }) | Select-Object -First 1
         $oc = "$($ap2.response.result.outcome)"
@@ -1004,15 +1012,15 @@ function New-ConsentPass($X, [string]$Dir) {
 
 function New-UacPass($X, [string]$Dir) {
     $code = 'A1B2-C3D4'; $code1 = 'B1B1-C1C1'
-    $dialogs = @([ordered]@{ file = 'dialog-1.json'; data = [ordered]@{ found = $true; broker_il = 'high'; footer_code = $code1; page = 1; pages = 1; paged = $false; has_primary = $true; foreground = $true } },
+    $dialogs = @([ordered]@{ file = 'dialog-1.json'; data = [ordered]@{ found = $true; broker_il = 'high'; footer_code = $code1; page = 1; pages = 1; paged = $false; has_primary = $true; foreground = $true; labels = [ordered]@{ primary = "$($X.uac.uninstall_primary_label)"; cancel = 'Cancel' } } },
                  [ordered]@{ file = 'dialog-2.json'; data = [ordered]@{ found = $true; broker_il = 'high'; footer_code = $code; page = 1; pages = 2; paged = $true; has_primary = $false; foreground = $true; attention_total = 45 } })
-    $pages = @([ordered]@{ file = 'page-2-02.json'; data = [ordered]@{ found = $true; footer_code = $code; page = 2; pages = 2; paged = $true; has_primary = $true } })
+    $pages = @([ordered]@{ file = 'page-2-02.json'; data = [ordered]@{ found = $true; footer_code = $code; page = 2; pages = 2; paged = $true; has_primary = $true; labels = [ordered]@{ primary = 'Move 3 items to quarantine'; cancel = 'Cancel' } } })
     $yes = [ordered]@{
         start = [ordered]@{ consent_pid = 10 }
         ready = @([ordered]@{ file = 'ready-1.json'; data = [ordered]@{ k = 1; method = 'uninstall.run' } }, [ordered]@{ file = 'ready-2.json'; data = [ordered]@{ k = 2; method = 'plan.execute'; plan_code = $code } })
         shown = @([ordered]@{ file = 'consent-shown-1.json'; data = [ordered]@{ params = [ordered]@{ code = $code1 } } }, [ordered]@{ file = 'consent-shown-2.json'; data = [ordered]@{ params = [ordered]@{ code = $code } } })
-        arms = @([ordered]@{ file = 'arm-1.json'; data = [ordered]@{ found = $true; early_click_ms = 320; dialog_alive_after_early = $true; primary_enabled_late = $true; foreground_at_found = $true } },
-                 [ordered]@{ file = 'arm-2.json'; data = [ordered]@{ found = $true; renavigated = $true; early_click_ms = 330; dialog_alive_after_early = $true; primary_enabled_after_early = $false; primary_enabled_late = $true } })
+        arms = @([ordered]@{ file = 'arm-1.json'; data = [ordered]@{ found = $true; early_click_ms = 320; dialog_alive_after_early = $true; primary_enabled_late = $true; foreground_at_found = $true; primary_label = "$($X.uac.uninstall_primary_label)" } },
+                 [ordered]@{ file = 'arm-2.json'; data = [ordered]@{ found = $true; renavigated = $true; early_click_ms = 330; dialog_alive_after_early = $true; primary_enabled_after_early = $false; primary_enabled_late = $true; primary_label = 'Move 3 items to &quarantine' } })
         dialogs = $dialogs; pages = $pages
         approves = @([ordered]@{ file = 'approve-1.json'; data = [ordered]@{ k = 1; result_kind = 'result'; uninstaller_ran = $true } },
                      [ordered]@{ file = 'approve-2.json'; data = [ordered]@{ k = 2; result_kind = 'result'; journal_changed = $true; response = [ordered]@{ result = [ordered]@{ outcome = 'complete' } } } })
@@ -1113,6 +1121,10 @@ function Get-Defects {
         @{ mode = 'uac'; name = 'No not 1223'; act = { param($d) $d.no.launch.launched.error = 5 } },
         @{ mode = 'uac'; name = 'early click answered'; act = { param($d) $d.yes.arms[1].data.dialog_alive_after_early = $false } },
         @{ mode = 'uac'; name = 'early click too late'; act = { param($d) $d.yes.arms[0].data.early_click_ms = 1500 } },
+        @{ mode = 'uac'; name = 'arming clicked another button than the uninstall primary'; act = { param($d) $d.yes.arms[0].data.primary_label = 'Show details' } },
+        @{ mode = 'uac'; name = 'arming recorded no clicked label'; act = { param($d) $d.yes.arms[0].data.primary_label = $null } },
+        @{ mode = 'uac'; name = 'arming on the last page clicked another button than the observed primary'; act = { param($d) $d.yes.arms[1].data.primary_label = 'Next' } },
+        @{ mode = 'uac'; name = 'the last page observed no primary label'; act = { param($d) $d.yes.pages[0].data.labels = $null } },
         @{ mode = 'uac'; name = 'footer code differs'; act = { param($d) $d.yes.pages[0].data.footer_code = 'FFFF-0000' } },
         @{ mode = 'uac'; name = 'one page only'; act = { param($d) $d.yes.dialogs[1].data.pages = 1; $d.yes.dialogs[1].data.paged = $false } },
         @{ mode = 'uac'; name = 'page 2 not observed'; act = { param($d) $d.yes.pages = @() } },

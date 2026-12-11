@@ -46,7 +46,9 @@ function Invoke-VBox([string[]] $A) {
             throw ("Free laptop RAM {0:N2} GiB is below the boot reserve of 6 GiB" -f $free)
         }
     }
-    if ($A[0] -eq 'guestcontrol' -and $A -notcontains 'copyfrom') { Assert-B10Space }
+    # Once stopped, guest calls are the stopped run's evidence (Pull-Run's listing and copies, a pack, stat): let them
+    # through; restores and boots stay refused above.
+    if ($A[0] -eq 'guestcontrol' -and $A -notcontains 'copyfrom' -and -not $script:B10ReserveStop) { Assert-B10Space }
     & $script:B10VBox $A
 }
 

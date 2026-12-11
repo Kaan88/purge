@@ -45,6 +45,8 @@ Check 'expectations parse' ($x.schema -eq 'purge.rig.m3rec.expect/1')
     Check 'steps: a step past N is refused' $threw
     $threw = $false; try { $null = Get-RecStepList 0 } catch { $threw = $true }
     Check 'steps: an empty calibration journal is refused' $threw
+    $threw = $false; try { $null = Get-RecStepList 4 @(0) } catch { $threw = $true }
+    Check 'steps: step 0 (a round k00-...) is refused' $threw
     Check 'round names' ((Get-RecRoundName 3 'resume') -eq 'k03-resume' -and (Get-RecRoundName 12 'rollback') -eq 'k12-rollback')
     # The scorer builds the same names.
     Check 'round names as the scorer spells them' ((Get-RecRoundName 7 'rollback') -eq ('k{0:D2}-{1}' -f 7, 'rollback'))
@@ -64,6 +66,58 @@ Check 'expectations parse' ($x.schema -eq 'purge.rig.m3rec.expect/1')
     Check 'payload hash: follows the content' ($h1 -ne (Get-RecPayloadHash @($a, (Join-Path $Work 'missing.bin'))))
     Check 'dot-sourced: no evidence directory made' (-not (Test-Path -LiteralPath 'unused'))
     Check 'the guest files pushed exist' (@($RecGuestScripts | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Guest $_)) }).Count -eq 0)
+
+    # The laptop reserve (VBoxManage and the guest faked; the overrides stay in this block).
+    & {
+        $script:vbox = New-Object System.Collections.ArrayList
+        function Invoke-VBox([string[]]$A) {
+            [void]$script:vbox.Add(($A -join ' '))
+            if ($A[0] -eq 'startvm') { throw 'fake: no boot' }
+            [pscustomobject]@{ code = 0; out = @('VMState="poweroff"') }
+        }
+        foreach ($stop in 'RigDiskStop', 'RigRamStop') {
+            $script:vbox.Clear(); Set-Variable -Scope Script -Name $stop -Value $true
+            $msg = ''; try { Restore-BaseOnce -Snapshot 'rig-base' } catch { $msg = $_.Exception.Message }
+            Set-Variable -Scope Script -Name $stop -Value $false
+            Check "Restore-BaseOnce: refused after a $stop, nothing powered off or restored" ($msg -match 'refused' -and $script:vbox.Count -eq 0) "$msg; calls: $(@($script:vbox) -join ' | ')"
+        }
+
+        $M3.evidence = $Work
+        $dest = Join-Path $Work 'rounds\k01-resume\guest'
+        $script:guestCalls = New-Object System.Collections.ArrayList
+        function Invoke-Guest([string[]]$Sub) { [void]$script:guestCalls.Add(($Sub -join ' ')); [pscustomobject]@{ code = 0; out = @() } }
+        function Invoke-RecPhase { $script:RigDiskStop = $true; throw 'E: reached the reserve' }
+        $ok = Receive-RecGuest 'k01-resume' $dest
+        Check 'Receive-RecGuest: the reserve tripping during the pack falls back to a direct copy' ($ok -eq $true -and (@($script:guestCalls) -join '|') -ceq "copyfrom --recursive C:\cr\out\m3-recover $dest") (@($script:guestCalls) -join ' | ')
+        $script:guestCalls.Clear()
+        $ok = Receive-RecGuest 'k01-resume' $dest
+        Check 'Receive-RecGuest: once stopped, no pack job, the direct copy' ($ok -eq $true -and (@($script:guestCalls) -join '|') -ceq "copyfrom --recursive C:\cr\out\m3-recover $dest")
+        $script:RigDiskStop = $false
+        function Invoke-RecPhase { throw 'agent gone' }
+        $threw = $false; try { $null = Receive-RecGuest 'x' $dest } catch { $threw = $true }
+        Check 'Receive-RecGuest: another pack failure is not hidden' $threw
+        function Invoke-RecPhase { 'M3R PACK x 1' }
+        function Invoke-Guest([string[]]$Sub) { [pscustomobject]@{ code = 1; out = @('fake: copy failed') } }
+        Check 'Receive-RecGuest: a failed copy says so' ((Receive-RecGuest 'x' $dest) -eq $false)
+
+        # A round whose evidence was not pulled ends the campaign before the next restore.
+        $script:restores = 0
+        function Initialize-RecBase { }
+        function Restore-RecFixture { $script:restores++ }
+        function Save-RecShot { }
+        function Write-RecSummary { }
+        function Get-VmState { 'running' }
+        function Invoke-RecPhase([string]$Phase, [string]$Tag = '') { if ($Tag -eq '0') { 'M3R ARM 0 lines=3' } else { 'M3R ARM 1 state=finished_before_target' } }
+        function Receive-RecGuest([string]$Name, [string]$Dest) { $Name -eq 'cal' }
+        $RC.no_ui = $true; $RC.rounds = 'k01-resume,k02-resume'; $RC.steps = @()
+        $script:RecRounds.Clear()
+        $msg = ''; try { Invoke-RecRecover } catch { $msg = $_.Exception.Message }
+        Check 'm3-recover: a round not pulled stops the campaign before the next restore' ($msg -match 'not pulled' -and $script:RecRounds.Count -eq 1 -and $script:RecRounds[0].pulled -eq $false -and $script:restores -eq 2) "$msg; rounds $($script:RecRounds.Count), restores $($script:restores)"
+        function Receive-RecGuest([string]$Name, [string]$Dest) { $false }
+        $script:RecRounds.Clear(); $script:restores = 0
+        $msg = ''; try { Invoke-RecRecover } catch { $msg = $_.Exception.Message }
+        Check 'm3-recover: calibration evidence not pulled stops before the first round' ($msg -match 'calibration' -and $script:RecRounds.Count -eq 0 -and $script:restores -eq 1) $msg
+    }
 }
 
 # --------------------------------------------------------------------- host and guest agree on phase names
@@ -86,6 +140,35 @@ $ops = @([regex]::Matches($guestText, "op = '([a-z_]+)'") | ForEach-Object { $_.
 $missing = @($ops | Where-Object { $cs -notmatch ('case "' + [regex]::Escape($_) + '":') -and $m3sec -notmatch ('case "' + [regex]::Escape($_) + '":') })
 Check 'every client step the guest asks for has a case' ($missing.Count -eq 0) ($missing -join ', ')
 
+# ------------------------------------------------------- guest store truth (Get-StoreTruth on a temporary store)
+$fn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-StoreTruth' }, $true)
+Check 'guest: Get-StoreTruth found' ($null -ne $fn)
+if ($fn) {
+    & {
+        function NowIso { 't' }
+        function Read-Json([string]$Path) { if (Test-Path -LiteralPath $Path) { Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json } }
+        $Sessions = Join-Path $Work 'sessions'; $Quarantine = Join-Path $Work 'quarantine'
+        . ([scriptblock]::Create($fn.Extent.Text))
+        $truth = {
+            param([string[]]$Lines)
+            $sd = Join-Path $Sessions 's1'; New-Item -ItemType Directory -Force $sd | Out-Null
+            [IO.File]::WriteAllText((Join-Path $sd 'journal.jsonl'), (($Lines -join "`n") + "`n"))
+            Get-StoreTruth 's1'
+        }
+        $head = @('{"rec":"header","v":1}', '{"rec":"intent","op":1}', '{"rec":"done","op":1}')
+        $t = & $truth ($head + '{"rec":"group_end","group":1,"ops":1,"registry_flushed":true}')
+        Check 'store truth: a marked last group_end is flushed' ($t.last_group_end_flushed -eq $true -and $t.journal_last_rec -eq 'group_end' -and $t.journal_lines -eq 4) "$($t.last_group_end_flushed) $($t.journal_last_rec) $($t.journal_lines)"
+        $t = & $truth ($head + '{"rec":"group_end","group":1,"ops":1}')
+        Check 'store truth: an unmarked group_end (older journal) is not flushed' ($t.last_group_end_flushed -eq $false)
+        $t = & $truth (@('{"rec":"header","v":1}', '{"rec":"group_end","group":1,"ops":1,"registry_flushed":true}', '{"rec":"intent","op":2}', '{"rec":"done","op":2}', '{"rec":"group_end","group":2,"ops":1}'))
+        Check 'store truth: the last group_end decides, not an earlier marked one' ($t.last_group_end_flushed -eq $false)
+        $t = & $truth $head
+        Check 'store truth: no group_end, no flush mark' ($null -eq $t.last_group_end_flushed -and $t.journal_last_rec -eq 'done')
+    }
+}
+$model = [IO.File]::ReadAllText((Join-Path $Repo 'crates\purge-model\src\exec\journal.rs'))
+Check 'journal: group_end is written with "registry_flushed":true as the guest matches it' ($model.Contains('"rec":"group_end","group":2,"ops":64,"registry_flushed":true') -and $guestText.Contains("'" + '"registry_flushed":true' + "'"))
+
 # ------------------------------------------------------------- the strings the rig looks for are the product's
 $view = [IO.File]::ReadAllText((Join-Path $Repo 'bins\purge-broker\src\consent\view.rs'))
 Check 'labels: resume and rollback buttons as the broker draws them' ($view.Contains('"' + $x.recover.labels.resume + '"') -and $view.Contains('"' + $x.recover.labels.rollback + '"') -and $x.owner.resume_label -eq $x.recover.labels.resume)
@@ -98,6 +181,18 @@ foreach ($source in @(
     foreach ($label in $source.labels) { Check "ui string $label" ($text.Contains('"' + $label + '"')) $source.path }
 }
 Check 'cs: the UI strings uihist looks for' ($cs.Contains('"NavHistory"') -and $cs.Contains('"CheckInterrupted"') -and $cs.Contains('"The session was not recorded completely."'))
+$historyRs = [IO.File]::ReadAllText((Join-Path $Repo 'bins\purge-ui\src\screens\history.rs'))
+Check 'ui ids: RecoverResume and RecoverRollBack as History draws them and uihist presses them' ($historyRs.Contains('id("RecoverResume")') -and $historyRs.Contains('id("RecoverRollBack")') -and $cs.Contains('"RecoverResume"') -and $cs.Contains('"RecoverRollBack"'))
+$screensRs = [IO.File]::ReadAllText((Join-Path $Repo 'bins\purge-ui\src\screens\mod.rs'))
+Check 'ui ids: DialogPrimaryButton is the explanation''s Continue that uihist presses' ($screensRs -match 'id\("DialogPrimaryButton"\),\s*"Continue"' -and $cs.Contains('UiFindId(win, "DialogPrimaryButton")') -and $cs.Contains('button.Current.Name == "Continue"'))
+# Only the first sentence: the rest of the banner text is worded elsewhere.
+$firstSentence = 'Resume finishes what it started; Roll back puts back what it changed.'
+$uiText = [IO.File]::ReadAllText((Join-Path $Repo 'crates\purge-ui-model\src\history\text.rs'))
+Check 'ui string: RECOVERY_TEXT starts with the sentence uihist looks for' ($uiText.Contains('RECOVERY_TEXT: &str = "' + $firstSentence) -and $cs.Contains('RecoveryInstructions = "' + $firstSentence + '"'))
+# m3-uac: the arming test's label of the uninstall dialog (m3sec.cs arm) is the broker's.
+$m3secPs = [IO.File]::ReadAllText((Join-Path $Guest 'm3-sec.ps1'))
+$secX = Get-Content -LiteralPath (Join-Path $Vm 'truth\m3-sec-expect.json') -Raw | ConvertFrom-Json
+Check 'labels: the uninstall.run primary the arming test clicks is the broker''s' ($secX.uac.uninstall_primary_label -and $view.Contains('"' + $secX.uac.uninstall_primary_label + '"') -and $m3secPs.Contains("`$UninstallPrimaryLabel = '" + $secX.uac.uninstall_primary_label + "'"))
 $fault = [IO.File]::ReadAllText((Join-Path $Repo 'crates\purge-exec\src\fault.rs'))
 Check 'journal record names the watcher matches (undo_intent)' ($fault.Contains('`undo_intent`') -and $guestText.Contains('"rec":"undo_intent"'))
 

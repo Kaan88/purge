@@ -19,6 +19,10 @@ foreach ($path in $evidence, "$evidence-console.log", "$evidence-score.log", "$e
     if (Test-Path -LiteralPath $path) { throw "Run path already exists: $path" }
 }
 if (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue) { throw "Task already exists: $task" }
+# The principal the earlier post-1.0 tasks run as, looked up before anything is written: no launcher is left behind
+# when it is missing.
+$principal = (Get-ScheduledTask -TaskName 'PurgePost10-downgrade-01' -ErrorAction Stop).Principal
+if (-not $principal) { throw 'No principal on the task PurgePost10-downgrade-01' }
 $passwordFile = 'C:\Users\kaank\Downloads\secrets\Inbound-Win11-Test.txt'
 if ([IO.File]::ReadAllText($passwordFile) -match '(?im)^\s*password\s*=') { throw 'Expected the original bare VirtualBox password file' }
 $lines = @(
@@ -35,7 +39,6 @@ $lines = @(
 )
 $lines | Set-Content -LiteralPath $launcher -Encoding ASCII
 $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument ('/d /c ""{0}""' -f $launcher)
-$principal = (Get-ScheduledTask -TaskName 'PurgePost10-downgrade-01').Principal
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 10)
 $null = Register-ScheduledTask -TaskName $task -Action $action -Principal $principal -Settings $settings
 Start-ScheduledTask -TaskName $task

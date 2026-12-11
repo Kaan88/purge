@@ -204,12 +204,14 @@ try {
                 $record.local_consent = $true
             }
             $deadline = (Get-Date).AddSeconds(15)
+            # Not $profile: that is PowerShell's automatic variable (the profile path) when the file never appears.
+            $savedSettings = $null
             do {
-                if (Test-Path -LiteralPath $settings) { $profile = Read-PostJson $settings; break }
+                if (Test-Path -LiteralPath $settings) { $savedSettings = Read-PostJson $settings; break }
                 Start-Sleep -Milliseconds 400
             } while ((Get-Date) -lt $deadline)
-            $endpoint = @($profile.endpoints | Where-Object name -eq $profileName)
-            if ($endpoint.Count -ne 1 -or -not $profile.credential_profile -or -not $endpoint[0].has_key -or
+            $endpoint = @($savedSettings.endpoints | Where-Object name -eq $profileName)
+            if ($endpoint.Count -ne 1 -or -not $savedSettings.credential_profile -or -not $endpoint[0].has_key -or
                 $endpoint[0].credential_id -notmatch '^profile-[a-f0-9]+/slot-') { throw '1.0 did not save the scoped Assistant profile' }
             $record.credential_target = 'Purge/assistant/' + $endpoint[0].credential_id
             $record.key_matches = [PurgePostDesktop]::MatchesKey($record.credential_target, $dummy)

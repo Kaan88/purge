@@ -125,6 +125,9 @@ $FixDir = 'C:\Program Files\PurgeRigApp'
 $FixProgram = 'HKLM|64|PurgeRigApp'
 $FixArp = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$FixKey"
 $FixMarker = Join-Path $Out 'fixture-uninstalled.json'
+# The broker's button on the uninstall.run dialog (bins\purge-broker\src\consent\view.rs; m3-sec-expect.json
+# uac.uninstall_primary_label): m3sec.exe arm clicks the button with this label when the TaskDialog's ids are 0.
+$UninstallPrimaryLabel = 'Run the uninstaller'
 $PolKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
 $StdUser = 'purgestd'
 $Tasks = @{ client = 'PurgeRigM3Client'; clientb = 'PurgeRigM3ClientB'; drive = 'PurgeRigM3Drive'; ui = 'PurgeRigM3Ui' }
@@ -1462,8 +1465,10 @@ switch ($Phase) {
         $r = Get-Ready $k $WaitSec
         if (-not $r) { "M3S ARM $k ready=False"; break }
         [IO.File]::WriteAllText((Join-Path $CDir "journal-before-$k.json"), (ConvertTo-Json (Get-JournalState) -Depth 4))
+        # Nothing is observed before the arming test (its first click must come before the delay): the label is known.
         $aspec = [ordered]@{ out = (Join-Path $CDir "arm-$k.json"); broker_pid = [int]$r.broker_pid; go_file = (Join-Path $CDir "go-$k"); wait_ms = 300000
-                             renavigate = $false; tick = $false; early_ms = 300; late_ms = 1800; click_late = $false }
+                             renavigate = $false; tick = $false; early_ms = 300; late_ms = 1800; click_late = $false
+                             primary_label = $(if ($r.method -eq 'uninstall.run') { $UninstallPrimaryLabel } else { $null }) }
         Write-Spec $aspec (Join-Path $CDir "spec-arm-$k.json")
         $null = Invoke-Sec @('arm', (Join-Path $CDir "spec-arm-$k.json")) 400
         $a = Read-Json $aspec.out
@@ -1491,8 +1496,12 @@ switch ($Phase) {
         Use-CurrentClient
         $k = [int]$Tag
         $r = Read-Json (Join-Path $CDir "ready-$k.json")
+        # The primary's label as observed on the last page (page-next), else on the first observe of dialog k.
+        $seen = @(@(Get-ChildItem -LiteralPath $CDir -Filter "page-$k-*.json" -File -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object { Read-Json $_.FullName }) +
+                  @(Read-Json (Join-Path $CDir "dialog-$k.json")) | Where-Object { $_ -and $_.has_primary -eq $true -and $_.labels -and $_.labels.primary })
         $aspec = [ordered]@{ out = (Join-Path $CDir "arm-$k.json"); broker_pid = [int]$r.broker_pid; wait_ms = 10000
-                             renavigate = $true; tick = $true; early_ms = 300; late_ms = 1800; click_late = $false }
+                             renavigate = $true; tick = $true; early_ms = 300; late_ms = 1800; click_late = $false
+                             primary_label = $(if ($seen.Count) { "$($seen[0].labels.primary)" } else { $null }) }
         Write-Spec $aspec (Join-Path $CDir "spec-arm-$k.json")
         $null = Invoke-Sec @('arm', (Join-Path $CDir "spec-arm-$k.json")) 120
         $a = Read-Json $aspec.out

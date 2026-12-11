@@ -522,6 +522,31 @@ static partial class M3Sec {
         return found;
     }
 
+    // A label as the rig compares it: no accelerator mark, the first line (a command link's note follows a newline).
+    static string LabelKey(string label) {
+        if (label == null) return "";
+        string t = label.Replace("&", "");
+        int nl = t.IndexOf('\n');
+        if (nl >= 0) t = t.Substring(0, nl);
+        return t.Trim();
+    }
+
+    // The visible Button child whose label is the primary's (never Next, Back or Cancel), or zero.
+    static IntPtr ButtonByLabel(IntPtr dlg, string primaryLabel) {
+        IntPtr found = IntPtr.Zero;
+        string want = LabelKey(primaryLabel);
+        if (want.Length == 0) return found;
+        EnumChildWindows(dlg, (c, l) => {
+            var cls = new StringBuilder(64); GetClassName(c, cls, 64);
+            if (cls.ToString() != "Button" || !IsWindowVisible(c)) return true;
+            var t = new StringBuilder(512); GetWindowText(c, t, 512);
+            string key = LabelKey(t.ToString());
+            if (key == want && TaskDialogButtonTarget(key, "", want) == "primary") { found = c; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+
     static IntPtr FirstVisibleButton(IntPtr dlg) {
         IntPtr found = IntPtr.Zero;
         EnumChildWindows(dlg, (c, l) => {
@@ -1310,16 +1335,19 @@ static partial class M3Sec {
         }
         while (shown.ElapsedMilliseconds < early) Thread.Sleep(5);
         IntPtr primary = Child(h, ID_PRIMARY);
-        if (primary == IntPtr.Zero) {
-            // Like Press, account for TaskDialog buttons whose native control ID is zero on Windows 11.
-            IntPtr first = FirstVisibleButton(h);
-            if (first != IntPtr.Zero) {
-                string label = S(WindowInfo(first), "text", "");
-                if (label.Length > 0 && TaskDialogButtonTarget(label, "", label) == "primary") primary = first;
-            }
+        string wantLabel = S(spec, "primary_label", null);
+        rec["primary_label_expected"] = wantLabel;
+        rec["primary_by"] = primary != IntPtr.Zero ? "id" : "none";
+        if (primary == IntPtr.Zero && !string.IsNullOrEmpty(wantLabel)) {
+            // Windows 11 can give the TaskDialog's buttons control id 0 (as Press notes). Then the primary is the visible
+            // button with the label the rig observed or the spec names; the first visible button alone can be another.
+            IntPtr byLabel = ButtonByLabel(h, wantLabel);
+            if (byLabel != IntPtr.Zero) { primary = byLabel; rec["primary_by"] = "label"; }
         }
         rec["has_primary"] = primary != IntPtr.Zero;
         if (primary == IntPtr.Zero) { WriteJson(outPath, rec); return 0; }
+        // The scorer compares the clicked button's label with the observed primary.
+        rec["primary_label"] = S(WindowInfo(primary), "text", null);
         rec["primary_enabled_before_early"] = IsWindowEnabled(primary);
         rec["early_click"] = ClickRect(RectOf(primary));
         rec["early_click_ms"] = shown.ElapsedMilliseconds;

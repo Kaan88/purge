@@ -244,9 +244,12 @@ function Test-Recover([string]$Ev, $X) {
             $records.Count -eq $boot.store.journal_lines -and $boot.store.torn_tail -eq 0 -and
             -not @($records | Where-Object { $_ -cnotin 'header', 'settings', 'validated' }).Count -and
             -not @(Arr $boot.store.quarantine_ops).Count)
-        # A crash after the last completed group can leave just the commit record, report and index to write.
+        # A crash after the last completed group can leave just the commit record, report and index to write. Only when
+        # that group_end vouches for the registry (registry_flushed): else the product's preview lists the unconfirmed
+        # registry ops again (purge-exec recover.rs, to_do.extend(state.unconfirmed())) and the round needs consent.
         $bootItems = @(Arr $boot.pending.history.result.items)
         $commitOnly = ($class -eq 'pending' -and $a -eq 'resume' -and $boot.store.journal_last_rec -ceq 'group_end' -and
+            $boot.store.last_group_end_flushed -eq $true -and
             $records.Count -eq $boot.store.journal_lines -and $records.Count -eq ([int]$plan.n - 1) -and $boot.store.torn_tail -eq 0 -and
             $bootItems.Count -gt 0 -and $bootItems.Count -eq @($records | Where-Object { $_ -ceq 'validated' }).Count -and
             $bootItems.Count -eq @($records | Where-Object { $_ -ceq 'done' }).Count -and
@@ -275,8 +278,13 @@ function Test-Recover([string]$Ev, $X) {
             if ($abortOnly) {
                 $expectStates = @('Aborted')
                 if (-not $rs -or $rs.dialog -or $keys) { $why += 'rollback before the first intent unexpectedly showed consent or lacks its start record' }
-                if (-not $res -or $res.store.journal_last_rec -cne 'aborted' -or $res.store.index_counts.done -ne 0) {
-                    $why += 'rollback before the first intent did not record an abort without completed operations'
+                # Only the aborted record, the report and the index entry are written: nothing acted on, nothing backed up.
+                if (-not $res -or $res.store.journal_last_rec -cne 'aborted' -or
+                    ($res.store.journal_recs -join ',') -cne (($records + 'aborted') -join ',') -or
+                    $res.store.report -ne $true -or $res.store.index_counts.done -ne 0 -or
+                    -not (Has $res.store 'reg_backups') -or -not (Has $boot.store 'reg_backups') -or
+                    $res.store.reg_backups -ne $boot.store.reg_backups -or @(Arr $res.store.quarantine_ops).Count) {
+                    $why += 'rollback before the first intent changed more than the abort record and its bookkeeping, or the bookkeeping record is incomplete'
                 }
             } elseif ($commitOnly) {
                 if (-not $rs -or $rs.dialog -or $keys) { $why += 'resume of completed operations unexpectedly showed consent or lacks its start record' }
@@ -285,6 +293,7 @@ function Test-Recover([string]$Ev, $X) {
                 if (-not $res -or $res.store.journal_last_rec -cne 'commit' -or
                     ($res.store.journal_recs -join ',') -cne (($records + 'commit') -join ',') -or
                     $res.store.report -ne $true -or $res.store.index_counts.done -ne $bootItems.Count -or
+                    -not (Has $res.store 'reg_backups') -or -not (Has $boot.store 'reg_backups') -or
                     $res.store.reg_backups -ne $boot.store.reg_backups -or $afterOps -cne $beforeOps) {
                     $why += 'resume changed more than the completed journal and its bookkeeping, or the bookkeeping record is incomplete'
                 }
@@ -632,14 +641,14 @@ function Invoke-SelfTest {
     $script:checks = 0; $script:fails = 0
     try {
         $build = {
-            param([string]$M, $Defect)
+            param([string]$M, $Defect, [int]$N = 3)
             $dir = Join-Path $root ([guid]::NewGuid().ToString('N'))
             New-Item -ItemType Directory -Force (Join-Path $dir 'guest') | Out-Null
             $shots = @(); $sum = [ordered]@{}
             switch ($M) {
                 'owner' { $t = New-OwnerPass $X; $doc = $t[0]; $sum = $t[1]; $shots = @($t[2]) }
                 'extras' { $doc = New-ExtrasPass }
-                'recover' { $t = New-RecoverPass $X $dir; $sum = $t[0]; $shots = @($t[1]); $doc = $null }
+                'recover' { $t = New-RecoverPass $X $dir $N; $sum = $t[0]; $shots = @($t[1]); $doc = $null }
             }
             if ($doc) { $doc = (ConvertTo-Json $doc -Depth 30) | ConvertFrom-Json }
             $sum = (ConvertTo-Json $sum -Depth 30) | ConvertFrom-Json
@@ -662,25 +671,66 @@ function Invoke-SelfTest {
             Check "$m empty evidence fails" (-not (Invoke-Score $m $empty $X -Quiet).pass)
             Check "$m missing directory fails" (-not (Invoke-Score $m (Join-Path $root "none-$m") $X -Quiet).pass)
         }
-        $abortDir = & $build 'recover' $null
-        $g = Join-Path $abortDir 'rounds\k01-rollback\guest\round'
-        $boot = Read-J (Join-Path $g 'boot.json')
-        $store = [ordered]@{ journal_recs = @('header', 'settings', 'validated'); journal_lines = 3; torn_tail = 0; quarantine_ops = @() }
-        $boot | Add-Member -NotePropertyName store -NotePropertyValue $store
-        Write-J $boot (Join-Path $g 'boot.json')
-        Write-J @{ via = 'ui'; dialog = $null } (Join-Path $g 'recover-start.json')
-        Write-J @{ pending_after = @{ sessions = @(); history_state = 'Aborted' }; store = @{
-            index_listed = $true; index_state = 'Aborted'; journal_last_rec = 'aborted'; index_counts = @{ done = 0 }; quarantine_ops = @()
-        }; events = @() } (Join-Path $g 'result.json')
-        $sum = Read-J (Join-Path $abortDir 'summary.json')
-        ($sum.rounds | Where-Object name -eq 'k01-rollback').error = 'no recover dialog'
-        $sum.keys.PSObject.Properties.Remove('k01-rollback')
-        Write-J $sum (Join-Path $abortDir 'summary.json')
-        Check 'rollback before the first intent needs no consent' (Invoke-Score 'recover' $abortDir $X -Quiet).pass
-        $boot.store.journal_recs += 'intent'
-        $boot.store.journal_lines++
-        Write-J $boot (Join-Path $g 'boot.json')
-        Check 'rollback after a durable intent still requires consent' (-not (Invoke-Score 'recover' $abortDir $X -Quiet).pass)
+        # A recovery round that ends without a dialog: the guest wrote no keys for it and the rig noted 'no recover dialog'.
+        # $Mutate gets the boot record, the result record and the recover-start record (hashtables) before they are written.
+        $noDialogRound = {
+            param([int]$N, [string]$Round, $Boot, $Result, [scriptblock]$Mutate)
+            $dir = & $build 'recover' $null $N
+            $g = Join-Path $dir "rounds\$Round\guest\round"
+            $rs = [ordered]@{ via = 'ui'; dialog = $null }
+            if ($Mutate) { & $Mutate $Boot $Result $rs $g }
+            Write-J $Boot (Join-Path $g 'boot.json')
+            Write-J $Result (Join-Path $g 'result.json')
+            Write-J $rs (Join-Path $g 'recover-start.json')
+            $sum = Read-J (Join-Path $dir 'summary.json')
+            ($sum.rounds | Where-Object name -eq $Round).error = 'no recover dialog'
+            $sum.keys.PSObject.Properties.Remove($Round)
+            Write-J $sum (Join-Path $dir 'summary.json')
+            (Invoke-Score 'recover' $dir $X -Quiet).pass
+        }
+        # Rollback before the first durable intent: only aborted, the report and the index entry are written.
+        $abortCase = {
+            param([scriptblock]$Edit)
+            $recs = @('header', 'settings', 'validated')
+            $boot = [ordered]@{ class = 'pending'; boot_changed = $true; pending = [ordered]@{ sessions = @('s1') }
+                                store = [ordered]@{ journal_recs = $recs; journal_lines = 3; journal_last_rec = 'validated'; torn_tail = 0; report = $false; quarantine_ops = @(); reg_backups = 0 } }
+            $res = [ordered]@{ pending_after = [ordered]@{ sessions = @(); history_state = 'Aborted' }; events = @()
+                               store = [ordered]@{ index_listed = $true; index_state = 'Aborted'; journal_last_rec = 'aborted'; journal_recs = @($recs + 'aborted'); journal_lines = 4
+                                                   report = $true; index_counts = [ordered]@{ done = 0 }; quarantine_ops = @(); reg_backups = 0 } }
+            & $noDialogRound 3 'k01-rollback' $boot $res $Edit
+        }
+        Check 'rollback before the first intent needs no consent' (& $abortCase $null)
+        Check 'rollback after a durable intent still requires consent' (-not (& $abortCase { param($b, $r) $b.store.journal_recs = @($b.store.journal_recs + 'intent'); $b.store.journal_lines++ }))
+        Check 'abort-only: an extra journal record fails' (-not (& $abortCase { param($b, $r) $r.store.journal_recs = @('header', 'settings', 'validated', 'intent', 'aborted') }))
+        Check 'abort-only: no report fails' (-not (& $abortCase { param($b, $r) $r.store.report = $false }))
+        Check 'abort-only: a registry backup written fails' (-not (& $abortCase { param($b, $r) $r.store.reg_backups = 1 }))
+        Check 'abort-only: no registry backup count recorded fails' (-not (& $abortCase { param($b, $r) $r.store.Remove('reg_backups') }))
+        Check 'abort-only: a quarantine op folder after fails' (-not (& $abortCase { param($b, $r) $r.store.quarantine_ops = @([ordered]@{ op = '1'; files = 0; bytes = 0 }) }))
+
+        # Resume after the last group_end: only commit, the report and the index entry are written (N = 7, round k06).
+        $commitCase = {
+            param([scriptblock]$Edit)
+            $recs = @('header', 'settings', 'validated', 'intent', 'done', 'group_end')
+            $ops = @([ordered]@{ op = '1'; files = 1; bytes = 10 }, [ordered]@{ op = '2'; files = 1; bytes = 20 })
+            $boot = [ordered]@{ class = 'pending'; boot_changed = $true
+                                pending = [ordered]@{ sessions = @('s1'); history = [ordered]@{ result = [ordered]@{ items = @([ordered]@{ op = 1; outcome = [ordered]@{ kind = 'Done' } }) } } }
+                                store = [ordered]@{ journal_recs = $recs; journal_lines = 6; journal_last_rec = 'group_end'; last_group_end_flushed = $true; torn_tail = 0
+                                                    report = $false; quarantine_ops = $ops; reg_backups = 1 } }
+            $res = [ordered]@{ pending_after = [ordered]@{ sessions = @(); history_state = 'Committed' }; events = @()
+                               store = [ordered]@{ index_listed = $true; index_state = 'Committed'; journal_last_rec = 'commit'; journal_recs = @($recs + 'commit'); journal_lines = 7
+                                                   report = $true; index_counts = [ordered]@{ done = 1 }; quarantine_ops = $ops; reg_backups = 1 } }
+            $edit2 = { param($b, $r, $s, $g) Write-J (New-Truth 'boot' 'complete') (Join-Path $g 'truth-rec-boot.json'); if ($Edit) { & $Edit $b $r $s $g } }
+            & $noDialogRound 7 'k06-resume' $boot $res $edit2
+        }
+        Check 'commit-only: resume after the last flushed group_end needs no consent' (& $commitCase $null)
+        Check 'commit-only: an extra journal record fails' (-not (& $commitCase { param($b, $r) $r.store.journal_recs = @($b.store.journal_recs + 'done' + 'commit') }))
+        Check 'commit-only: a changed quarantine op fails' (-not (& $commitCase { param($b, $r) $r.store.quarantine_ops = @([ordered]@{ op = '1'; files = 1; bytes = 10 }, [ordered]@{ op = '2'; files = 2; bytes = 40 }) }))
+        Check 'commit-only: a registry backup written fails' (-not (& $commitCase { param($b, $r) $r.store.reg_backups = 2 }))
+        Check 'commit-only: a consent dialog shown fails' (-not (& $commitCase { param($b, $r, $s) $s.dialog = [ordered]@{ found = $true; broker_il = 'high'; labels = [ordered]@{ primary = 'Finish the cleanup' }; footer_code = 'A1B2-C3D4' } }))
+        Check 'commit-only: an item not done at boot fails' (-not (& $commitCase { param($b, $r) $b.pending.history.result.items[0].outcome.kind = 'Failed' }))
+        Check 'commit-only: the disk at boot not the finished run fails' (-not (& $commitCase { param($b, $r, $s, $g) Write-J (New-Truth 'boot' 'half') (Join-Path $g 'truth-rec-boot.json') }))
+        Check 'commit-only: an unflushed last group_end needs consent' (-not (& $commitCase { param($b, $r) $b.store.last_group_end_flushed = $false }))
+        Check 'commit-only: no flush mark recorded needs consent' (-not (& $commitCase { param($b, $r) $b.store.Remove('last_group_end_flushed') }))
         foreach ($d in Get-Defects) {
             $r = Invoke-Score $d.mode (& $build $d.mode $d) $X -Quiet
             Check "$($d.mode) defect '$($d.name)' fails" (-not $r.pass)

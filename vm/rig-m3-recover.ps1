@@ -92,10 +92,11 @@ function New-RecPhaseText([string]$Phase, [string]$Tag = '', [string]$Fix = '', 
 # The afters of -After.
 function Get-RecAfters([string]$After) { switch ($After) { 'both' { @('resume', 'rollback') } 'resume' { @('resume') } 'rollback' { @('rollback') } default { throw "bad -After '$After'" } } }
 
-# The steps a run covers: -Steps (each within 1..N), or every line of the calibration journal 1..N.
+# The steps a run covers: -Steps (each within 1..N; 0 too is refused, so -Rounds k00-... is), or every line of the
+# calibration journal 1..N.
 function Get-RecStepList([int]$N, [int[]]$Only = @()) {
     if ($N -lt 1) { throw "the calibration journal has no lines (N=$N)" }
-    $only = @($Only | Where-Object { $_ })
+    $only = @($Only | Where-Object { $null -ne $_ })
     foreach ($s in $only) { if ($s -lt 1 -or $s -gt $N) { throw "step $s is outside 1..$N" } }
     if ($only.Count) { return @($only | Sort-Object -Unique) }
     @(1..$N)
@@ -199,9 +200,31 @@ function Initialize-RecGuest {
     Assert-M3SecUac $u 0
 }
 
-# Pack the guest's output tree as <name> and expand it under $Dest.
+# Whether the laptop reserve (rig.ps1: disk on a guest poll or a boot, RAM on a boot) has stopped the run.
+function Test-RecStopped { [bool]($script:RigDiskStop -or $script:RigRamStop) }
+
+# The guest's output tree copied as it is (no guest job, no zip on the guest disk) to $Dest; the parent is made, $Dest
+# itself is left to copyfrom (as Complete-M3Sec does). Returns whether the copy succeeded.
+function Copy-RecGuestDirect([string]$Dest) {
+    $null = New-Item -ItemType Directory -Force (Split-Path -Parent $Dest)
+    $copy = Invoke-Guest @('copyfrom', '--recursive', 'C:\cr\out\m3-recover', $Dest)
+    if ($copy.code -ne 0) { Write-RigLog "  !! partial guest copy failed: $($copy.out -join ' ')"; $script:M3Fail = $true; return $false }
+    Write-RigLog "  copied partial guest evidence to $Dest"
+    $true
+}
+
+# Pack the guest's output tree as <name> and expand it under $Dest. Returns whether the evidence arrived. Once the laptop
+# reserve has stopped the run, before or during the pack (a guest job, whose poll checks the reserve), the tree is
+# copied directly instead (Copy-RecGuestDirect).
 function Receive-RecGuest([string]$Name, [string]$Dest) {
-    $null = Invoke-RecPhase 'pack' $Name -WaitSec 300
+    if (-not (Test-RecStopped)) {
+        try { $null = Invoke-RecPhase 'pack' $Name -WaitSec 300 }
+        catch {
+            if (-not (Test-RecStopped)) { throw }
+            Write-RigLog "  !! pack $Name stopped at the reserve ($($_.Exception.Message)); copying the guest tree directly"
+        }
+    }
+    if (Test-RecStopped) { return (Copy-RecGuestDirect $Dest) }
     $zip = Join-Path $M3.evidence "guest-$Name.zip"
     Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
     $c = Invoke-Guest @('copyfrom', "C:\cr\out\m3-recover-$Name.zip", $zip)
@@ -210,7 +233,10 @@ function Receive-RecGuest([string]$Name, [string]$Dest) {
         Expand-Archive -LiteralPath $zip -DestinationPath $Dest
         Remove-Item -LiteralPath $zip -Force
         Write-RigLog "  guest outputs in $Dest"
-    } else { Write-RigLog "  !! copyfrom of the guest zip $Name failed: $($c.out -join ' ')"; $script:M3Fail = $true }
+        return $true
+    }
+    Write-RigLog "  !! copyfrom of the guest zip $Name failed: $($c.out -join ' ')"; $script:M3Fail = $true
+    $false
 }
 
 # The broker's consent dialog answered with the host's keys only: each turn the guest reports the focus (dialog-focus),
@@ -253,7 +279,7 @@ function Invoke-RecOwner {
     else { Write-RigLog '  !! no resume dialog'; $script:M3Fail = $true }
     $null = Invoke-RecPhase 'own-resume-result' -WaitSec 900
     Save-RecShot 'own-4-end'
-    Receive-RecGuest 'owner' (Join-Path $M3.evidence 'guest')
+    $null = Receive-RecGuest 'owner' (Join-Path $M3.evidence 'guest')
 }
 
 # The live snapshot m3-recover-base: rig-base + payload + fixture rec, agent running. Rebuilt when missing, on
@@ -273,16 +299,20 @@ function Initialize-RecBase([string]$Hash) {
     $note = Join-Path $script:RunsDir "$RecBase.json"
     $info = Invoke-VBox @('snapshot', $M3Vm, 'showvminfo', $RecBase)
     if ($info.code -eq 0) {
-        $was = $(if (Test-Path -LiteralPath $note) { try { "$((Get-Content -LiteralPath $note -Raw | ConvertFrom-Json).payload)" } catch { '' } } else { '' })
-        $same = ($was -eq $Hash)
-        if ($same -and -not $RC.rebuild) { Write-RigLog "snapshot $RecBase exists for payload $Hash; kept"; return }
-        if ($RecBase -ne 'm3-recover-base') { throw "Existing recovery snapshot $RecBase has different inputs; choose a fresh name" }
+        # Kept only when both the payload and the kind (live, or offline with -OfflineRecoverySnapshot) are this run's.
+        $wantKind = $(if ($OfflineRecoverySnapshot) { 'offline' } else { 'live' })
+        $old = $(if (Test-Path -LiteralPath $note) { try { Get-Content -LiteralPath $note -Raw | ConvertFrom-Json } catch { $null } } else { $null })
+        $was = $(if ($old) { "$($old.payload)" } else { '' })
+        $wasKind = $(if ($old) { "$($old.kind)" } else { '' })
+        $same = ($was -eq $Hash -and $wasKind -eq $wantKind)
+        if ($same -and -not $RC.rebuild) { Write-RigLog "snapshot $RecBase exists for payload $Hash ($wantKind); kept"; return }
+        if ($RecBase -ne 'm3-recover-base') { throw "Existing recovery snapshot $RecBase has different inputs (payload $was, $wasKind; this run $Hash, $wantKind); choose a fresh name" }
         $null = Invoke-VBox @('controlvm', $M3Vm, 'poweroff')
         $null = Wait-VmState @('poweroff', 'aborted', 'saved') 120
         $null = Invoke-VBox @('snapshot', $M3Vm, 'restore', 'rig-base')
         $r = Invoke-VBox @('snapshot', $M3Vm, 'delete', $RecBase)
         if ($r.code -ne 0) { throw "snapshot delete $RecBase failed: $($r.out -join ' ')" }
-        Write-RigLog "  deleted the old $RecBase$(if (-not $same) { ' (other payload)' })"
+        Write-RigLog "  deleted the old $RecBase$(if (-not $same) { " (other payload or kind: $was, $wasKind)" })"
     }
     Write-RigLog "build snapshot $RecBase (payload $Hash)"
     Restore-RecFixture -Prepare
@@ -307,7 +337,8 @@ function Initialize-RecBase([string]$Hash) {
 function Invoke-RecRound([int]$K, [string]$After, [bool]$Ui) {
     $name = Get-RecRoundName $K $After
     Write-RigLog "round $name"
-    $round = [ordered]@{ name = $name; k = $K; after = $After; t = (Get-Date).ToString('o'); arm = $null; boot = $null; class = $null; ui = $null; dialog = $null; keys = $null; result = $null; error = $null }
+    $round = [ordered]@{ name = $name; k = $K; after = $After; t = (Get-Date).ToString('o'); arm = $null; boot = $null; class = $null; ui = $null; dialog = $null; keys = $null; result = $null; error = $null
+                         pulled = $null }
     try {
         Restore-RecFixture
         $round.arm = Invoke-RecPhase 'crash-arm' "$K" -WaitSec 900
@@ -334,17 +365,10 @@ function Invoke-RecRound([int]$K, [string]$After, [bool]$Ui) {
         }
     } catch { $round.error = $_.Exception.Message; Write-RigLog "  !! round ${name}: $($round.error)" }
     finally {
+        # pulled: $true, $false (a failed pull: the campaign stops before the next restore), $null (no running VM to pull).
         try {
-            if ((Get-VmState) -eq 'running') {
-                $dest = Join-Path $M3.evidence "rounds\$name\guest"
-                if ($script:RigDiskStop) {
-                    $null = New-Item -ItemType Directory -Force (Split-Path -Parent $dest)
-                    $copy = Invoke-Guest @('copyfrom', '--recursive', 'C:\cr\out\m3-recover', $dest)
-                    if ($copy.code -ne 0) { throw "partial guest copy failed: $($copy.out -join ' ')" }
-                    Write-RigLog "  copied partial guest evidence to $dest"
-                } else { Receive-RecGuest $name $dest }
-            }
-        } catch { Write-RigLog "  !! pull ${name}: $($_.Exception.Message)" }
+            if ((Get-VmState) -eq 'running') { $round.pulled = [bool](Receive-RecGuest $name (Join-Path $M3.evidence "rounds\$name\guest")) }
+        } catch { $round.pulled = $false; Write-RigLog "  !! pull ${name}: $($_.Exception.Message)" }
         if ($script:OnWindows -and $env:RIG_E_RESERVE_GIB) {
             $round.e_free_after_pull = (Get-PSDrive -Name E).Free
             Write-RigLog "  E: after $name evidence pull $($round.e_free_after_pull) bytes free"
@@ -366,7 +390,7 @@ function Invoke-RecRecover {
     # Calibration: one run, not cut; its journal is the list of steps.
     Restore-RecFixture
     $cal = Invoke-RecPhase 'crash-arm' '0' -WaitSec 900
-    Receive-RecGuest 'cal' (Join-Path $M3.evidence 'rounds\cal\guest')
+    if (-not (Receive-RecGuest 'cal' (Join-Path $M3.evidence 'rounds\cal\guest'))) { throw 'the calibration evidence was not pulled; stopping before the next restore' }
     $n = [int](Get-RecField $cal 'lines')
     $steps = Get-RecStepList $n $RC.steps
     $afters = Get-RecAfters $RC.after
@@ -382,7 +406,8 @@ function Invoke-RecRecover {
         if ($script:RigGuestPollCheck) { & $script:RigGuestPollCheck }
         Invoke-RecRound ([int]$name.Substring(1, 2)) ($name.Substring(4)) $ui
         Write-RecSummary @{ in_progress = $true }
-        if ($script:RigDiskStop -or $script:RigRamStop) { throw 'Recovery stopped at the laptop resource reserve' }
+        if (Test-RecStopped) { throw 'Recovery stopped at the laptop resource reserve' }
+        if ($script:RecRounds[-1].pulled -eq $false) { throw "the evidence of round $name was not pulled; stopping before the next restore" }
     }
 }
 
@@ -411,7 +436,7 @@ function Invoke-RecExtras {
     $null = Invoke-RecPhase 'rm-after-reboot' -WaitSec 300
     foreach ($c in 'off', 'disabled', 'created', 'throttled') { $null = Invoke-RecPhase 'sr' $c -WaitSec 900; Save-RecShot "x3-sr-$c" }
     $null = Invoke-RecPhase 'extras-summary'
-    Receive-RecGuest 'extras' (Join-Path $M3.evidence 'guest')
+    $null = Receive-RecGuest 'extras' (Join-Path $M3.evidence 'guest')
 }
 
 function Write-RecSummary([hashtable]$Extra = @{}) {
@@ -449,7 +474,7 @@ try {
     $script:M3Fail = $true
     $extra.aborted = $_.Exception.Message
     if ($RC.mode -ne 'm3-recover' -and (Get-VmState) -eq 'running') {
-        try { Receive-RecGuest 'partial' (Join-Path $M3.evidence 'guest') } catch { Write-RigLog "  !! partial evidence: $($_.Exception.Message)" }
+        try { $null = Receive-RecGuest 'partial' (Join-Path $M3.evidence 'guest') } catch { Write-RigLog "  !! partial evidence: $($_.Exception.Message)" }
     }
 } finally {
     try { Write-RecSummary $extra } catch { Write-RigLog "  !! summary: $($_.Exception.Message)" }

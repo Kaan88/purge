@@ -119,11 +119,13 @@ function Sync-OutFiles {
 
 # ------------------------------------------------------------------------------------------- store truth
 
-# The Purge store as it stands for one session: journal (complete lines, last record, torn tail), report, index entry,
-# quarantine op directories with their files, registry backups.
+# The Purge store as it stands for one session: journal (complete lines, last record, torn tail, whether the last
+# group_end is marked registry_flushed), report, index entry, quarantine op directories with their files, registry backups.
+# last_group_end_flushed is $null without a group_end: the scorer takes a resume as commit-only only when it is true
+# (purge-exec JournalState::unconfirmed is empty only after a marked group_end).
 function Get-StoreTruth([string]$Session) {
     $r = [ordered]@{ session = $Session; t = (NowIso); dir = $false; journal_lines = 0; journal_last_rec = $null; journal_recs = @(); torn_tail = 0
-                     report = $false; index_listed = $false; index_state = $null; index_counts = $null; quarantine_ops = @(); reg_backups = 0; error = $null }
+                     last_group_end_flushed = $null; report = $false; index_listed = $false; index_state = $null; index_counts = $null; quarantine_ops = @(); reg_backups = 0; error = $null }
     if (-not $Session) { return $r }
     try {
         $d = Join-Path $Sessions $Session
@@ -138,6 +140,8 @@ function Get-StoreTruth([string]$Session) {
             $r.journal_lines = $complete.Count
             $r.journal_recs = @($complete | ForEach-Object { $m = [regex]::Match($_, '"rec":"([a-z_]+)"'); if ($m.Success) { $m.Groups[1].Value } else { '?' } })
             if ($complete.Count) { $r.journal_last_rec = $r.journal_recs[-1] }
+            $ge = @($complete | Where-Object { $_ -match '"rec":"group_end"' }) | Select-Object -Last 1
+            if ($ge) { $r.last_group_end_flushed = ($ge -match '"registry_flushed":true') }
         }
         $r.report = Test-Path -LiteralPath (Join-Path $d 'report.json')
         $idx = Read-Json (Join-Path $Sessions 'index.json')
