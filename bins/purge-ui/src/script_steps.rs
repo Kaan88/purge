@@ -6006,7 +6006,7 @@ fn appearance_steps() -> Vec<Step> {
                     privacy == "Privacy",
                     format!("the next caption reads {privacy:?}"),
                 )?;
-                let fact = app.ctl(id("PrivacyFact")).ok_or("no privacy guidance")?;
+                let fact = app.ctl(Id("PrivacyFact", 1)).ok_or("no privacy guidance")?;
                 want(
                     fact.label.contains("Outside clients need permission")
                         && fact.rect.bottom() <= app.view.page_area.bottom(),
