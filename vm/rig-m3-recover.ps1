@@ -345,6 +345,10 @@ function Invoke-RecRound([int]$K, [string]$After, [bool]$Ui) {
                 } else { Receive-RecGuest $name $dest }
             }
         } catch { Write-RigLog "  !! pull ${name}: $($_.Exception.Message)" }
+        if ($script:OnWindows -and $env:RIG_E_RESERVE_GIB) {
+            $round.e_free_after_pull = (Get-PSDrive -Name E).Free
+            Write-RigLog "  E: after $name evidence pull $($round.e_free_after_pull) bytes free"
+        }
         $round.t_end = (Get-Date).ToString('o')
         [void]$script:RecRounds.Add($round)
         if ($round.error) { $script:M3Fail = $true }

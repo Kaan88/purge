@@ -338,6 +338,8 @@ function Save-BootDiag([string]$Dir = '', [string]$Tag = 'boot') {
 # One restore and boot (Restore-Base's body before the retry).
 function Restore-BaseOnce {
     param([string]$Snapshot = 'rig-base', [int]$AgentTimeoutSec = 300, [string]$ExecutionEngine = '', [switch]$No3D)
+    $measureSpace = $script:OnWindows -and $env:RIG_E_RESERVE_GIB
+    if ($measureSpace) { $freeBefore = (Get-PSDrive -Name E).Free }
     $st = Get-VmState
     Write-RigLog "restore $Snapshot (VM state: $st)"
     if (@('running', 'paused', 'stuck', 'starting', 'stopping', 'saving', 'restoring', 'livesnapshotting', 'teleporting') -contains $st) {
@@ -352,6 +354,10 @@ function Restore-BaseOnce {
         if ($r.code -eq 0) { $ok = $true } else { Write-RigLog "  restore try $i failed: $($r.out -join ' ')"; Start-Sleep -Seconds 3 }
     }
     if (-not $ok) { throw "snapshot restore $Snapshot failed" }
+    if ($measureSpace) {
+        $freeAfter = (Get-PSDrive -Name E).Free
+        Write-RigLog "  E: before restore $freeBefore bytes free; after restore $freeAfter bytes free"
+    }
     if ($ExecutionEngine) {
         # Machine-level setting (not stored in snapshots); the VM is powered off here, as modifyvm requires.
         $r = Invoke-VBox @('modifyvm', $script:VmName, '--vm-execution-engine', $ExecutionEngine)
