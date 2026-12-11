@@ -1,0 +1,199 @@
+<#
+  Generalised unattended scheduled-task wrapper and preflight for M4/M6 VM runs on the laptop.
+  All VirtualBox operations target Inbound-Win11-Test only.
+
+  Preflight (read-only):
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File vm\rig-task.ps1 -Preflight
+
+  Register and start a run (from an SSH session on the laptop):
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File vm\rig-task.ps1 `
+      -RunName ui-m4-run1 `
+      -Driver vm\rig-ui-m4.ps1 `
+      -DriverArgs @('-Setup', 'C:\purge-build\setup\Purge-Setup-1.0.0.exe', '-Evidence', 'C:\purge-build\m4m6\ui-m4-run1') `
+      -Scorer vm\truth\ui-m4-score.ps1 `
+      -ScorerArgs @('-Evidence', 'C:\purge-build\m4m6\ui-m4-run1')
+#>
+[CmdletBinding()]
+param(
+    [switch] $Preflight,
+    [ValidatePattern('^$|^[a-z0-9-]+$')] [string] $RunName = '',
+    [string] $Driver = '',
+    [string[]] $DriverArgs = @(),
+    [string] $Scorer = '',
+    [string[]] $ScorerArgs = @(),
+    [string] $EvidenceRoot = 'C:\purge-build\m4m6',
+    [string] $Checkout = '',
+    [string] $PrincipalTask = 'PurgePost10-downgrade-01',
+    [string] $PasswordFile = 'C:\Users\kaank\Downloads\secrets\Inbound-Win11-Test.txt',
+    [int] $CReserveGiB = 8,
+    [int] $EReserveGiB = 5,
+    [int] $RamReserveGiB = 6,
+    [int] $MinEGiB = 8,
+    [switch] $Require19GiB,
+    [int] $TimeoutHours = 10
+)
+$ErrorActionPreference = 'Stop'
+
+$VmName = 'Inbound-Win11-Test'
+$ExpectedSnapshots = @('rig-base', 'dirty-base', 'm2-base', 'm3-uac-on', 'purge-022-base')
+$CheckoutPath = if ($Checkout) { (Resolve-Path -LiteralPath $Checkout).Path } else { (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).Path }
+
+function Find-VBoxManage {
+    $cmd = Get-Command VBoxManage.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $fallback = Join-Path $env:ProgramFiles 'Oracle\VirtualBox\VBoxManage.exe'
+    if (Test-Path -LiteralPath $fallback -PathType Leaf) { return $fallback }
+    throw 'VBoxManage.exe not found on PATH or in Program Files'
+}
+
+function Format-CmdArg([string]$Arg) {
+    if ($Arg -match '["%]') { throw "Unsupported character in launcher argument: $Arg" }
+    if ($Arg -match '\s') { return ('"{0}"' -f $Arg) }
+    return $Arg
+}
+
+function Invoke-Preflight {
+    $ok = $true
+    $cFreeGiB = [math]::Round((Get-PSDrive C).Free / 1GB, 2)
+    $eFreeGiB = [math]::Round((Get-PSDrive E).Free / 1GB, 2)
+    $ramFreeGiB = [math]::Round((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB, 2)
+
+    Write-Host "Preflight: VM=$VmName"
+    Write-Host ("  Checkout : {0}" -f $CheckoutPath)
+    $underPurgeBuild = $CheckoutPath.StartsWith('C:\purge-build\', [StringComparison]::OrdinalIgnoreCase) -or
+                       $CheckoutPath.Equals('C:\purge-build', [StringComparison]::OrdinalIgnoreCase)
+    if (-not $underPurgeBuild) {
+        Write-Host '  FAIL checkout is not under C:\purge-build (rig.ps1 writes runs only to <checkout>\vm\runs)'
+        $ok = $false
+    } else {
+        Write-Host '  OK   checkout sits under C:\purge-build'
+    }
+
+    Write-Host ("  Disk C:  : {0} GiB free (reserve {1} GiB)" -f $cFreeGiB, $CReserveGiB)
+    Write-Host ("  Disk E:  : {0} GiB free (floor {1} GiB, reserve {2} GiB)" -f $eFreeGiB, $MinEGiB, $EReserveGiB)
+    Write-Host ("  RAM free : {0} GiB free (reserve {1} GiB)" -f $ramFreeGiB, $RamReserveGiB)
+    if ($cFreeGiB -lt $CReserveGiB) { Write-Host "  FAIL C: free space below $CReserveGiB GiB"; $ok = $false }
+    if ($eFreeGiB -lt $MinEGiB) { Write-Host "  FAIL E: free space below $MinEGiB GiB"; $ok = $false }
+    if ($ramFreeGiB -lt $RamReserveGiB) { Write-Host "  FAIL free RAM below $RamReserveGiB GiB"; $ok = $false }
+
+    $vbox = Find-VBoxManage
+    $raw = & $vbox snapshot $VmName list --machinereadable 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host ("  FAIL VBoxManage snapshot list failed: {0}" -f ($raw -join ' '))
+        $ok = $false
+    } else {
+        $found = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($line in @($raw)) {
+            if ("$line" -match '^SnapshotName(?:-\d+)*="([^"]+)"$') {
+                [void]$found.Add($Matches[1])
+            }
+        }
+        Write-Host ("  Snapshots ({0}): {1}" -f $found.Count, ($found -join ', '))
+        foreach ($snap in $ExpectedSnapshots) {
+            if ($found -contains $snap) {
+                Write-Host "  OK   snapshot $snap"
+            } else {
+                Write-Host "  FAIL missing snapshot $snap"
+                $ok = $false
+            }
+        }
+    }
+
+    if ($ok) {
+        Write-Host 'PREFLIGHT OK'
+        return 0
+    }
+    Write-Host 'PREFLIGHT FAILED'
+    return 1
+}
+
+if ($Require19GiB -and $MinEGiB -lt 19) { $MinEGiB = 19 }
+
+if ($Preflight) {
+    exit (Invoke-Preflight)
+}
+
+if (-not $RunName) { throw '-RunName is required' }
+if (-not $Driver) { throw '-Driver is required' }
+if (-not $env:SSH_CONNECTION) { throw 'Register the laptop task from an SSH session' }
+
+$driverPath = if ([IO.Path]::IsPathRooted($Driver)) {
+    (Resolve-Path -LiteralPath $Driver).Path
+} else {
+    (Resolve-Path -LiteralPath (Join-Path $CheckoutPath $Driver)).Path
+}
+$scorerPath = ''
+if ($Scorer) {
+    $scorerPath = if ([IO.Path]::IsPathRooted($Scorer)) {
+        (Resolve-Path -LiteralPath $Scorer).Path
+    } else {
+        (Resolve-Path -LiteralPath (Join-Path $CheckoutPath $Scorer)).Path
+    }
+}
+
+foreach ($p in $CheckoutPath, $EvidenceRoot, $driverPath, $scorerPath, $PasswordFile) {
+    if ($p -and $p -match '["%]') { throw "Unsupported launcher path: $p" }
+}
+
+if (Get-ScheduledTask -TaskName 'Purge*' -ErrorAction SilentlyContinue | Where-Object State -eq 'Running') {
+    throw 'A Purge task is active'
+}
+if (Get-Process VBoxHeadless, VirtualBoxVM -ErrorAction SilentlyContinue) {
+    throw 'A VM is active'
+}
+if ((Get-PSDrive C).Free -lt ($CReserveGiB * 1GB) -or (Get-PSDrive E).Free -lt ($MinEGiB * 1GB)) {
+    throw "Insufficient laptop disk space (need C: >= ${CReserveGiB} GiB, E: >= ${MinEGiB} GiB)"
+}
+if ((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB -lt $RamReserveGiB) {
+    throw "Free laptop RAM is below ${RamReserveGiB} GiB"
+}
+
+$task = "PurgeM4M6-$RunName"
+$evidence = Join-Path $EvidenceRoot $RunName
+$launcher = Join-Path $EvidenceRoot "$RunName.cmd"
+foreach ($path in $evidence, "$evidence-console.log", "$evidence-score.log", "$evidence.exit", $launcher) {
+    if (Test-Path -LiteralPath $path) { throw "Run path already exists: $path" }
+}
+if (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue) {
+    throw "Task already exists: $task"
+}
+
+# Look up the principal before writing anything so no launcher is left behind when it is missing.
+$principal = (Get-ScheduledTask -TaskName $PrincipalTask -ErrorAction Stop).Principal
+if (-not $principal) { throw "No principal on the task $PrincipalTask" }
+
+if (-not (Test-Path -LiteralPath $PasswordFile -PathType Leaf)) {
+    throw "VirtualBox password file not found: $PasswordFile"
+}
+if ([IO.File]::ReadAllText($PasswordFile) -match '(?im)^\s*password\s*=') {
+    throw 'Expected the original bare VirtualBox password file'
+}
+
+$null = New-Item -ItemType Directory -Force -Path $EvidenceRoot
+
+$driverArgStr = (@($DriverArgs) | ForEach-Object { Format-CmdArg $_ }) -join ' '
+$driverCmd = ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}" {1} >"{2}-console.log" 2>&1' -f $driverPath, $driverArgStr, $evidence).Trim()
+
+$lines = New-Object 'System.Collections.Generic.List[string]'
+[void]$lines.Add('@echo off')
+[void]$lines.Add(('cd /d "{0}"' -f $CheckoutPath))
+[void]$lines.Add(('set "VMPWFILE={0}"' -f $PasswordFile))
+[void]$lines.Add(('set "RIG_C_RESERVE_GIB={0}"' -f $CReserveGiB))
+[void]$lines.Add(('set "RIG_E_RESERVE_GIB={0}"' -f $EReserveGiB))
+[void]$lines.Add(('set "RIG_RAM_RESERVE_GIB={0}"' -f $RamReserveGiB))
+[void]$lines.Add($driverCmd)
+[void]$lines.Add('set "DRIVER=%ERRORLEVEL%"')
+if ($scorerPath) {
+    $scorerArgStr = (@($ScorerArgs) | ForEach-Object { Format-CmdArg $_ }) -join ' '
+    [void]$lines.Add(('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}" {1} >"{2}-score.log" 2>&1' -f $scorerPath, $scorerArgStr, $evidence))
+    [void]$lines.Add(('>"{0}.exit" echo driver=%DRIVER% score=%ERRORLEVEL%' -f $evidence))
+} else {
+    [void]$lines.Add(('>"{0}.exit" echo driver=%DRIVER%' -f $evidence))
+}
+
+$lines | Set-Content -LiteralPath $launcher -Encoding ASCII
+$action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument ('/d /c ""{0}""' -f $launcher)
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours $TimeoutHours)
+$null = Register-ScheduledTask -TaskName $task -Action $action -Principal $principal -Settings $settings
+Start-ScheduledTask -TaskName $task
+Get-ScheduledTask -TaskName $task | Select-Object TaskName, State
