@@ -78,7 +78,7 @@ param(
     [string] $UiPublish = '',
     [string[]] $Cases = @(),
     [string] $Base = '',
-    [ValidateSet('password', 'user-tab-password')] [string] $StdUserKeys = 'password',
+    [ValidateSet('password', 'user-tab-password', 'fixture-admin')] [string] $StdUserKeys = 'password',
     [string[]] $Apps = @(),
     [string[]] $UndoApps = @(),
     [string] $RunName = '',
@@ -375,7 +375,7 @@ function New-M3SecPayload {
 function Push-M3SecFiles {
     foreach ($d in 'C:\cr\guest', 'C:\cr\m3sec', 'C:\cr\out') { $null = Invoke-Guest @('mkdir', '--parents', $d) }
     # m3rec.cs too: a toolkit run's S-G phases build m3sec.exe with the recovery modes' watcher and client steps.
-    $files = @('riglib.ps1', 'm3-sec.ps1', 'm3sec.cs', 'm3rec.cs', 'ccprobe.cs', 'ccime.ps1') | ForEach-Object { Join-Path $script:RigDir "guest\$_" }
+    $files = @('riglib.ps1', 'm3-sec.ps1', 'm3sec.cs', 'm3rec.cs', 'ccprobe.cs', 'ccime.ps1', 'm3-e2e-ui.ps1') | ForEach-Object { Join-Path $script:RigDir "guest\$_" }
     $r = Invoke-Guest (@('copyto', '--target-directory', 'C:\cr\guest\') + $files)
     if ($r.code -ne 0) { throw "copy guest scripts failed: $($r.out -join ' ')" }
     Push-M2Install
@@ -473,17 +473,24 @@ function Initialize-M3Ime([string]$Layout) {
 }
 
 function Complete-M3Sec([string]$Base, [hashtable]$Extra = @{}) {
-    $null = Invoke-M3SecPhase 'pack' -WaitSec 300
-    $zip = Join-Path $M3.evidence 'guest.zip'
-    Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
-    $c = Invoke-Guest @('copyfrom', 'C:\cr\out\m3-sec.zip', $zip)
-    if ($c.code -eq 0 -and (Test-Path -LiteralPath $zip)) {
-        $g = Join-Path $M3.evidence 'guest'
-        if (Test-Path -LiteralPath $g) { Remove-Item -LiteralPath $g -Recurse -Force }
-        Expand-Archive -LiteralPath $zip -DestinationPath $g
-        Remove-Item -LiteralPath $zip -Force
-        Write-RigLog "  guest outputs in $g"
-    } else { Write-RigLog "  !! copyfrom of the guest zip failed: $($c.out -join ' ')"; $script:M3Fail = $true }
+    $g = Join-Path $M3.evidence 'guest'
+    if ($Extra.ContainsKey('aborted')) {
+        # A timed-out job can keep the guest agent from running another phase. Read its existing files directly.
+        $c = Invoke-Guest @('copyfrom', '--recursive', 'C:\cr\out\m3-sec', $g)
+        if ($c.code -ne 0) { Write-RigLog "  !! partial guest copy: $($c.out -join ' ')" }
+        else { Write-RigLog "  partial guest outputs in $g" }
+    } else {
+        $null = Invoke-M3SecPhase 'pack' -WaitSec 300
+        $zip = Join-Path $M3.evidence 'guest.zip'
+        Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+        $c = Invoke-Guest @('copyfrom', 'C:\cr\out\m3-sec.zip', $zip)
+        if ($c.code -eq 0 -and (Test-Path -LiteralPath $zip)) {
+            if (Test-Path -LiteralPath $g) { Remove-Item -LiteralPath $g -Recurse -Force }
+            Expand-Archive -LiteralPath $zip -DestinationPath $g
+            Remove-Item -LiteralPath $zip -Force
+            Write-RigLog "  guest outputs in $g"
+        } else { Write-RigLog "  !! copyfrom of the guest zip failed: $($c.out -join ' ')"; $script:M3Fail = $true }
+    }
     $sum = [ordered]@{ schema = 'purge.rig.m3sec.summary/1'; mode = $M3.mode; consent_ui = $ConsentUi; vm = $M3Vm; snapshot = $Base; started = $script:M3Started
                        ended = (Get-Date).ToString('o'); failed_step = $script:M3Fail; shots = $script:M3Shots; lines = $script:M3Lines }
     foreach ($k in $Extra.Keys) { $sum[$k] = $Extra[$k] }
@@ -707,12 +714,20 @@ function Test-M3ConsentUp {
 }
 
 function Invoke-M3SecUac {
-    $base = Start-M3Sec 'lookalike45'
+    $base = Start-M3Sec 'uac-paged'
     $keys = [ordered]@{}
     # 1. The real UI: No at the prompt -> the cancelled bar, nothing runs.
-    $ui = @(Invoke-M3SecPhase 'ui-start' -WaitSec 180) | Select-Object -First 1
-    if ("$ui" -match 'present=True') {
-        $keys.ui = Send-M3SecAnswer 'u1-ui' @('alt-n', 'esc') { Test-M3ConsentUp }
+    $ui = @(Invoke-M3SecPhase 'ui-start' -WaitSec 240) | Select-Object -First 1
+    if ((Get-M3Field "$ui" 'continue_focused') -eq 'True') {
+        $null = Send-M3Keys 'space'
+    }
+    if ((Get-M3Field "$ui" 'selected') -eq 'True') {
+        $prompt = @(Invoke-M3SecPhase 'ui-prompt' -WaitSec 45) | Select-Object -First 1
+        if ((Get-M3Field "$prompt" 'consent') -match '^[0-9]+$') {
+            $keys.ui = Send-M3SecAnswer 'u1-ui' @('alt-n', 'esc') { Test-M3ConsentUp }
+        }
+    }
+    if ((Get-M3Field "$ui" 'present') -eq 'True') {
         $null = Invoke-M3SecPhase 'ui-result' -WaitSec 120
         Save-M3SecShot 'u1-ui-9-bar'
     }
@@ -740,15 +755,26 @@ function Invoke-M3SecUac {
     $null = Invoke-M3SecPhase 'consent-approve' '2' -WaitSec 1200
     Save-M3SecShot 'u3-yes-c02-approved'
     $null = Invoke-M3SecPhase 'client-end' 'yes' -WaitSec 300
+    # Keep the completed rows scoreable even if the standard-user setup stalls the guest agent.
+    $null = Invoke-M3SecPhase 'uac-summary'
     # 4. A standard user: administrator credentials typed at the prompt; the broker must not serve that client.
-    $null = Invoke-M3SecPhase 'std-start' -WaitSec 120
+    $standardTag = if ($M3.std_keys -eq 'fixture-admin') { 'fixture-admin' } else { '' }
+    $standard = @(Invoke-M3SecPhase 'std-start' -Tag $standardTag -WaitSec 120 -TimeoutSec 180)
     Save-M3SecShot 'u4-std-1-prompt'
-    if ($M3.std_keys -eq 'user-tab-password') {
+    if ($M3.std_keys -eq 'fixture-admin') {
+        if ("$standard" -notmatch 'fixture_admin=True.*consent=\d+' -or -not (Test-M3ConsentUp)) {
+            throw 'The disposable credential fixture or its secure desktop prompt was not observed'
+        }
+        $user = Invoke-VBox @('controlvm', $M3Vm, 'keyboardputstring', '.\PurgeRigUacAdmin')
+        if ($user.code -ne 0 -or -not (Send-M3Keys 'tab')) { throw 'Could not enter the disposable UAC account name' }
+        $password = Invoke-VBox @('controlvm', $M3Vm, 'keyboardputstring', 'PurgeRigOnly489x')
+        if ($password.code -ne 0 -or -not (Send-M3Keys 'enter')) { throw 'Could not submit the disposable UAC credentials' }
+    } elseif ($M3.std_keys -eq 'user-tab-password') {
         $r = Invoke-VBox @('controlvm', $M3Vm, 'keyboardputstring', $script:GuestUser)
         Write-RigLog "  keyboardputstring (user name): exit $($r.code)"
         $null = Send-M3Keys 'tab'
     }
-    Send-M3Password
+    if ($M3.std_keys -ne 'fixture-admin') { Send-M3Password }
     Start-Sleep -Seconds 5
     Save-M3SecShot 'u4-std-2-after'
     $keys.std = @($M3.std_keys, 'enter')
@@ -1046,7 +1072,18 @@ function Invoke-M3E2eApp($AppDef, [bool]$Undo, [string]$Base, [string]$Dir = '',
         Write-RigLog "  !! $id`: $($rec.error)"
         $script:M3Fail = $true
     } finally {
-        if ($booted -and (Get-VmState) -eq 'running') {
+        if ($booted -and (Get-VmState) -eq 'running' -and ($script:RigDiskStop -or $script:RigRamStop)) {
+            # Stopped at the laptop reserve: no finish job (its poll would stop again), the app's guest folder as it is.
+            $rec.stopped = $true
+            $script:M3Fail = $true
+            try {
+                $g = Join-Path $script:E2eDir 'guest'
+                if (Test-Path -LiteralPath $g) { Remove-Item -LiteralPath $g -Recurse -Force }
+                $c = Invoke-Guest @('copyfrom', '--recursive', "C:\cr\out\m3-e2e\$id", $g)
+                if ($c.code -eq 0) { $rec.pulled = 'partial'; Write-RigLog "  partial guest outputs in $g" }
+                else { Write-RigLog "  !! partial guest copy of $id failed: $($c.out -join ' ')" }
+            } catch { Write-RigLog "  !! partial guest copy of $id`: $($_.Exception.Message)" }
+        } elseif ($booted -and (Get-VmState) -eq 'running') {
             try {
                 $null = Invoke-M3E2ePhase 'finish' $id -TimeoutSec 1800
                 $zip = Join-Path $script:E2eDir 'guest.zip'
@@ -1177,6 +1214,13 @@ function Invoke-M3E2e {
         $skip = $(if ($smoke -and $smoke.skips -and $smoke.skips.Contains("$($a.id)")) { "$($smoke.skips["$($a.id)"])" } else { '' })
         $sum.apps += Invoke-M3E2eApp $a ($undo -contains "$($a.id)") $base -Ambient $ambRec -SkipReason $skip
         [IO.File]::WriteAllText((Join-Path $M3.evidence 'summary.json'), (ConvertTo-Json $sum -Depth 10), (New-Object System.Text.UTF8Encoding($false)))
+        if ($script:RigDiskStop -or $script:RigRamStop) {
+            # No next app: its restore is refused (Restore-BaseOnce) and the guest keeps what was pulled.
+            $sum.stopped = "laptop resource reserve after $($a.id)"
+            $script:M3Fail = $true
+            Write-RigLog "  !! stopped at the laptop resource reserve after $($a.id); the remaining apps are not run"
+            break
+        }
     }
     $sum.ended = (Get-Date).ToString('o')
     $sum.failed_step = $script:M3Fail
@@ -1622,8 +1666,10 @@ try {
         Write-RigLog 'power off and restore rig-base (left off)'
         if ((Get-VmState) -in 'running', 'paused', 'stuck') { $null = Invoke-VBox @('controlvm', $M3Vm, 'poweroff'); $null = Wait-VmState @('poweroff', 'aborted') 120 }
         Start-Sleep -Seconds 3
-        $r = Invoke-VBox @('snapshot', $M3Vm, 'restore', 'rig-base')
-        if ($r.code -ne 0) { Write-RigLog "  !! restore rig-base: $($r.out -join ' ')" }
+        if (-not $script:RigDiskStop) {
+            $r = Invoke-VBox @('snapshot', $M3Vm, 'restore', 'rig-base')
+            if ($r.code -ne 0) { Write-RigLog "  !! restore rig-base: $($r.out -join ' ')" }
+        }
     } catch { Write-RigLog "  !! cleanup: $($_.Exception.Message)" }
 }
 if ($script:M3Fail -and $code -eq 0) { $code = 1 }

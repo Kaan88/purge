@@ -2114,10 +2114,11 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
   (`m3-recover` presses its dialogs by TaskDialog messages). Not in the rig at all: a per-user font planted under
   one of the families the window asks for (review B1; nothing to test until the toolkit can load fixed font files),
   Windows 10 beside Windows 11, a contrast theme, and a second monitor of another scale.
-- **`m3-uac`** (G5, T8, 8.1; from `m3-uac-on`, fixture `lookalike45`). (1) The real UI from `C:\Program Files\PurgeUI`
-  at medium; `m3sec ui` (UI Automation from high) selects "Purge Rig App", invokes Uninstall and Continue; the host
-  answers the secure desktop with Alt+N (Esc only while `consent.exe` is still up); the agent reads the bar "You
-  cancelled the Windows prompt." and checks that no broker process exists, no `Purge` event was written, the data root
+- **`m3-uac`** (G5, T8, 8.1, from `m3-uac-on`). Fixture `uac-paged` plants 45 independent shortcuts in Quick
+  Launch so the scanner's install-directory item cannot absorb them. (1) The medium UI from `C:\Program Files\PurgeUI`
+  uses the end-to-end UI Automation helper to select "Purge Rig App", invoke Uninstall and focus Continue. The host
+  presses Space to bring up the Windows prompt and answers Alt+N (Esc only while `consent.exe` is still up). The
+  agent reads the cancellation bar and checks that no broker process exists, no `Purge` event was written, the data root
   and the program are unchanged. (2) The rig client, No: `runas` fails with 1223, no broker. (3) The rig client, Yes
   (Alt+Y): the broker runs at high (`m3sec procinfo`); the uninstall dialog's first appearance is polled every 30 ms
   and clicked with real input (SendInput) about 300 ms later (`arm`: must do nothing; the button is enabled after 1.8
@@ -2125,12 +2126,17 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
   (`page-next`: Next by `TDM_CLICK_BUTTON 9001`; every page's footer code = the `plan.create` code = `consent.shown`;
   the primary button only on the last page; over 40 attention entries), then on the last page Back and Next restart
   the delay, the box is ticked at +100 ms and the button clicked at +300 ms (`arm-current`: nothing; enabled after the
-  delay), and the approval executes the plan. (4) A standard user `purgestd` (created with a random password, used
+  delay), and the approval executes the plan. When the TaskDialog's buttons have control id 0 (Windows 11), `arm`
+  clicks only the visible button with the expected primary label (the uninstall dialog's `Run the uninstaller`,
+  `m3-sec-expect.json` `uac.uninstall_primary_label`; on the plan dialog the label observed on its last page) and
+  records it as `primary_label`; the scorer compares it. (4) A standard user `purgestd` (created with a random password, used
   once, deleted afterwards) runs the rig client through `CreateProcessWithLogonW`; the host types the guest
   password from `VMPWFILE` at the credential prompt (`controlvm keyboardputfile` of a temporary copy without a line
   end, then Enter; `-StdUserKeys user-tab-password` types `tester` and Tab first); the client's pre-check says
   `standard_user`, the broker runs as `tester` at high and serves nothing (the pipe's DACL refuses another account's
-  open with 5, or the broker refuses the client as `other_account`), it exits 0 (parent gone) or 25. Output
+  open with 5, or the broker refuses the client as `other_account`), it exits 0 (parent gone) or 25.
+  To keep the guest-control password file solely for VirtualBox authentication, use `-StdUserKeys fixture-admin`.
+  It provisions a disposable administrator inside the guest and supplies that account to the Windows prompt. Output
   `guest\m3-uac.json`; screenshots `u1-ui-*`, `u2-no-*`, `u3-yes-*`, `u4-std-*`.
 - **Scorer** (`m3-sec-score.ps1`, fail-closed: a missing file, case, record, field or screenshot fails its row).
   broker: every case of the list with its exit code (and the broker exited), an event with id = exit code naming the
@@ -2383,13 +2389,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File vm\guest\tests\rig-m3-recove
   code, its screenshot, answered by scancode, nothing pending after, the index listing the session as `Committed`
   (resume) or `Undone` (rollback) and `history.get` agreeing, the quarantine holding the finished run's op folders
   (resume) or no files (rollback), no start failures; for `unindexed` no dialog and the index entry written; at least
-  one recovery reached per after. extras: a package candidate; off: no dialog, package kept; on: box, disabled button,
+  one recovery reached per after. Two `pending` rounds need no dialog (the broker has no op to ask for): a rollback
+  before the first durable intent must add only `aborted` to the journal, write the report, no registry backup and no
+  quarantine op folder; a resume after the last `group_end` must find that `group_end` marked `registry_flushed`
+  (guest store truth `last_group_end_flushed`; otherwise the product re-probes the unconfirmed registry ops and asks)
+  and add only `commit`, the report and the index entry, the op folders and registry backups unchanged. extras: a package candidate; off: no dialog, package kept; on: box, disabled button,
   the text, a decline; approval removes it, undo does not bring it back; RM held with its locker, nothing closed, the
   boot-time move into quarantine done at the restart, the retry through consent; the four restore-point cases with
   the dialog line as expected. `--self-test`: a passing synthetic directory per mode, an empty and a missing directory
-  fail, 31 single defects fail (among them a half state, a missing consent screenshot, an owner mismatch).
+  fail, 31 single defects fail (among them a half state, a missing consent screenshot, an owner mismatch), and the two
+  no-dialog cases pass and fail on each single defect (an extra record, a changed op, a registry backup, a dialog shown,
+  an unfinished boot, an unflushed `group_end`).
 - **Self-test** (`vm\guest\tests\rig-m3-recover.tests.ps1`, no VM): parse and ASCII of every file, the host's pure
-  functions (phase text, steps, round names, the key choice, the payload hash), host and guest agree on phases, roles
+  functions (phase text, steps, round names, the key choice, the payload hash), the laptop reserve with VBoxManage and
+  the guest faked (no restore once stopped, the direct copy when the pack stops, a round not pulled ends the campaign),
+  the guest's `Get-StoreTruth` on a temporary journal (the flush mark), host and guest agree on phases, roles
   and client steps, the labels are the broker's (`consent/view.rs`) and the UI strings the UI's, `csc` builds
   m3sec.cs + m3rec.cs and m3sec.cs alone without a warning, the scorer's self-test. `rig-selftest.ps1` parses
   `m3-recover.ps1` with the other guest scripts.

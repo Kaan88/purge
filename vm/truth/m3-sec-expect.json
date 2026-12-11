@@ -79,6 +79,8 @@
     "prompt_on_secure_desktop": 1,
     "min_plan_pages": 2,
     "early_click_max_ms": 900,
+    "_uninstall_primary_label": "The broker's button on the uninstall.run dialog (bins/purge-broker/src/consent/view.rs); the arming test must have clicked it (arm-1.json primary_label). The plan dialog's arming must have clicked the primary label observed on its last page.",
+    "uninstall_primary_label": "Run the uninstaller",
     "required_shots": ["u1-ui-1-prompt", "u1-ui-9-bar", "u2-no-1-prompt", "u3-yes-1-prompt", "u3-yes-c01-uninstall-dialog", "u3-yes-c02-page01", "u3-yes-c02-page02", "u3-yes-c02-armed", "u3-yes-c02-approved", "u4-std-1-prompt", "u4-std-2-after"],
     "std_exit_codes": [0, 25]
   }

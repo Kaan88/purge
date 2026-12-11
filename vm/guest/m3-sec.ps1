@@ -53,8 +53,8 @@
   C:\Program Files\PurgeUI with the real UI (m3-uac's cancelled-bar row only). Then the fixture program
   "Purge Rig App" (HKLM ARP key PurgeRigApp, program id HKLM|64|PurgeRigApp; its uninstaller is a copy of m3sec.exe
   that removes only its ARP key and app.exe, so the rest stays as leftovers). -Tag picks the leftover data files:
-  plain3 | lookalike3 | lookalike45 (a Cyrillic letter inside an ASCII name: each is an attention entry of the
-  consent dialog, 45 of them make it page).
+  plain3 | lookalike3 | lookalike45 | uac-paged. The UAC fixture puts 45 independent mixed-script shortcuts
+  in Quick Launch so they appear separately in the paged consent dialog.
 
   Phases:
     build, install -Tag <fixture>, uac-check, uac-silent, pack
@@ -68,7 +68,7 @@
                 sf-start, sf-shown, sf-panic, sf-next, sf-end, sg-start, sg-run, sg-exec, sg-recover, sg-recover-end
                 (-Tag client | rollback | resume), consent-probe -Tag k, consent-arm -Tag k, consent-enter -Tag k, and on the plan dialog consent-unseen -Tag k,
                 consent-tabspace -Tag k, consent-tabearly -Tag k
-    m3-uac:     ui-start, ui-result, flow-start -Tag no|yes, flow-launch -Tag no|yes, arm-next -Tag k, consent-next,
+    m3-uac:     ui-start, ui-prompt, ui-result, flow-start -Tag no|yes, flow-launch -Tag no|yes, arm-next -Tag k, consent-next,
                 page-next -Tag k, arm-current -Tag k, consent-approve, client-end -Tag yes, std-start, std-result
   Methods: sendinput-key, sendinput-mouse, postmessage, uia; titlebar-close is a TaskDialog control only.
 #>
@@ -79,7 +79,7 @@ param(
                  'kill-start', 'kill-run', 'consent-probe', 'consent-arm', 'consent-enter', 'consent-unseen', 'consent-tabspace',
                  'consent-tabearly', 'sf-start', 'sf-shown', 'sf-panic', 'sf-next', 'sf-end',
                  'sg-start', 'sg-run', 'sg-exec', 'sg-recover', 'sg-recover-end',
-                 'ui-start', 'ui-result', 'flow-start', 'flow-launch', 'arm-next', 'page-next', 'arm-current',
+                 'ui-start', 'ui-prompt', 'ui-result', 'flow-start', 'flow-launch', 'arm-next', 'page-next', 'arm-current',
                  'std-start', 'std-result', 'uac-summary',
                  'ime-setup', 'ime-check', 'ime-attack', 'ime-stash', 'dpi-setup', 'dpi-arrange', 'dpi-measure')]
     [string] $Phase,
@@ -125,6 +125,9 @@ $FixDir = 'C:\Program Files\PurgeRigApp'
 $FixProgram = 'HKLM|64|PurgeRigApp'
 $FixArp = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$FixKey"
 $FixMarker = Join-Path $Out 'fixture-uninstalled.json'
+# The broker's button on the uninstall.run dialog (bins\purge-broker\src\consent\view.rs; m3-sec-expect.json
+# uac.uninstall_primary_label): m3sec.exe arm clicks the button with this label when the TaskDialog's ids are 0.
+$UninstallPrimaryLabel = 'Run the uninstaller'
 $PolKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
 $StdUser = 'purgestd'
 $Tasks = @{ client = 'PurgeRigM3Client'; clientb = 'PurgeRigM3ClientB'; drive = 'PurgeRigM3Drive'; ui = 'PurgeRigM3Ui' }
@@ -263,7 +266,7 @@ function Get-OffVolume {
 
 function Install-Fixture([string]$Variant) {
     $n = 3; $look = $true
-    switch ($Variant) { 'plain3' { $look = $false } 'lookalike3' { } 'lookalike45' { $n = 45 } default { throw "unknown fixture '$Variant'" } }
+    switch ($Variant) { 'plain3' { $look = $false } 'lookalike3' { } 'lookalike45' { $n = 45 } 'uac-paged' { } default { throw "unknown fixture '$Variant'" } }
     if (Test-Path -LiteralPath $FixDir) { Remove-Item -LiteralPath $FixDir -Recurse -Force }
     New-Item -ItemType Directory -Force (Join-Path $FixDir 'data') | Out-Null
     Copy-Item -LiteralPath $Exe -Destination (Join-Path $FixDir 'app.exe') -Force
@@ -273,6 +276,16 @@ function Install-Fixture([string]$Variant) {
     for ($i = 1; $i -le $n; $i++) {
         $name = $(if ($look) { "Purge${cy}pp-data-{0:D2}.dat" -f $i } else { 'data-{0:D2}.dat' -f $i })
         [IO.File]::WriteAllText((Join-Path (Join-Path $FixDir 'data') $name), "fixture $i`r`n")
+    }
+    if ($Variant -eq 'uac-paged') {
+        # Put these outside the install root so the scanner does not fold them into its directory item.
+        $quickLaunch = Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch'
+        $null = New-Item -ItemType Directory -Force $quickLaunch
+        $target = ([uri](Join-Path $FixDir 'app.exe')).AbsoluteUri
+        for ($i = 1; $i -le 45; $i++) {
+            $name = '{0} - D{1}ta {2:D2}.url' -f $FixName, $cy, $i
+            [IO.File]::WriteAllText((Join-Path $quickLaunch $name), "[InternetShortcut]" + [Environment]::NewLine + "URL=$target" + [Environment]::NewLine)
+        }
     }
     New-Item -ItemType Directory -Force 'C:\ProgramData\PurgeRigApp' | Out-Null
     [IO.File]::WriteAllText('C:\ProgramData\PurgeRigApp\settings.ini', "[rig]`r`nfixture=1`r`n")
@@ -1345,20 +1358,44 @@ switch ($Phase) {
         $exe = Join-Path $PFUI 'Purge.exe'
         $rec = [ordered]@{ t = (NowIso); ui_exe = $exe; present = (Test-Path -LiteralPath $exe); data_root_before = @(Get-TreeList $DataRoot); since = (Get-Date).AddSeconds(-2).ToString('o') }
         if (-not $rec.present) { Write-JsonFile $rec (Join-Path $Out 'ui-start.json') 8; 'M3S UI-START present=False'; break }
-        $l = LaunchMedium -Exe $exe -TaskName $Tasks.ui -StartTimeoutSec 60
+        . C:\cr\guest\m3-e2e-ui.ps1
+        $l = LaunchMedium -Exe $exe -Arguments '--page programs' -TaskName $Tasks.ui -StartTimeoutSec 60
         $rec.ui_pid = $l.pid
-        Start-Sleep -Seconds 8
-        if ($l.pid) { $null = Invoke-Sec @('focuswin', "$($l.pid)", (Join-Path $Out 'ui-focus.json')) 60 }
-        $spec = [ordered]@{ out = (Join-Path $Out 'ui-drive-start.json'); pid = $l.pid; action = 'start-uninstall'; program = $FixName; wait_ms = 90000 }
-        Write-Spec $spec (Join-Path $Out 'ui-spec-start.json')
-        $null = Invoke-Sec @('ui', (Join-Path $Out 'ui-spec-start.json')) 180
-        $rec.drive = Read-Json $spec.out
-        $c = Wait-Consent 45
-        $rec.consent_pid = $(if ($c) { $c.Id })
-        Start-Sleep -Seconds 2
-        $rec.inputdesk = Get-InputDesk (Join-Path $Out 'ui-inputdesk.json')
+        if ($l.pid) {
+            $null = Invoke-Sec @('focuswin', "$($l.pid)", (Join-Path $Out 'ui-focus.json')) 60
+            $win = Get-E2eWindow ([int]$l.pid) 45
+            $rec.window = [bool]$win
+            if ($win) {
+                $rec.select = Select-E2eProgramRow $win $FixName '' 45
+                if ($rec.select.ok) {
+                    $button = (Wait-E2eElement { Find-E2eById $win 'UninstallButton' } 15 -Enabled).el
+                    if ($button) {
+                        $rec.uninstall = Invoke-E2eElement $button
+                        $cont = (Wait-E2eElement { Find-E2eDialogButton $win 'Continue' } 15).el
+                        if ($cont) {
+                            # The host presses Space so Windows treats the elevation as interactive.
+                            try {
+                                $cont.SetFocus()
+                                $rec.continue_focused = $true
+                            } catch {
+                                $rec.focus_error = $_.Exception.Message
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Write-JsonFile $rec (Join-Path $Out 'ui-start.json') 8
-        "M3S UI-START present=True ui_pid=$($l.pid) consent=$(if ($c) { $c.Id } else { 'none' }) steps=$(@($rec.drive.steps).Count)"
+        "M3S UI-START present=True ui_pid=$($l.pid) selected=$($rec.select.ok) continue_focused=$([bool]$rec.continue_focused)"
+    }
+    'ui-prompt' {
+        $path = Join-Path $Out 'ui-start.json'
+        $rec = Read-Json $path
+        $c = Wait-Consent 30
+        $rec | Add-Member -NotePropertyName consent_pid -NotePropertyValue $(if ($c) { $c.Id })
+        $rec | Add-Member -NotePropertyName inputdesk -NotePropertyValue (Get-InputDesk (Join-Path $Out 'ui-inputdesk.json'))
+        Write-JsonFile $rec $path 8
+        "M3S UI-PROMPT consent=$(if ($c) { $c.Id } else { 'none' })"
     }
     'ui-result' {
         $st = Read-Json (Join-Path $Out 'ui-start.json')
@@ -1392,6 +1429,7 @@ switch ($Phase) {
                             @{ op = 'plan_execute'; select = 'all'; repeat = 1; restore_point = 'off' })
         } else { $spec.steps = @(@{ op = 'shutdown' }) }
         $before = @(Get-TreeList $DataRoot)
+        Set-ConsentArgs $spec
         $s = Start-Client $Tag $spec
         $c = Wait-Consent 45
         Start-Sleep -Seconds 2
@@ -1427,8 +1465,10 @@ switch ($Phase) {
         $r = Get-Ready $k $WaitSec
         if (-not $r) { "M3S ARM $k ready=False"; break }
         [IO.File]::WriteAllText((Join-Path $CDir "journal-before-$k.json"), (ConvertTo-Json (Get-JournalState) -Depth 4))
+        # Nothing is observed before the arming test (its first click must come before the delay): the label is known.
         $aspec = [ordered]@{ out = (Join-Path $CDir "arm-$k.json"); broker_pid = [int]$r.broker_pid; go_file = (Join-Path $CDir "go-$k"); wait_ms = 300000
-                             renavigate = $false; tick = $false; early_ms = 300; late_ms = 1800; click_late = $false }
+                             renavigate = $false; tick = $false; early_ms = 300; late_ms = 1800; click_late = $false
+                             primary_label = $(if ($r.method -eq 'uninstall.run') { $UninstallPrimaryLabel } else { $null }) }
         Write-Spec $aspec (Join-Path $CDir "spec-arm-$k.json")
         $null = Invoke-Sec @('arm', (Join-Path $CDir "spec-arm-$k.json")) 400
         $a = Read-Json $aspec.out
@@ -1456,8 +1496,12 @@ switch ($Phase) {
         Use-CurrentClient
         $k = [int]$Tag
         $r = Read-Json (Join-Path $CDir "ready-$k.json")
+        # The primary's label as observed on the last page (page-next), else on the first observe of dialog k.
+        $seen = @(@(Get-ChildItem -LiteralPath $CDir -Filter "page-$k-*.json" -File -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object { Read-Json $_.FullName }) +
+                  @(Read-Json (Join-Path $CDir "dialog-$k.json")) | Where-Object { $_ -and $_.has_primary -eq $true -and $_.labels -and $_.labels.primary })
         $aspec = [ordered]@{ out = (Join-Path $CDir "arm-$k.json"); broker_pid = [int]$r.broker_pid; wait_ms = 10000
-                             renavigate = $true; tick = $true; early_ms = 300; late_ms = 1800; click_late = $false }
+                             renavigate = $true; tick = $true; early_ms = 300; late_ms = 1800; click_late = $false
+                             primary_label = $(if ($seen.Count) { "$($seen[0].labels.primary)" } else { $null }) }
         Write-Spec $aspec (Join-Path $CDir "spec-arm-$k.json")
         $null = Invoke-Sec @('arm', (Join-Path $CDir "spec-arm-$k.json")) 120
         $a = Read-Json $aspec.out
@@ -1465,8 +1509,24 @@ switch ($Phase) {
         "M3S ARM $k renavigated=$($a.renavigated) early_ms=$($a.early_click_ms) alive_after_early=$($a.dialog_alive_after_early) enabled_after_early=$($a.primary_enabled_after_early) enabled_late=$($a.primary_enabled_late) $(Format-Dialog $d)"
     }
     'std-start' {
-        # T8: a standard user (purgestd) runs the rig client; the host types the administrator's password at the
-        # credential prompt. The password of purgestd is random, used once here and never written anywhere.
+        # T8: a standard user runs the rig client. The disposable admin lets the host test credentials
+        # while the guestcontrol password stays in its original password file.
+        $fixtureAdmin = $false
+        if ($Tag -eq 'fixture-admin') {
+            $name = 'PurgeRigUacAdmin'
+            Log '  creating the disposable local UAC administrator'
+            $null = & net.exe user $name 'PurgeRigOnly489x' /add /passwordchg:no /expires:never 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "Could not create the disposable UAC administrator (net exit $LASTEXITCODE)" }
+            $sid = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')
+            $group = ($sid.Translate([Security.Principal.NTAccount]).Value -split '\\', 2)[-1]
+            Log '  adding the disposable account to the local administrators group'
+            $null = & net.exe localgroup $group "$env:COMPUTERNAME\$name" /add 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "Could not add the disposable account to Administrators (net exit $LASTEXITCODE)" }
+            $credUi = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\CredUI'
+            $null = New-Item -Path $credUi -Force
+            $null = New-ItemProperty -LiteralPath $credUi -Name EnumerateAdministrators -Value 0 -PropertyType DWord -Force
+            $fixtureAdmin = $true
+        }
         $dir = Get-ConsentDir 'std'
         if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
         Grant-UsersModify $dir
@@ -1492,7 +1552,7 @@ switch ($Phase) {
         Start-Sleep -Seconds 2
         $rec.inputdesk = Get-InputDesk (Join-Path $dir 'inputdesk-prompt.json')
         Write-JsonFile $rec (Join-Path $dir 'start.json') 8
-        "M3S STD-START user_created=$($rec.user_created) client=$($rec.client_pid) consent=$(if ($c) { $c.Id } else { 'none' }) error=$($rec.start_error)"
+        "M3S STD-START fixture_admin=$fixtureAdmin user_created=$($rec.user_created) client=$($rec.client_pid) consent=$(if ($c) { $c.Id } else { 'none' }) error=$($rec.start_error)"
     }
     'std-result' {
         Use-CurrentClient

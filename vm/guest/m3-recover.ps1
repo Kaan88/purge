@@ -119,11 +119,13 @@ function Sync-OutFiles {
 
 # ------------------------------------------------------------------------------------------- store truth
 
-# The Purge store as it stands for one session: journal (complete lines, last record, torn tail), report, index entry,
-# quarantine op directories with their files, registry backups.
+# The Purge store as it stands for one session: journal (complete lines, last record, torn tail, whether the last
+# group_end is marked registry_flushed), report, index entry, quarantine op directories with their files, registry backups.
+# last_group_end_flushed is $null without a group_end: the scorer takes a resume as commit-only only when it is true
+# (purge-exec JournalState::unconfirmed is empty only after a marked group_end).
 function Get-StoreTruth([string]$Session) {
     $r = [ordered]@{ session = $Session; t = (NowIso); dir = $false; journal_lines = 0; journal_last_rec = $null; journal_recs = @(); torn_tail = 0
-                     report = $false; index_listed = $false; index_state = $null; index_counts = $null; quarantine_ops = @(); reg_backups = 0; error = $null }
+                     last_group_end_flushed = $null; report = $false; index_listed = $false; index_state = $null; index_counts = $null; quarantine_ops = @(); reg_backups = 0; error = $null }
     if (-not $Session) { return $r }
     try {
         $d = Join-Path $Sessions $Session
@@ -138,6 +140,8 @@ function Get-StoreTruth([string]$Session) {
             $r.journal_lines = $complete.Count
             $r.journal_recs = @($complete | ForEach-Object { $m = [regex]::Match($_, '"rec":"([a-z_]+)"'); if ($m.Success) { $m.Groups[1].Value } else { '?' } })
             if ($complete.Count) { $r.journal_last_rec = $r.journal_recs[-1] }
+            $ge = @($complete | Where-Object { $_ -match '"rec":"group_end"' }) | Select-Object -Last 1
+            if ($ge) { $r.last_group_end_flushed = ($ge -match '"registry_flushed":true') }
         }
         $r.report = Test-Path -LiteralPath (Join-Path $d 'report.json')
         $idx = Read-Json (Join-Path $Sessions 'index.json')
@@ -380,18 +384,20 @@ function Get-RecSteps([string]$Restore = 'off') {
 Log "== phase $Phase$(if ($Tag) { " tag=$Tag" })$(if ($Fix) { " fix=$Fix" })$(if ($Via) { " via=$Via" })"
 switch ($Phase) {
     'build' {
-        $fw = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
-        $wpf = Join-Path $fw 'WPF'
-        Remove-Item -LiteralPath $Exe -Force -ErrorAction SilentlyContinue
-        $o = & (Join-Path $fw 'csc.exe') /nologo /target:winexe /platform:x64 /optimize "/out:$Exe" "/r:$wpf\UIAutomationClient.dll" "/r:$wpf\UIAutomationTypes.dll" `
-            "/r:$wpf\WindowsBase.dll" '/r:System.Web.Extensions.dll' '/r:System.Windows.Forms.dll' '/r:System.Drawing.dll' 'C:\cr\guest\m3sec.cs' 'C:\cr\guest\m3rec.cs' 2>&1
-        foreach ($l in @($o)) { Log "  csc: $l" }
+        if ($Tag -ne 'reuse') {
+            $fw = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
+            $wpf = Join-Path $fw 'WPF'
+            Remove-Item -LiteralPath $Exe -Force -ErrorAction SilentlyContinue
+            $o = & (Join-Path $fw 'csc.exe') /nologo /target:winexe /platform:x64 /optimize "/out:$Exe" "/r:$wpf\UIAutomationClient.dll" "/r:$wpf\UIAutomationTypes.dll" `
+                "/r:$wpf\WindowsBase.dll" '/r:System.Web.Extensions.dll' '/r:System.Windows.Forms.dll' '/r:System.Drawing.dll' 'C:\cr\guest\m3sec.cs' 'C:\cr\guest\m3rec.cs' 2>&1
+            foreach ($l in @($o)) { Log "  csc: $l" }
+        }
         if (-not (Test-Path -LiteralPath $Exe)) { 'M3R BUILD FAIL'; break }
         New-Item -ItemType Directory -Force $ClientDir, (Join-Path $Bin 'lockers') | Out-Null
         Copy-Item -LiteralPath $Exe -Destination (Join-Path $ClientDir 'Purge.exe') -Force
         Copy-Item -LiteralPath $Exe -Destination (Join-Path $Bin 'lockers\PurgeRigLocker.exe') -Force
         Grant-UsersModify $Out
-        "M3R BUILD OK $((Get-Item $Exe).Length)"
+        "M3R BUILD OK $((Get-Item $Exe).Length) sha=$((Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash)"
     }
     'install' {
         $rec = [ordered]@{ t = (NowIso); install = @(); check = @(); ui = $false }
@@ -497,6 +503,7 @@ switch ($Phase) {
             if (Test-Path -LiteralPath (Join-Path $f.dir 'client.json')) { Start-Sleep -Seconds 3; $st = Read-Json $ws.out; break }
         }
         $rec.watch = $st
+        $rec.arp_present = Test-Path -LiteralPath (Get-Fixture $RecFix).arp
         if ($k -eq 0) {
             $rec.flow_result = Complete-Flow $f 600
             $null = $w.WaitForExit(30000)
@@ -519,6 +526,7 @@ switch ($Phase) {
         $arm = Read-Json (Join-Path $rd 'arm.json')
         $rec = [ordered]@{ k = $k; t = (NowIso); boot_before = $(if ($arm) { $arm.boot }); boot_after = (Get-BootTime); session = $(if ($arm -and $arm.watch) { $arm.watch.session }) }
         $rec.boot_changed = ($rec.boot_before -and $rec.boot_after -ne $rec.boot_before)
+        $rec.arp_present = Test-Path -LiteralPath (Get-Fixture $RecFix).arp
         $rec.sessions = @(Get-SessionNames)
         if (-not $rec.session) { $rec.session = @($rec.sessions | Where-Object { @($arm.sessions_before) -notcontains $_ }) | Select-Object -First 1 }
         $rec.store = Get-StoreTruth $rec.session

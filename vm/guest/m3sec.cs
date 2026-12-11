@@ -522,6 +522,31 @@ static partial class M3Sec {
         return found;
     }
 
+    // A label as the rig compares it: no accelerator mark, the first line (a command link's note follows a newline).
+    static string LabelKey(string label) {
+        if (label == null) return "";
+        string t = label.Replace("&", "");
+        int nl = t.IndexOf('\n');
+        if (nl >= 0) t = t.Substring(0, nl);
+        return t.Trim();
+    }
+
+    // The visible Button child whose label is the primary's (never Next, Back or Cancel), or zero.
+    static IntPtr ButtonByLabel(IntPtr dlg, string primaryLabel) {
+        IntPtr found = IntPtr.Zero;
+        string want = LabelKey(primaryLabel);
+        if (want.Length == 0) return found;
+        EnumChildWindows(dlg, (c, l) => {
+            var cls = new StringBuilder(64); GetClassName(c, cls, 64);
+            if (cls.ToString() != "Button" || !IsWindowVisible(c)) return true;
+            var t = new StringBuilder(512); GetWindowText(c, t, 512);
+            string key = LabelKey(t.ToString());
+            if (key == want && TaskDialogButtonTarget(key, "", want) == "primary") { found = c; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+
     static IntPtr FirstVisibleButton(IntPtr dlg) {
         IntPtr found = IntPtr.Zero;
         EnumChildWindows(dlg, (c, l) => {
@@ -1293,14 +1318,13 @@ static partial class M3Sec {
         // A test of the toolkit dialog's own rules is not made on a TaskDialog (the broker fell back): it is left alone.
         if (B(spec, "toolkit_only", false)) { rec["not_toolkit"] = true; WriteJson(outPath, rec); return 0; }
         if (B(spec, "renavigate", false)) {
-            IntPtr back = Child(h, ID_BACK);
-            rec["renavigated"] = back != IntPtr.Zero;
-            if (back != IntPtr.Zero) {
-                SendMessage(h, TDM_CLICK_BUTTON, (IntPtr)ID_BACK, IntPtr.Zero);
-                Thread.Sleep(400);
-                SendMessage(h, TDM_CLICK_BUTTON, (IntPtr)ID_NEXT, IntPtr.Zero);
-                shown = Stopwatch.StartNew();
-            }
+            bool hasBack = Child(h, ID_BACK) != IntPtr.Zero || TaskDialogTarget(h, "back", "Back") != null;
+            rec["renavigated"] = hasBack;
+            if (!hasBack) { WriteJson(outPath, rec); return 0; }
+            SendMessage(h, TDM_CLICK_BUTTON, (IntPtr)ID_BACK, IntPtr.Zero);
+            Thread.Sleep(400);
+            SendMessage(h, TDM_CLICK_BUTTON, (IntPtr)ID_NEXT, IntPtr.Zero);
+            shown = Stopwatch.StartNew();
         }
         rec["focus"] = Focus(h);
         int early = I(spec, "early_ms", 300), late = I(spec, "late_ms", 1800);
@@ -1311,8 +1335,19 @@ static partial class M3Sec {
         }
         while (shown.ElapsedMilliseconds < early) Thread.Sleep(5);
         IntPtr primary = Child(h, ID_PRIMARY);
+        string wantLabel = S(spec, "primary_label", null);
+        rec["primary_label_expected"] = wantLabel;
+        rec["primary_by"] = primary != IntPtr.Zero ? "id" : "none";
+        if (primary == IntPtr.Zero && !string.IsNullOrEmpty(wantLabel)) {
+            // Windows 11 can give the TaskDialog's buttons control id 0 (as Press notes). Then the primary is the visible
+            // button with the label the rig observed or the spec names; the first visible button alone can be another.
+            IntPtr byLabel = ButtonByLabel(h, wantLabel);
+            if (byLabel != IntPtr.Zero) { primary = byLabel; rec["primary_by"] = "label"; }
+        }
         rec["has_primary"] = primary != IntPtr.Zero;
         if (primary == IntPtr.Zero) { WriteJson(outPath, rec); return 0; }
+        // The scorer compares the clicked button's label with the observed primary.
+        rec["primary_label"] = S(WindowInfo(primary), "text", null);
         rec["primary_enabled_before_early"] = IsWindowEnabled(primary);
         rec["early_click"] = ClickRect(RectOf(primary));
         rec["early_click_ms"] = shown.ElapsedMilliseconds;
@@ -2190,7 +2225,11 @@ static partial class M3Sec {
                 steps.Add(new Dictionary<string, object> { { "step", "invoke Continue" }, { "t", Now() } });
             } else steps.Add(new Dictionary<string, object> { { "step", "no Continue button" }, { "consent_up", Process.GetProcessesByName("consent").Length > 0 } });
         } else if (action == "read-bar") {
-            string want = S(spec, "text", "You cancelled the Windows prompt.");
+            string want = S(spec, "text", null);
+            var labels = want == null ? new[] {
+                "You cancelled the Windows prompt.",
+                "Not started: the Windows prompt was cancelled. Nothing was changed."
+            } : new[] { want };
             bool found = false;
             var texts = new List<string>();
             while (!found && DateTime.Now < end) {
@@ -2198,7 +2237,7 @@ static partial class M3Sec {
                 foreach (AutomationElement e in win.FindAll(TreeScope.Descendants, Condition.TrueCondition)) {
                     string n = e.Current.Name ?? "";
                     if (n.Length > 0 && texts.Count < 400) texts.Add(n);
-                    if (n.IndexOf(want, StringComparison.Ordinal) >= 0) found = true;
+                    if (Array.Exists(labels, label => n.IndexOf(label, StringComparison.Ordinal) >= 0)) found = true;
                 }
                 if (!found) Thread.Sleep(1000);
             }
