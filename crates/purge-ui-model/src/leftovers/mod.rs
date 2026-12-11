@@ -250,6 +250,7 @@ pub struct LeftoversModel {
 
     phase: LeftoversPhase,
     scan: Option<ScanInfo>,
+    scan_generation: u64,
     plan: Option<PlanCreated>,
     result: Option<ExecResult>,
     undo: Option<UndoResult>,
@@ -315,6 +316,7 @@ impl LeftoversModel {
             list_version: 0,
             phase: LeftoversPhase::Empty,
             scan: None,
+            scan_generation: 0,
             plan: None,
             result: None,
             undo: None,
@@ -371,6 +373,11 @@ impl LeftoversModel {
     /// The scan the page shows.
     pub fn scan(&self) -> Option<&ScanInfo> {
         self.scan.as_ref()
+    }
+
+    /// The identity of the accepted scan in this window, even when a broker reuses an ID.
+    pub fn scan_generation(&self) -> Option<u64> {
+        self.scan.as_ref().map(|_| self.scan_generation)
     }
 
     /// The plan of the running or last move.
@@ -1031,7 +1038,10 @@ impl LeftoversModel {
             ..
         } = request;
         if broker.is_none() {
-            *self = Self::offline(options);
+            *self = Self {
+                scan_generation: self.scan_generation,
+                ..Self::offline(options)
+            };
             self.empty_reason = EmptyReason::LinkGone;
             self.program_name = program_name;
             return Ok(Shown {
@@ -1039,7 +1049,10 @@ impl LeftoversModel {
                 calls: Vec::new(),
             });
         }
-        *self = Self::new(options);
+        *self = Self {
+            scan_generation: self.scan_generation,
+            ..Self::new(options)
+        };
         self.restore_point = restore_point;
         let target = Some(match session_id {
             Some(session) => ScanTarget::Session(session),
@@ -1076,6 +1089,7 @@ impl LeftoversModel {
         self.show_weak = false;
         self.delete_after = false;
         self.start_loading(text::READING_SCAN);
+        self.scan_generation = self.scan_generation.wrapping_add(1);
         self.scan = Some(ScanInfo { scan_id, mode });
         self.items.clear();
         self.pending = Some(Pending::Page {
@@ -1162,6 +1176,7 @@ impl LeftoversModel {
                 if let Some(program_id) = scan.program_id {
                     self.program_id = Some(program_id);
                 }
+                self.scan_generation = self.scan_generation.wrapping_add(1);
                 self.scan = Some(ScanInfo {
                     scan_id: scan.scan_id,
                     mode: scan.mode,
@@ -2140,6 +2155,7 @@ impl LeftoversModel {
         } else {
             sample_items(label)
         };
+        self.scan_generation = self.scan_generation.wrapping_add(1);
         self.scan = Some(ScanInfo {
             scan_id: ScanId::from_bits(0),
             mode: ScanMode::Forced,

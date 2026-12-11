@@ -368,8 +368,7 @@ impl PurgeApp {
                 }
             }
             Target::History(session) => {
-                self.go(Page::History);
-                self.history_select(&session);
+                self.open_history_cleanup(session);
                 self.focus.focus(nav_id(Dest::History));
                 if action == 0 {
                     self.pages_activate(cx, "RestoreAll", 0);
@@ -382,7 +381,7 @@ impl PurgeApp {
         cx.request_redraw_all();
     }
 
-    fn run_search_command(&mut self, cx: &mut Cx<'_, ()>, command: u32) {
+    pub(crate) fn run_search_command(&mut self, cx: &mut Cx<'_, ()>, command: u32) {
         match command {
             20 => {
                 self.go(Page::Programs);
@@ -418,7 +417,7 @@ impl PurgeApp {
             31 => self.set_theme(cx, ThemeChoice::Bold),
             32 => self.activate(cx, id("ScanFolderButton")),
             33 | 34 | 36 => {
-                self.go(Page::History);
+                self.open_history_top();
                 let name = match command {
                     33 => "ReviewButton",
                     34 => "CheckInterrupted",

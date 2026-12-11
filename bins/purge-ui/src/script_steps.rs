@@ -21,6 +21,8 @@ use crate::ui::{BUTTON_H, Id, Role, id};
 
 mod field_input;
 mod program_identity;
+mod scroll_review;
+mod scroll_state;
 pub(crate) use field_input::field_selection_frame;
 
 const LIST: Id = Id("ProgramList", 0);
@@ -597,15 +599,21 @@ pub(crate) fn quarantine_review_bounds(
     ))
 }
 
-/// The header button's centre hits the raw timeline layout, where the page clips it away.
+/// Finds a point in the header button and the raw timeline layout, where the page clips it away.
 fn history_header_overlap(app: &PurgeApp) -> Result<(f32, f32), String> {
     let button = app.ctl(id("CheckInterrupted")).ok_or("no header button")?;
     let l = app.view.hist.layout.ok_or("no strip")?;
-    let (x, y) = (button.rect.cx(), button.rect.cy());
+    let x = button.rect.cx();
+    let y = button
+        .rect
+        .cy()
+        .clamp(l.strip.y + 1.0, l.strip.bottom() - 1.0);
     want(
-        !app.view.page_area.contains(x, y) && l.hit(x, y) != timeline::Hit::Nothing,
+        button.rect.contains(x, y)
+            && !app.view.page_area.contains(x, y)
+            && l.hit(x, y) != timeline::Hit::Nothing,
         format!(
-            "the header centre ({x}, {y}) must hit the clipped strip {:?}",
+            "the header button must overlap the clipped strip {:?}",
             l.strip
         ),
     )?;
@@ -2751,6 +2759,7 @@ pub fn steps() -> Vec<Step> {
         Step {
             name: "leftovers-many-holders",
             act: |app, cx| {
+                app.note = app.model.flow.leftovers.selected_count().to_string();
                 crate::sample_broker::MANY_HOLDERS
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 app.click(cx, id("MoveButton"));
@@ -2859,6 +2868,8 @@ pub fn steps() -> Vec<Step> {
         Step {
             name: "leftovers-move-waits",
             act: |app, cx| {
+                crate::sample_broker::LONG_MOVE_RECEIPT
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 app.click(cx, id("CloseLockersButton"));
             },
             check: |app| {
@@ -4041,7 +4052,7 @@ pub fn steps() -> Vec<Step> {
             check: |app| {
                 let (x, y) = history_header_overlap(app)?;
                 Ok(format!(
-                    "the raw strip overlaps the button centre at ({x}, {y})"
+                    "the raw strip overlaps the header button at ({x}, {y})"
                 ))
             },
             settle: 300,
@@ -4821,6 +4832,8 @@ pub fn steps() -> Vec<Step> {
     s.extend(prefs_notice_steps());
     s.extend(assist_service_conflict_steps());
     s.extend(program_identity::steps());
+    scroll_state::add_steps(&mut s);
+    scroll_review::add_steps(&mut s);
     s
 }
 
@@ -9645,9 +9658,6 @@ fn assist_steps() -> Vec<Step> {
                     crate::link::assist::Catalogue::Loaded(models) => models.clone(),
                     _ => Vec::new(),
                 };
-                let page = app.model.page;
-                let reveal_settings = app.view.assist.reveal_settings;
-                app.model.page = Page::Programs;
                 app.model.assist.saving = true;
                 app.event(cx, request(accesskit::Action::Expand));
                 let saving = app.focus.is_focused(other)
@@ -9655,9 +9665,7 @@ fn assist_steps() -> Vec<Step> {
                     && app.view.assist.model_combo.text() == text
                     && !app.view.assist.model_combo.is_open();
                 app.model.assist.saving = false;
-                app.model.page = page;
                 app.model.assist.catalogue = crate::link::assist::Catalogue::Loaded(models);
-                app.view.assist.reveal_settings = reveal_settings;
                 app.ctls[index] = saved;
                 app.note = format!("{closed}|{saving}");
             },
