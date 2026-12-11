@@ -1276,4 +1276,466 @@ o\such\purge-engine.exe",
         assert!(model.flow.confirm.is_none() && !model.flow.page.is_busy());
         assert!(!model.flow.elevation.explained);
     }
+
+    /// The sample started with the removed-program fingerprint probe wired, as `--sample` runs it.
+    fn started_with_records() -> (Link, Model) {
+        let mut link = Link::new(|| {});
+        link.flow.pace = Some(Pace {
+            step: Duration::from_millis(5),
+            prompt: Duration::from_millis(10),
+        });
+        let mut model = Model::new(Prefs::default(), sample_programs(), true);
+        model.programs = crate::model::Programs::new(
+            crate::model::tests::clock(),
+            purge_client::sample::sample_has_record,
+        );
+        let r = model.programs.page.on_first_frame();
+        model.programs.take(r);
+        link.start(&Source::Sample { bench_rows: 0 });
+        until(
+            &mut link,
+            &mut model,
+            "the sample list and removed group",
+            |m| m.programs.loaded && m.programs.view.removed.is_some(),
+        );
+        (link, model)
+    }
+
+    fn run_removed_check(link: &mut Link, model: &mut Model, program_id: &ProgramId) {
+        let r = model.programs.page.check_removed(program_id);
+        model.programs.take(r);
+        link.pump(model);
+        until(link, model, "the external review or broker dialog", |m| {
+            m.flow.elevation.showing().is_some()
+                || m.flow.takeover.is_some()
+                || (m.flow.external_shown && m.flow.leftovers.phase() == LeftoversPhase::Review)
+        });
+        if model.flow.elevation.showing().is_some() {
+            model.flow_elevation(true);
+            link.pump(model);
+        }
+        until(link, model, "takeover or external review", |m| {
+            m.flow.takeover.is_some()
+                || (m.flow.external_shown && m.flow.leftovers.phase() == LeftoversPhase::Review)
+        });
+        if model.flow.takeover.is_some() {
+            model.flow_takeover(true);
+            link.pump(model);
+        }
+        until(link, model, "the external review", |m| {
+            m.flow.external_shown && m.flow.leftovers.phase() == LeftoversPhase::Review
+        });
+    }
+
+    #[test]
+    fn removed_review_in_fresh_process_stages_header_and_follows_through_to_undone() {
+        use crate::model::Dest;
+        use crate::screens::{leftovers, page_status, pipeline};
+        use crate::view::View;
+
+        let (mut link, mut model) = started_with_records();
+        let view = View::new();
+        assert!(
+            model.flow.page.target().is_none(),
+            "fresh process: no target"
+        );
+        assert!(!model.flow.showing_external());
+        assert_eq!(pipeline::stage(&model), 0, "idle before any check");
+        assert_eq!(page_status(&model, Dest::Uninstall), "Nothing is running");
+
+        let notion = purge_client::sample::sample_removed()[0].program_id.clone();
+        run_removed_check(&mut link, &mut model, &notion);
+
+        assert_eq!(model.page, Page::Pipeline);
+        assert!(
+            model.flow.page.target().is_none(),
+            "still no uninstall target"
+        );
+        assert!(model.flow.showing_external());
+        let pv = model.flow.page.view(model.flow_env());
+        let n = pv.steps.len();
+        assert_eq!(pipeline::stage(&model), n + 1, "at review, never idle");
+        assert_eq!(
+            page_status(&model, Dest::Uninstall),
+            "Notion \u{b7} External scan"
+        );
+
+        let (title, subtitle, initial, tile) = leftovers::header_content(&model, &view, &pv);
+        assert_eq!(title, "Leftovers of Notion");
+        assert!(subtitle.contains("External scan"), "{subtitle}");
+        assert_eq!(initial, "N");
+        assert_eq!(tile, purge_ui_model::programs::row::tile_for("Notion"));
+        assert!(
+            model
+                .flow_leftovers_bars()
+                .iter()
+                .any(|b| b.title == purge_ui_model::leftovers::text::BAR_EXTERNAL_TITLE),
+            "the external review bar stays"
+        );
+
+        // Move -> Waiting (security prompt) -> Receipt -> Put back all, all with no uninstall target.
+        let r = model.flow.leftovers.click_move();
+        model.flow.ltake(r);
+        link.pump(&mut model);
+        assert_eq!(model.flow.leftovers.phase(), LeftoversPhase::Waiting);
+        assert!(model.flow.page.target().is_none());
+        assert_eq!(pipeline::stage(&model), n + 1);
+        let (title, _, initial, _) = leftovers::header_content(&model, &view, &pv);
+        assert_eq!(title, "Leftovers of Notion");
+        assert_eq!(initial, "N");
+
+        until(&mut link, &mut model, "the receipt", |m| {
+            m.flow.leftovers.phase() == LeftoversPhase::Result
+        });
+        assert!(model.flow.page.target().is_none());
+        assert_eq!(pipeline::stage(&model), n + 2, "at result");
+        let (title, subtitle, initial, _) = leftovers::header_content(&model, &view, &pv);
+        assert_eq!(title, "Uninstall");
+        assert_eq!(subtitle, "Cleanup result \u{b7} Notion");
+        assert_eq!(initial, "N");
+
+        let r = model.flow.leftovers.click_undo_all();
+        model.flow.ltake(r);
+        until(&mut link, &mut model, "put back", |m| {
+            m.flow.leftovers.phase() == LeftoversPhase::Undone
+        });
+        assert!(model.flow.page.target().is_none());
+        assert_eq!(pipeline::stage(&model), n + 2, "at undone receipt");
+
+        // Holder choice (locker_offers) in a fresh process with no uninstall target.
+        let (mut link_h, mut model_h) = started_with_records();
+        let firefox = model_h
+            .programs
+            .all
+            .iter()
+            .find(|p| p.name.contains("Firefox"))
+            .map(|p| purge_rpc::methods::ProgramRef {
+                program_id: p.id.clone(),
+                name: p.name.clone(),
+            })
+            .expect("sample Firefox");
+        let mut removed_programs = crate::model::Programs::new(
+            crate::model::tests::clock(),
+            purge_client::sample::sample_has_record,
+        );
+        let entries: Vec<_> = model_h
+            .programs
+            .page
+            .rows()
+            .iter()
+            .map(|row| row.entry().clone())
+            .collect();
+        let r = removed_programs.page.on_list(Ok(entries));
+        removed_programs.take(r);
+        let r = removed_programs
+            .page
+            .on_changes(Some(purge_rpc::methods::InventoryChanges {
+                disappeared: vec![firefox.clone()],
+                appeared: vec![],
+            }));
+        removed_programs.take(r);
+        let r = removed_programs.page.on_first_frame();
+        removed_programs.take(r);
+        model_h.programs = removed_programs;
+        run_removed_check(&mut link_h, &mut model_h, &firefox.program_id);
+        let held = crate::sample_broker::HELD_SAMPLE_ITEM.parse().unwrap();
+        model_h.flow.leftovers.set_checked(&held, true);
+        let r = model_h.flow.leftovers.click_move();
+        model_h.flow.ltake(r);
+        until(&mut link_h, &mut model_h, "holder choice", |m| {
+            m.flow.leftovers.locker_offers().is_some()
+        });
+        assert!(model_h.flow.page.target().is_none());
+        let pv_h = model_h.flow.page.view(model_h.flow_env());
+        assert_eq!(pipeline::stage(&model_h), pv_h.steps.len() + 1);
+        let (title, subtitle, _, _) = leftovers::header_content(&model_h, &view, &pv_h);
+        assert_eq!(title, format!("Leftovers of {}", firefox.name));
+        assert_eq!(subtitle, purge_ui_model::leftovers::text::LOCKER_SUBTITLE);
+
+        assert!(model_h.flow.leftovers.back_to_review());
+        assert_eq!(model_h.flow.leftovers.phase(), LeftoversPhase::Review);
+        let r = model_h.flow.leftovers.click_move();
+        model_h.flow.ltake(r);
+        until(&mut link_h, &mut model_h, "holder choice again", |m| {
+            m.flow.leftovers.locker_offers().is_some()
+        });
+        let r = model_h.flow.leftovers.choose_lockers(false);
+        model_h.flow.ltake(r);
+        until(&mut link_h, &mut model_h, "holder receipt", |m| {
+            m.flow.leftovers.phase() == LeftoversPhase::Result
+        });
+        assert!(model_h.flow.page.target().is_none());
+        assert_eq!(pipeline::stage(&model_h), pv_h.steps.len() + 2);
+    }
+
+    #[test]
+    fn removed_review_scanning_skip_and_ended_stay_off_idle_card() {
+        use crate::screens::{leftovers, pipeline};
+        use crate::view::View;
+        use purge_model::BaselineTrust;
+        use purge_rpc::methods::{BandCounts, ScanId, ScanResult};
+
+        let (mut link, mut model) = started_with_records();
+        let view = View::new();
+        let notion = purge_client::sample::sample_removed()[0].program_id.clone();
+
+        // Rescan / Scanning phase with no target stays off the idle card.
+        run_removed_check(&mut link, &mut model, &notion);
+        let r = model.flow.leftovers.rescan();
+        model.flow.ltake(r);
+        assert_eq!(model.flow.leftovers.phase(), LeftoversPhase::Scanning);
+        let pv = model.flow.page.view(model.flow_env());
+        let n = pv.steps.len();
+        assert!(model.flow.showing_external());
+        assert_eq!(pipeline::stage(&model), n + 1);
+        let (title, subtitle, initial, _) = leftovers::header_content(&model, &view, &pv);
+        assert_eq!(title, "Leftovers of Notion");
+        assert!(subtitle.contains("Scanning"), "{subtitle}");
+        assert_eq!(initial, "N");
+
+        until(&mut link, &mut model, "rescan review", |m| {
+            m.flow.leftovers.phase() == LeftoversPhase::Review
+        });
+
+        // Skip review -> Empty(Skipped), still off the idle card.
+        assert!(model.flow.leftovers.skip_review());
+        assert_eq!(model.flow.leftovers.phase(), LeftoversPhase::Empty);
+        assert!(model.flow.leftovers.review_skipped());
+        assert!(model.flow.showing_external());
+        assert_eq!(pipeline::stage(&model), n + 3, "at end (skipped card)");
+
+        // Broker ended during review -> Empty(Ended), still off the idle card.
+        let (mut link2, mut model2) = started_with_records();
+        run_removed_check(&mut link2, &mut model2, &notion);
+        link2.broker.close(Owner::Leftovers);
+        link2.flow_broker_closed(&mut model2, Owner::Leftovers);
+        assert_eq!(model2.flow.leftovers.phase(), LeftoversPhase::Empty);
+        assert_eq!(
+            model2.flow.leftovers.empty_panel().map(|(t, _)| t),
+            Some(purge_ui_model::leftovers::text::LINK_GONE_TITLE)
+        );
+        assert!(model2.flow.showing_external());
+        assert_eq!(pipeline::stage(&model2), n + 3, "at end (link-ended card)");
+
+        // Stored scan arriving without a live broker -> Empty(LinkGone), still off the idle card.
+        let (mut link3, mut model3) = started_with_records();
+        link3.show_stored(
+            &mut model3,
+            StoredScanOutcome {
+                program_id: notion,
+                program_name: "Notion".into(),
+                scan: ScanResult {
+                    scan_id: ScanId::from_bits(7),
+                    mode: purge_model::ScanMode::External,
+                    counts: BandCounts {
+                        safe: 0,
+                        likely: 0,
+                        weak: 0,
+                        blocked: 0,
+                        preselected: 0,
+                    },
+                    baseline_trust: BaselineTrust::Exact,
+                    warnings: vec![],
+                    timings: None,
+                    program_id: None,
+                    app_name: Some("Notion".into()),
+                },
+            },
+        );
+        assert_eq!(model3.page, Page::Pipeline);
+        assert_eq!(model3.flow.leftovers.phase(), LeftoversPhase::Empty);
+        assert!(model3.flow.showing_external());
+        assert_eq!(pipeline::stage(&model3), n + 3);
+    }
+
+    #[test]
+    fn removed_review_overrides_incomplete_or_completed_uninstall_and_clears_stale_state() {
+        use crate::model::Dest;
+        use crate::screens::{leftovers, page_status, pipeline};
+        use crate::view::View;
+
+        // 1. After a cancelled/incomplete uninstall (target is Some, !ready, !busy):
+        let (mut link, mut model) = started_with_records();
+        let view = View::new();
+        model.programs.set_query("firefox");
+        model.programs.click(0, Mods::default());
+        assert!(model.ask_uninstall(false).is_ok());
+        until(&mut link, &mut model, "explanation", |m| {
+            m.flow.elevation.showing().is_some()
+        });
+        model.flow_elevation(true);
+        until(&mut link, &mut model, "confirmation", |m| {
+            m.flow.confirm.is_some()
+        });
+        model.flow_confirm(ConfirmButton::NotNow);
+        link.pump(&mut model);
+        assert!(model.flow.page.target().is_some());
+        assert!(!model.flow.page.ready());
+        assert!(!model.flow.page.is_busy());
+
+        // Now run removed-program review for Notion: must show Notion's review, not Firefox's run.
+        let notion = purge_client::sample::sample_removed()[0].program_id.clone();
+        run_removed_check(&mut link, &mut model, &notion);
+        let pv = model.flow.page.view(model.flow_env());
+        let n = pv.steps.len();
+        assert!(model.flow.showing_external());
+        assert_eq!(
+            pipeline::stage(&model),
+            n + 1,
+            "external review overrides incomplete uninstall"
+        );
+        let (title, subtitle, initial, tile) = leftovers::header_content(&model, &view, &pv);
+        assert_eq!(title, "Leftovers of Notion");
+        assert!(subtitle.contains("External scan"), "{subtitle}");
+        assert_eq!(initial, "N");
+        assert_eq!(tile, purge_ui_model::programs::row::tile_for("Notion"));
+        assert_eq!(
+            page_status(&model, Dest::Uninstall),
+            "Notion \u{b7} External scan"
+        );
+
+        // 2. Starting a normal uninstall afterwards (even cancelled at confirm) clears external_shown.
+        model.page = Page::Programs;
+        model.programs.set_query("7-zip");
+        model.programs.click(0, Mods::default());
+        assert!(model.ask_uninstall(false).is_ok());
+        assert!(!model.flow.external_shown);
+        until(&mut link, &mut model, "takeover", |m| {
+            m.flow.takeover.is_some()
+        });
+        model.flow_takeover(true);
+        until(&mut link, &mut model, "7-zip confirm", |m| {
+            m.flow.confirm.is_some()
+        });
+        model.flow_confirm(ConfirmButton::NotNow);
+        link.pump(&mut model);
+        assert!(!model.flow.showing_external());
+        let pv = model.flow.page.view(model.flow_env());
+        assert!(
+            pipeline::stage(&model) <= pv.steps.len(),
+            "cancelled normal uninstall stays on its run view, not the old external review"
+        );
+
+        // 2b. Starting a forced removal after an external review also clears external_shown.
+        model.flow.external_shown = true;
+        assert!(model.ask_force_remove().is_ok());
+        model.flow_force_toggle();
+        let opened = Instant::now();
+        model.flow.force.as_ref().unwrap().drawn(opened);
+        let armed = opened + crate::screens::ARM_DELAY + Duration::from_millis(50);
+        assert!(model.flow_force_confirm(armed, ""));
+        assert!(!model.flow.external_shown);
+        assert!(!model.flow.showing_external());
+
+        // 3. Stale forced_shown / watch_shown from an earlier scan are cleared by show_stored.
+        let (mut link2, mut model2) = started_with_records();
+        let scan_id = purge_rpc::methods::ScanId::from_bits(1);
+        model2.flow.forced_shown = Some(crate::flow::ForcedShown {
+            scan_id,
+            removal: purge_ui_model::pipeline::ForcedRemoval::Program { msi: true },
+            name: "OldApp".into(),
+        });
+        model2.flow.watch_shown = Some((
+            scan_id,
+            purge_model::TraceSummary::not_watched(purge_model::TraceReason::StartRefused),
+        ));
+        run_removed_check(&mut link2, &mut model2, &notion);
+        assert!(model2.flow.forced_shown.is_none());
+        assert!(model2.flow.watch_shown.is_none());
+        assert!(model2.forced_on_leftovers().is_none());
+        assert!(
+            model2
+                .flow_leftovers_bars()
+                .iter()
+                .all(|b| b.title == purge_ui_model::leftovers::text::BAR_EXTERNAL_TITLE),
+            "only the external bar, never stale forced/watch bars: {:?}",
+            model2.flow_leftovers_bars()
+        );
+    }
+
+    #[test]
+    fn removed_review_then_second_review_and_batch_queue_next() {
+        use crate::screens::{leftovers, pipeline};
+        use crate::view::View;
+        use purge_rpc::methods::{InventoryChanges, ProgramRef};
+        use purge_ui_model::pipeline::queue::QueueState;
+
+        let (mut link, mut model) = started_with_records();
+        let view = View::new();
+
+        // Start a 2-program batch [Firefox, 7-Zip], finish Firefox, leave 7-Zip queued.
+        let targets: Vec<_> = ["firefox", "7-zip"]
+            .into_iter()
+            .map(|q| {
+                model.programs.set_query(q);
+                model.programs.click(0, Mods::default());
+                model.programs.page.shown_target().unwrap()
+            })
+            .collect();
+        assert!(model.open_uninstall(targets));
+        until(&mut link, &mut model, "explanation", |m| {
+            m.flow.elevation.showing().is_some()
+        });
+        model.flow_elevation(true);
+        until(&mut link, &mut model, "confirm firefox", |m| {
+            m.flow.confirm.is_some()
+        });
+        model.flow_confirm(ConfirmButton::Uninstall);
+        until(&mut link, &mut model, "firefox review", |m| {
+            m.flow.leftovers.phase() == LeftoversPhase::Review
+        });
+        assert!(model.flow.page.queued_next().is_some());
+
+        // Run a first external review (Notion) while 7-Zip is still queued, then skip Notion.
+        let notion = purge_client::sample::sample_removed()[0].program_id.clone();
+        run_removed_check(&mut link, &mut model, &notion);
+        assert!(model.flow.showing_external());
+        assert!(model.flow.leftovers.skip_review());
+
+        // Run a second external review (another recorded program) before resuming the batch.
+        let second = ProgramRef {
+            program_id: "HKU:S-1-5-21-0-0-0-1001|64|Obsidian".parse().unwrap(),
+            name: "Obsidian".into(),
+        };
+        let mut fresh_programs = crate::model::Programs::new(
+            crate::model::tests::clock(),
+            purge_client::sample::sample_has_record,
+        );
+        let entries: Vec<_> = model
+            .programs
+            .page
+            .rows()
+            .iter()
+            .map(|row| row.entry().clone())
+            .collect();
+        let r = fresh_programs.page.on_list(Ok(entries));
+        fresh_programs.take(r);
+        let r = fresh_programs.page.on_changes(Some(InventoryChanges {
+            disappeared: vec![second.clone()],
+            appeared: vec![],
+        }));
+        fresh_programs.take(r);
+        let r = fresh_programs.page.on_first_frame();
+        fresh_programs.take(r);
+        model.programs = fresh_programs;
+        run_removed_check(&mut link, &mut model, &second.program_id);
+        let pv = model.flow.page.view(model.flow_env());
+        let (title, _, initial, _) = leftovers::header_content(&model, &view, &pv);
+        assert_eq!(title, "Leftovers of Obsidian");
+        assert_eq!(initial, "O");
+        assert!(model.flow.leftovers.skip_review());
+
+        // Advancing the batch clears external_shown and does NOT stamp Obsidian's Skip onto Firefox.
+        model.flow_next();
+        assert!(!model.flow.external_shown);
+        assert!(!model.flow.showing_external());
+        let rows = model.flow.page.queue_rows();
+        assert_eq!(rows[0].state, QueueState::Done);
+        assert_ne!(
+            rows[0].detail,
+            purge_ui_model::leftovers::text::SKIPPED_TITLE,
+            "external review outcome must not be stamped onto the queued program"
+        );
+        assert!(pipeline::stage(&model) <= model.flow.page.view(model.flow_env()).steps.len());
+    }
 }
