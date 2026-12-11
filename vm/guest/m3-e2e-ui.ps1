@@ -151,7 +151,8 @@ function Merge-E2eUninstallers($Watch, $List) {
 # (<0.2 ms, no m3sec.exe spawn latency). Loaded on demand so read-only host scorers pay no compilation cost.
 $script:E2eProcWatchLoaded = $false
 function Initialize-E2eProcWatch {
-    if ($script:E2eProcWatchLoaded -or ([type]'E2eProcWatch.Monitor' -as [type])) {
+    # (-as [type]) answers $null for an unloaded type; a [type] cast would throw first (F1).
+    if ($script:E2eProcWatchLoaded -or ('E2eProcWatch.Monitor' -as [type])) {
         $script:E2eProcWatchLoaded = $true
         return
     }
@@ -259,7 +260,15 @@ namespace E2eProcWatch {
                 TraceActive = true;
             } catch (Exception ex) {
                 TraceActive = false;
-                TraceError = ex.Message;
+                // The full exception text (type + message + inner), so a failed trace is diagnosable from the file.
+                var sb = new StringBuilder();
+                sb.Append(ex.GetType().Name).Append(": ").Append(ex.Message);
+                var inner = ex.InnerException;
+                while (inner != null) {
+                    sb.Append(" <- ").Append(inner.GetType().Name).Append(": ").Append(inner.Message);
+                    inner = inner.InnerException;
+                }
+                TraceError = sb.ToString();
                 if (_watcher != null) {
                     try { _watcher.Dispose(); } catch { }
                     _watcher = null;
@@ -437,7 +446,28 @@ namespace E2eProcWatch {
                         }
                     }
                     string path; DateTime created; int sessionId; string il; string user;
-                    if (!ProbeProcess((uint)pid, out path, out created, out sessionId, out il, out user)) { continue; }
+                    if (!ProbeProcess((uint)pid, out path, out created, out sessionId, out il, out user)) {
+                        // The process ended between the snapshot and the probe (a sub-second uninstaller): OpenProcess
+                        // failed, so its creation time and image cannot be read here. Keep it with the name the
+                        // snapshot gave, an unresolved integrity ("exited") and the current time as its start, so
+                        // the trace event or a later probe can complete it; never drop it silently.
+                        lock (_sync) {
+                            ProcRecord cur;
+                            if (_byPid.TryGetValue(pid, out cur)) { continue; }
+                        }
+                        if (!Matches(name, "", -1)) { continue; }
+                        AddOrUpgrade(new ProcRecord {
+                            pid = pid,
+                            name = name,
+                            path = "",
+                            start = DateTime.Now.ToString("o"),
+                            il = "exited",
+                            user = "",
+                            session = -1,
+                            source = "poll"
+                        });
+                        continue;
+                    }
                     if (created == DateTime.MinValue || created < _since) { continue; }
                     if (!Matches(name, path, sessionId)) { continue; }
                     AddOrUpgrade(new ProcRecord {
@@ -515,7 +545,6 @@ function Invoke-E2eUninstallerWatch {
         $json = ConvertTo-Json -InputObject $d -Depth 6
         [IO.File]::WriteAllText($OutFile, $json, $utf8)
     }
-    $mon = New-E2eUninstallerMonitor -Since $Since -Loc $Loc -EnableTrace $EnableTrace
     $doc = [ordered]@{
         schema = 'purge.rig.m3e2e.watch/1'
         app = $App
@@ -524,15 +553,29 @@ function Invoke-E2eUninstallerWatch {
         started = (Get-Date).ToString('o')
         ended = $null
         stopped_by = $null
-        trace_active = [bool]$mon.TraceActive
-        trace_error = "$($mon.TraceError)"
+        trace_active = $false
+        trace_error = ''
         trace_events = 0
         polls = 0
         procs = @()
+        error = $null
     }
-    $lastSig = ''
-    $deadline = (Get-Date).AddSeconds($(if ($WaitSec -gt 0) { $WaitSec } else { 3600 }))
+    # The first doc is written before anything that can fail, so a failed watcher leaves a diagnosable file (F2).
+    & $writeDoc $doc
+    $mon = $null
     try {
+        try {
+            $mon = New-E2eUninstallerMonitor -Since $Since -Loc $Loc -EnableTrace $EnableTrace
+        } catch {
+            $doc.error = "monitor start failed: $($_.Exception.Message)"
+            $doc.ended = (Get-Date).ToString('o')
+            & $writeDoc $doc
+            throw
+        }
+        $doc.trace_active = [bool]$mon.TraceActive
+        $doc.trace_error = "$($mon.TraceError)"
+        $lastSig = ''
+        $deadline = (Get-Date).AddSeconds($(if ($WaitSec -gt 0) { $WaitSec } else { 3600 }))
         & $writeDoc $doc
         while ($true) {
             if (Test-Path -LiteralPath $StopFile) { $doc.stopped_by = 'stop-file'; break }
@@ -558,8 +601,13 @@ function Invoke-E2eUninstallerWatch {
         $doc.trace_events = $mon.TraceEvents
         $doc.ended = (Get-Date).ToString('o')
         & $writeDoc $doc
+    } catch {
+        $doc.error = "$($_.Exception.Message)"
+        $doc.ended = (Get-Date).ToString('o')
+        try { & $writeDoc $doc } catch { }
+        throw
     } finally {
-        $mon.Dispose()
+        if ($mon) { $mon.Dispose() }
     }
     $doc
 }

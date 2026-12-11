@@ -424,7 +424,14 @@ function Update-E2eUninstallers($List, [datetime]$Since, [string]$Loc) {
     try {
         Initialize-E2eProcWatch
         $fast = @([E2eProcWatch.Monitor]::PollOnce($Since, $Loc))
-    } catch { $fast = $null }
+    } catch {
+        # Never silent (F3): one log line per job says the fast path failed and why, then the slow CIM path runs.
+        $fast = $null
+        if (-not $script:E2eFastPathFailed) {
+            $script:E2eFastPathFailed = $true
+            Log "!! uninstaller fast path failed, falling back to the slow CIM poll: $($_.Exception.Message)"
+        }
+    }
     if ($null -ne $fast) {
         foreach ($p in $fast) {
             $cur = $List | Where-Object { $_.pid -eq $p.pid } | Select-Object -First 1

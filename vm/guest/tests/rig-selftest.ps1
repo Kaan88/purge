@@ -2268,18 +2268,22 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
     if (Test-Path -LiteralPath $shortExe -PathType Leaf) {
         $watchOut = Join-Path $shortDir 'uninstallers-watch.json'
         $watchStop = Join-Path $shortDir 'watch.stop'
+        $watchErr = Join-Path $shortDir 'watch.stderr.log'
         $runner = Join-Path $shortDir 'run-watch.ps1'
         $sinceIso = (Get-Date).AddSeconds(-1).ToString('o')
         $uiPath = (Join-Path $Guest 'm3-e2e-ui.ps1')
         @(
+            '$ErrorActionPreference = ''Stop'''
             ". '$uiPath'"
             "`$null = Invoke-E2eUninstallerWatch -App 'short-test' -Since ([datetime]'$sinceIso') -Loc '$shortDir' -OutFile '$watchOut' -StopFile '$watchStop' -WaitSec 30 -PollMs 25 -EnableTrace `$true"
         ) | Set-Content -LiteralPath $runner -Encoding ASCII
         $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        $wp = Start-Process -FilePath $psExe -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $runner) -PassThru -WindowStyle Hidden
+        # Stderr is redirected by the child shell (2>), not by Start-Process: with -RedirectStandardError on
+        # Windows PowerShell 5.1 the PassThru object does not expose ExitCode reliably.
+        $wp = Start-Process -FilePath $psExe -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', "& '$runner' 2> '$watchErr'") -PassThru -WindowStyle Hidden
         try {
             $readyAt = (Get-Date).AddSeconds(15)
-            while (-not (Test-Path -LiteralPath $watchOut -PathType Leaf) -and (Get-Date) -lt $readyAt) { Start-Sleep -Milliseconds 100 }
+            while (-not (Test-Path -LiteralPath $watchOut -PathType Leaf) -and -not $wp.HasExited -and (Get-Date) -lt $readyAt) { Start-Sleep -Milliseconds 100 }
             $spawnedPids = @()
             for ($k = 0; $k -lt 3; $k++) {
                 $sp = Start-Process -FilePath $shortExe -PassThru -WindowStyle Hidden
@@ -2293,14 +2297,29 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
         } finally {
             if (-not $wp.HasExited) { Stop-Process -Id $wp.Id -Force -ErrorAction SilentlyContinue }
         }
-        $wDoc = if (Test-Path -LiteralPath $watchOut -PathType Leaf) { Get-Content -LiteralPath $watchOut -Raw -Encoding UTF8 | ConvertFrom-Json } else { $null }
+        $null = $wp.WaitForExit(1000)
+        $exitCode = if ($wp.HasExited) { $wp.ExitCode } else { 'running' }
+        $watchFileExists = (Test-Path -LiteralPath $watchOut -PathType Leaf)
+        $wDoc = $null
+        if ($watchFileExists) { $wDoc = Get-Content -LiteralPath $watchOut -Raw -Encoding UTF8 | ConvertFrom-Json }
+        $stderrTxt = ''
+        if (Test-Path -LiteralPath $watchErr -PathType Leaf) {
+            $stderrRaw = Get-Content -LiteralPath $watchErr -Raw -ErrorAction SilentlyContinue
+            if ($null -ne $stderrRaw) { $stderrTxt = "$stderrRaw".Trim() }
+        }
         $caught = @()
-        if ($wDoc -and $wDoc.procs) {
+        if ($null -ne $wDoc -and $null -ne $wDoc.procs) {
             $caught = @($wDoc.procs | Where-Object { $spawnedPids -contains [int]$_.pid -and "$($_.name)" -ieq 'uninst.exe' -and (Test-E2eKnownIl "$($_.il)") -and "$($_.user)" })
         }
-        Check 'm3-e2e watcher live: catches all 3 120 ms uninst.exe runs with resolved IL and user' (
-            $null -ne $wDoc -and $caught.Count -eq 3 -and $wDoc.stopped_by -ceq 'stop-file'
-        ) ("caught=$($caught.Count)/3 polls=$(if ($wDoc) { $wDoc.polls }) trace=$(if ($wDoc) { $wDoc.trace_active })")
+        $exitCode = $exitCode
+        $traceReported = ($null -ne $wDoc) -and (
+            ("$($wDoc.trace_active)" -eq 'True') -or
+            (-not [string]::IsNullOrWhiteSpace("$($wDoc.trace_error)"))
+        )
+        $noWatchError = ($null -ne $wDoc) -and [string]::IsNullOrWhiteSpace("$($wDoc.error)")
+        Check 'm3-e2e watcher live: watch file exists, clean exit under EAP=Stop, trace state reported, catches all 3 120 ms uninst.exe runs with resolved IL and user' (
+            $watchFileExists -and $exitCode -eq 0 -and -not $stderrTxt -and $noWatchError -and $traceReported -and $caught.Count -eq 3 -and "$($wDoc.stopped_by)" -ceq 'stop-file'
+        ) ("exists=$watchFileExists exit=$exitCode caught=$($caught.Count)/3 polls=$(if ($null -ne $wDoc) { $wDoc.polls }) trace=$(if ($null -ne $wDoc) { $wDoc.trace_active }) trace_err='$(if ($null -ne $wDoc) { $wDoc.trace_error })' err='$(if ($null -ne $wDoc) { $wDoc.error })' stderr='$stderrTxt'")
     }
 }
 
