@@ -16466,6 +16466,10 @@ fn removed_review_idle_steps() -> Vec<Step> {
                     label_of(app, "EmptyTitle") == ltext::SKIPPED_TITLE,
                     format!("EmptyTitle is {:?}", label_of(app, "EmptyTitle")),
                 )?;
+                want(
+                    label_of(app, "StatusLeft") == app.model.flow.leftovers.subtitle(),
+                    format!("StatusLeft is {:?}", label_of(app, "StatusLeft")),
+                )?;
                 has(app, "GoPrograms")?;
                 Ok(ltext::SKIPPED_TITLE.into())
             },
@@ -16605,6 +16609,59 @@ fn removed_review_idle_steps() -> Vec<Step> {
             },
             settle: 4500,
             early: true,
+        },
+        Step {
+            name: "removed-after-cancelled-skip-ask",
+            act: |app, cx| {
+                app.click(cx, id("SkipReviewButton"));
+            },
+            check: |app| {
+                want(
+                    app.view.ask == Some(crate::view::Ask::SkipReview),
+                    "Skip confirmation open",
+                )?;
+                has(app, "AskOkButton")?;
+                Ok(ltext::SKIP_TITLE.into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "removed-after-cancelled-skip-returns-to-run",
+            act: |app, cx| {
+                app.click(cx, id("AskOkButton"));
+            },
+            check: |app| {
+                want(app.model.page == Page::Pipeline, "on Uninstall")?;
+                want(
+                    app.model.flow.page.target().is_some() && !app.model.flow.page.ready(),
+                    "incomplete target still present",
+                )?;
+                want(app.model.flow.leftovers.review_skipped(), "review skipped")?;
+                want(
+                    !app.model.flow.showing_external(),
+                    "ended external review yields to incomplete run",
+                )?;
+                has(app, "StepperHost")?;
+                has(app, "ProgramNameText")?;
+                want(
+                    app.ctl(id("LeftoversTitleText")).is_none(),
+                    "no stale leftovers header",
+                )?;
+                want(
+                    app.ctl(id("EmptyTitle")).is_none(),
+                    "must not stay trapped on the skipped end card",
+                )?;
+                let bars = bar_texts(app);
+                want(
+                    bars.iter().any(|b| b.starts_with("Uninstall cancelled.")),
+                    format!("cancelled run bar missing: {bars:?}"),
+                )?;
+                has_id(app, Id("BarButton", 1))?;
+                Ok("skipping external review returned to incomplete uninstall run".into())
+            },
+            settle: 500,
+            early: false,
         },
     ]
 }
