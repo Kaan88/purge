@@ -374,7 +374,11 @@ pub(super) fn add_steps(steps: &mut Vec<Step>) {
         }, |app| {
             want(app.model.quarantine.selected.as_ref().map(ToString::to_string).as_deref() == Some(app.note.as_str()), "Storage did not fall back to the expected cleanup")?;
             want(app.view.page_scroll.target() == 0.0, "fallback cleanup inherited the previous detail offset")?;
-            visible_control(app, Page::Quarantine, "ItemsTitle")
+            let painted = app.ctl(id("VDetails"))
+                .and_then(|control| control.scroll_targets.iter().flatten().find(|target| target.pane == Pane::Page))
+                .ok_or("fallback cleanup did not draw its detail pane")?;
+            want(painted.offset == 0.0, format!("fallback cleanup painted at {}", painted.offset))?;
+            Ok("fallback cleanup painted at the top".into())
         }),
         step("settings-record-now-fixture", |app, _| app.go(Page::Settings), ok),
         step("settings-record-now-save-away-from-card", |app, _| {
