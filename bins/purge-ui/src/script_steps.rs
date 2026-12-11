@@ -10241,11 +10241,30 @@ fn assist_steps() -> Vec<Step> {
                 app.note = context_copy::service_menu_from_use(app, cx)
                     .err()
                     .unwrap_or_default();
+            },
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
+                want(!app.model.assist.saving, "Use's save did not finish")?;
+                Ok("Escape returned focus to Use, and Use started its change".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        page_step("assist-service-show-use-again", |app, cx| {
+            app.model.assist.settings.set_mode(AssistMode::Off);
+            cx.request_redraw_all();
+        }),
+        Step {
+            name: "assist-saved-service-use-refuses-reset",
+            act: |app, cx| {
+                app.note = context_copy::service_use_after_reset(app, cx)
+                    .err()
+                    .unwrap_or_default();
                 app.model.assist.settings.set_mode(AssistMode::Local);
             },
             check: |app| {
                 want(app.note.is_empty(), &app.note)?;
-                Ok("Escape returned focus to Use, and Use refused a same-ID reset".into())
+                Ok("Use refused a same-ID reset since the paint".into())
             },
             settle: 250,
             early: false,

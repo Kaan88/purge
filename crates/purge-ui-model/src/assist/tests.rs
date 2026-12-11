@@ -1278,6 +1278,17 @@ fn service_identity_continues_into_later_revisions_of_the_same_history() {
         let mut owned = s.clone();
         owned.set_credential_profile(7, DIR.into());
         assert!(!owned.continues_service_history(&identity));
+
+        // The same profile bound to another settings root is another history too: only the
+        // binding differs here.
+        let owned_identity = owned.service_identity();
+        let mut later_owned = owned.clone();
+        later_owned.advance_revision();
+        assert!(later_owned.continues_service_history(&owned_identity));
+        let mut rebound = owned.clone();
+        rebound.set_credential_profile(7, r"D:\Elsewhere\Purge".into());
+        assert_eq!(rebound.revision(), owned.revision());
+        assert!(!rebound.continues_service_history(&owned_identity));
     }
 }
 

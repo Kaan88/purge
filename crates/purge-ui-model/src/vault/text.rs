@@ -55,6 +55,9 @@ pub const ENDED_DURING_DELETE: &str =
 pub const COULD_NOT_DELETE_EXPIRED: &str = "Couldn't delete the expired items: ";
 /// A purge that deleted nothing.
 pub const NOTHING_DELETED: &str = "Nothing was deleted";
+/// The title when no item was fully deleted but some were kept: an item whose delete stopped
+/// part-way is kept too, and some of its files may already be gone.
+pub const NO_ITEM_FULLY_DELETED: &str = "No item was fully deleted";
 
 /// The link ended while "Choose items…" read.
 pub const ENDED_WHILE_READING: &str =
@@ -112,6 +115,9 @@ pub const INTERRUPTED_TITLE: &str = "An earlier cleanup was interrupted.";
 /// Its text.
 pub const INTERRUPTED_TEXT: &str =
     "Resume or roll it back from History & undo before the next change.";
+/// Its text on the History page, where the cleanup is chosen in the timeline. A recovery that
+/// changes nothing on the PC runs without the prompt, so the prompt is promised only before a change.
+pub const INTERRUPTED_CHOOSE_TEXT: &str = "Choose it in the timeline to resume it or roll it back. Both ask in the Purge security prompt before changing anything on this PC.";
 /// Its button.
 pub const OPEN_HISTORY: &str = "Open History & undo";
 /// The expired bar's text.
@@ -135,13 +141,23 @@ pub fn expired_title(n: usize) -> String {
     }
 }
 
-/// The kept note of a purge.
+/// The kept note of a purge. `kept` counts every item not fully deleted, including one whose
+/// delete stopped part-way with some of its files already gone.
 pub fn kept(n: u32) -> String {
     let verb = if n == 1 { "was" } else { "were" };
     format!(
-        "{} {verb} not deleted. See History for each item's outcome.",
+        "{} {verb} not fully deleted. See History for each item's outcome.",
         items(n)
     )
+}
+
+/// The result title of a purge that fully deleted no item.
+pub fn nothing_deleted(kept: u32) -> &'static str {
+    if kept > 0 {
+        NO_ITEM_FULLY_DELETED
+    } else {
+        NOTHING_DELETED
+    }
 }
 
 /// "N item(s)".

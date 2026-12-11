@@ -14,10 +14,13 @@ pub const READING_ITEMS: &str = "Reading the items of this cleanup…";
 pub const CONFIRM_RESTORE: &str = "Confirm putting it back in the Purge security prompt.";
 /// Its second line.
 pub const NOTHING_PUT_BACK_YET: &str = "Nothing has been put back yet.";
-/// Waiting line of a roll back.
-pub const CONFIRM_ROLLBACK: &str = "Confirm the roll back in the Purge security prompt.";
-/// Waiting line of a resume.
-pub const CONFIRM_RESUME: &str = "Confirm the resume in the Purge security prompt.";
+/// Waiting line of a roll back. A recovery that changes nothing on the PC runs without the prompt,
+/// so the prompt is promised only before a change.
+pub const CONFIRM_ROLLBACK: &str =
+    "Rolling back. If anything on this PC would change, the Purge security prompt asks first.";
+/// Waiting line of a resume (the same rule).
+pub const CONFIRM_RESUME: &str =
+    "Resuming. If anything on this PC would change, the Purge security prompt asks first.";
 /// Their second line.
 pub const NOTHING_CHANGED_YET: &str = "Nothing has been changed yet.";
 /// Waiting line of the check for interrupted cleanups.

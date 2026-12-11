@@ -794,7 +794,7 @@ fn bars(ui: &mut Ui, m: &Model, left: f32, mut y: f32, w: f32) -> f32 {
         notices.push(ModelBar::new(
             Severity::Warning,
             vte::INTERRUPTED_TITLE,
-            "Choose it in the timeline to resume it or roll it back. Both ask in the Purge security prompt first.",
+            vte::INTERRUPTED_CHOOSE_TEXT,
             false,
         ));
     }
