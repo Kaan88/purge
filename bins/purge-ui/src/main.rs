@@ -87,7 +87,7 @@ const HELP: &str = "Purge: uninstalls programs and what they leave behind.
 In the window: Ctrl+1..4 opens Programs, Uninstall, History or Settings; Ctrl+K or Ctrl+F
 opens the search.";
 
-/// The full hidden walk takes about 421 seconds at its two supported sizes.
+/// The full 789-step hidden walk takes about 600 seconds (597 s at 1360x860 on 2026-12-11); see DECISIONS 2026-12-11.
 const SCRIPT_LIMIT_S: u64 = 1800;
 const TIMED_WATCHDOG_GRACE: Duration = Duration::from_secs(60);
 
