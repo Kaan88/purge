@@ -4214,6 +4214,62 @@ pub fn steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "quarantine-backups-only-select",
+            act: |app, _| {
+                let q = &mut app.model.quarantine;
+                q.selected = q
+                    .page
+                    .batches()
+                    .iter()
+                    .find(|b| b.name == "Adobe Reader XI")
+                    .map(|b| b.id.clone());
+            },
+            check: |app| {
+                want(
+                    app.model.quarantine.selected_at().is_some(),
+                    "backup-only cleanup selected",
+                )?;
+                has(app, "VDeleteNow")?;
+                Ok("backup-only cleanup selected".into())
+            },
+            settle: 700,
+            early: false,
+        },
+        Step {
+            name: "quarantine-backups-only-choice",
+            act: |app, cx| {
+                app.click(cx, id("VDeleteNow"));
+            },
+            check: |app| {
+                let flyout = app.ctl(id("DeleteNowFlyout")).ok_or("no delete choice")?;
+                want(
+                    flyout.label == "Only undo backups remain. Tick the box to delete them.",
+                    &flyout.label,
+                )?;
+                want(
+                    app.ctl(id("FlyoutContinue")).is_some_and(|c| c.disabled),
+                    "Continue waits for the tick",
+                )?;
+                delete_choice_fits(app)
+            },
+            settle: 700,
+            early: false,
+        },
+        Step {
+            name: "quarantine-backups-only-restore",
+            act: |app, _| {
+                let q = &mut app.model.quarantine;
+                q.flyout = None;
+                q.selected = q.page.batches().first().map(|b| b.id.clone());
+            },
+            check: |app| {
+                has(app, "VDeleteNow")?;
+                Ok("restored first cleanup".into())
+            },
+            settle: 700,
+            early: false,
+        },
+        Step {
             name: "quarantine-review-disabled-while-busy",
             act: |app, _| {
                 app.focus.focus(id("BarReview"));
