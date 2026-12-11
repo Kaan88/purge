@@ -398,6 +398,7 @@ pub fn settings_height(ui: &mut Ui, m: &Model, v: &View, width: f32) -> f32 {
 
 pub fn settings(ui: &mut Ui, m: &Model, v: &mut View, card: Rect, viewport: Rect) {
     let a = &m.assist;
+    v.assist.painted_service_history = Some(a.settings.service_identity());
     let x = card.x + 18.0;
     let w = card.w - 36.0;
     let mut y = card.y + CARD_INSET;
@@ -556,8 +557,7 @@ pub fn settings(ui: &mut Ui, m: &Model, v: &mut View, card: Rect, viewport: Rect
             );
             let row = Id("AssistServiceRow", e.id.0);
             let bounds = Rect::new(x, y, w, (name + detail).max(BUTTON_H));
-            ui.reg(row, bounds, crate::ui::Role::Text, &e.name, true);
-            ui.ring(row, bounds, 4.0);
+            ui.reg(row, bounds, crate::ui::Role::Text, &e.name, false);
             if active(a).is_some_and(|current| current.id == e.id) {
                 ui.chip(x + w - 120.0, y + 16.0, "In use", Tone::Outline);
             } else {

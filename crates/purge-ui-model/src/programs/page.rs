@@ -740,6 +740,11 @@ impl ProgramsModel {
         self.take()
     }
 
+    /// The inventory generation shared by the rows and their enrichment requests.
+    pub fn inventory_generation(&self) -> u64 {
+        self.generation
+    }
+
     /// Patches that came after the list reply: applied to the rows, which move between tabs when they change.
     pub fn on_late_patches(&mut self, patches: &[ProgramPatch]) -> Vec<ProgramsRequest> {
         if !self.loaded {

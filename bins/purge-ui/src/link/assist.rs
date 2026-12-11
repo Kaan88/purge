@@ -55,7 +55,10 @@ pub enum Dialog {
         generation: u64,
     },
     Outbox,
-    Answer(usize),
+    Answer {
+        index: usize,
+        scan: Option<(ScanId, u64)>,
+    },
     ClearOutbox,
     ResetSettings(crate::prefs::ResetTarget, Opened),
     Shutdown(Opened),
@@ -861,6 +864,7 @@ struct Flight {
 
 pub(super) struct Work {
     scan: Option<(ScanId, u64)>,
+    scan_generation: Option<u64>,
     broker: Option<(CallId, BrokerWork)>,
     rows: Vec<CandidateRow>,
     draft: Option<Draft>,
@@ -899,6 +903,7 @@ impl Work {
         let (tx, rx) = channel();
         Self {
             scan: None,
+            scan_generation: None,
             broker: None,
             rows: Vec::new(),
             draft: None,
@@ -1088,10 +1093,12 @@ impl Link {
             .zip(self.broker.session(Owner::Leftovers))
             .filter(|_| leftovers.phase() == LeftoversPhase::Review)
             .map(|(scan, broker)| (scan.scan_id, broker.session()));
+        let generation = leftovers.scan_generation();
         let a = &mut model.assist;
         let mut changed = false;
-        if self.assist.scan != scan {
+        if self.assist.scan != scan || self.assist.scan_generation != generation {
             self.assist.scan = scan;
+            self.assist.scan_generation = generation;
             self.assist.broker = None;
             self.assist.queued_probes = None;
             self.assist.outside.reset(a);
@@ -1117,7 +1124,10 @@ impl Link {
             a.results.clear();
             a.active_request = None;
             a.evidence_return = None;
-            if matches!(a.dialog, Some(Dialog::Preview { .. })) {
+            if matches!(
+                a.dialog,
+                Some(Dialog::Preview { .. } | Dialog::Answer { .. })
+            ) {
                 a.dialog = None;
             }
             a.pane = AssistPane::new();
@@ -1562,6 +1572,7 @@ impl Link {
                 .zip(self.broker.session(Owner::Leftovers))
                 .is_some_and(|(scan, broker)| {
                     self.assist.scan == Some((scan.scan_id, broker.session()))
+                        && self.assist.scan_generation == model.flow.leftovers.scan_generation()
                 });
         if !current {
             return None;

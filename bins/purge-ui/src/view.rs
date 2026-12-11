@@ -33,6 +33,8 @@ pub struct ListView {
     pub row_h: f32,
     /// Program identities in the order drawn by the last frame.
     pub painted: Vec<ProgramId>,
+    pub painted_cursor: Option<ProgramId>,
+    pub painted_inventory: u64,
     /// The offset the last frame drew at.
     pub offset: f32,
     /// The scrollbar's track and thumb, as last drawn (its pointer: `bars::Pane::Programs`).
@@ -53,6 +55,8 @@ impl ListView {
             area: Rect::default(),
             row_h: 40.0,
             painted: Vec::new(),
+            painted_cursor: None,
+            painted_inventory: 0,
             offset: 0.0,
             bar: None,
             bar_held: false,
@@ -342,11 +346,15 @@ pub enum MenuKind {
 pub enum MenuPlacement {
     Pointer(f32, f32),
     Anchor(Rect),
+    Button(Rect),
 }
 
 /// The open toolkit menu and the control to return focus to when it closes.
 pub struct PageMenu {
+    pub author: String,
     pub kind: MenuKind,
+    pub service_history: Option<purge_ui_model::assist::settings::ServiceSettingsIdentity>,
+    pub row_inventory: Option<u64>,
     /// The program the details pane's More button belonged to when opened.
     pub program: Option<ProgramId>,
     pub menu: mdshared_ui::menu::Menu<u32>,

@@ -77,7 +77,7 @@ mod item {
 }
 
 /// The author ids the menus' nodes have (TK-5).
-pub fn menu_author(kind: MenuKind) -> &'static str {
+fn menu_author(kind: MenuKind) -> &'static str {
     match kind {
         MenuKind::PageMore => "CommandsMenu",
         MenuKind::DetailMore => "DMoreMenu",
@@ -227,7 +227,7 @@ impl PurgeApp {
         } else {
             None
         };
-        self.open_menu(kind, program, MenuPlacement::Anchor(at), button);
+        self.open_menu(kind, program, MenuPlacement::Button(at), button);
     }
 
     pub(super) fn open_menu(
@@ -243,6 +243,28 @@ impl PurgeApp {
         {
             return;
         }
+        if !self.menu_surface_live(kind) {
+            return;
+        }
+        let service_history = if matches!(kind, MenuKind::AssistService(_)) {
+            let Some(history) =
+                self.view
+                    .assist
+                    .painted_service_history
+                    .as_ref()
+                    .filter(|history| {
+                        self.model
+                            .assist
+                            .settings
+                            .continues_service_history(history)
+                    })
+            else {
+                return;
+            };
+            Some(history.clone())
+        } else {
+            None
+        };
         self.close_dropdowns();
         let pr = &self.model.programs;
         let c = &pr.view.commands;
@@ -319,7 +341,10 @@ impl PurgeApp {
                     .hint("Ctrl+C")
                     .enabled(self.view.assist.body.has_selection())
                     .into(),
-                Item::new(2, "Select all").hint("Ctrl+A").into(),
+                Item::new(2, "Select all")
+                    .hint("Ctrl+A")
+                    .enabled(!self.view.assist.body.text().is_empty())
+                    .into(),
             ],
         };
         let mut menu = match placement {
@@ -327,10 +352,17 @@ impl PurgeApp {
             MenuPlacement::Anchor(at) => Menu::new_marked(items, at.x, at.bottom() + 4.0, false)
                 .around(at)
                 .min_width(200.0),
+            MenuPlacement::Button(at) => Menu::new_marked(items, at.x, at.bottom() + 4.0, false)
+                .around(at)
+                .min_width(at.w.max(200.0)),
         };
         menu.step(true);
+        self.menu_opening += 1;
         self.view.menu = Some(PageMenu {
+            author: format!("{}.{}", menu_author(kind), self.menu_opening),
             kind,
+            service_history,
+            row_inventory: (return_focus == super::LIST).then(|| pr.page.inventory_generation()),
             program,
             menu,
             return_focus,
@@ -349,15 +381,22 @@ impl PurgeApp {
         let (kind, program, bounds, invoker) = match control {
             Some(super::LIST) if self.model.page == Page::Programs && !self.view.footprint => {
                 let list = &self.view.list;
+                let pr = &self.model.programs;
+                if list.painted_inventory != pr.page.inventory_generation() {
+                    return false;
+                }
                 let row = match point {
                     Some((x, y)) => list.row_at(x, y).and_then(|i| list.painted.get(i)),
-                    None => self
-                        .model
-                        .programs
-                        .sel
-                        .cursor()
-                        .and_then(|i| self.model.programs.rows.get(i))
-                        .map(|&i| &self.model.programs.all[i].id),
+                    None => {
+                        let current = pr
+                            .sel
+                            .cursor()
+                            .and_then(|i| pr.rows.get(i))
+                            .map(|&i| &pr.all[i].id);
+                        list.painted_cursor
+                            .as_ref()
+                            .filter(|id| Some(*id) == current)
+                    }
                 };
                 let Some(id) = row.cloned() else { return false };
                 let Some(painted) = list.painted.iter().position(|p| p == &id) else {
@@ -382,6 +421,10 @@ impl PurgeApp {
                 if self.model.page == Page::Settings =>
             {
                 let row = Id("AssistServiceRow", id);
+                let kind = MenuKind::AssistService(id);
+                if !self.menu_surface_live(kind) {
+                    return false;
+                }
                 let Some(mut bounds) = self.ctl(row).map(|c| c.rect) else {
                     return false;
                 };
@@ -394,11 +437,15 @@ impl PurgeApp {
                 if bounds.w <= 0.0 || bounds.h <= 0.0 {
                     return false;
                 }
-                (MenuKind::AssistService(id), None, bounds, row)
+                let invoker = if point.is_some() {
+                    Id("AssistServiceMenu", id)
+                } else {
+                    control.unwrap()
+                };
+                (kind, None, bounds, invoker)
             }
             _ => return false,
         };
-        self.focus.focus(invoker);
         let placement = point.map_or(MenuPlacement::Anchor(bounds), |(x, y)| {
             self.pointer = (x, y);
             self.focus.pointer_used();
@@ -406,19 +453,33 @@ impl PurgeApp {
             MenuPlacement::Pointer(x, y)
         });
         self.open_menu(kind, program, placement, invoker);
-        true
+        if self.view.menu.is_some() {
+            self.focus.focus(invoker);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn close_stale_menu(&mut self) -> bool {
+        if self
+            .view
+            .menu
+            .as_ref()
+            .is_some_and(|pm| !self.menu_is_live(pm))
+        {
+            return self.close_menu(false);
+        }
+        false
     }
 
     /// The engine's details reply can arrive while a row's menu is open.
     pub(super) fn sync_program_menu(&mut self) {
-        let Some(pm) = &self.view.menu else { return };
-        let Some(id) = &pm.program else { return };
-        if !self.detail_menu_target_is_current(id) {
-            self.close_menu(false);
+        self.close_stale_menu();
+        let Some(pm) = self.view.menu.as_mut().filter(|pm| pm.program.is_some()) else {
             return;
-        }
+        };
         let pr = &self.model.programs;
-        let pm = self.view.menu.as_mut().unwrap();
         for item in &mut pm.menu.items {
             item.enabled = match item.id {
                 item::COPY_COMMAND => loaded_uninstall_command(pr).is_some(),
@@ -432,6 +493,9 @@ impl PurgeApp {
     pub(crate) fn close_menu(&mut self, refocus: bool) -> bool {
         match self.view.menu.take() {
             Some(pm) => {
+                if self.pressed == Some(super::PAGE_MENU) {
+                    self.pressed = None;
+                }
                 if refocus {
                     self.focus.focus(pm.return_focus);
                 }
@@ -489,19 +553,60 @@ impl PurgeApp {
             && pr.index_of(id).is_some()
     }
 
+    fn menu_surface_live(&self, kind: MenuKind) -> bool {
+        match kind {
+            MenuKind::AssistText => self.assist_body_live(),
+            MenuKind::AssistService(id) => {
+                !self.overlay()
+                    && self.model.page == Page::Settings
+                    && !self.model.assist.saving
+                    && self.model.assist.editor.is_none()
+                    && self
+                        .model
+                        .assist
+                        .settings
+                        .endpoint(purge_ui_model::assist::EndpointId(id))
+                        .is_some()
+            }
+            _ => !self.overlay() && self.model.page == Page::Programs,
+        }
+    }
+
+    fn menu_is_live(&self, pm: &PageMenu) -> bool {
+        self.menu_surface_live(pm.kind)
+            && pm
+                .program
+                .as_ref()
+                .is_none_or(|id| self.detail_menu_target_is_current(id))
+            && pm.row_inventory.is_none_or(|generation| {
+                let pr = &self.model.programs;
+                generation == pr.page.inventory_generation()
+                    && pm
+                        .program
+                        .as_ref()
+                        .is_some_and(|id| pr.row_of(id).is_some())
+            })
+            && pm.service_history.as_ref().is_none_or(|history| {
+                self.model
+                    .assist
+                    .settings
+                    .continues_service_history(history)
+            })
+    }
+
     /// Closes the menu and runs its chosen row if the details still show its program.
     pub(super) fn choose_menu(&mut self, cx: &mut Cx<'_, ()>, chosen: u32) {
         let Some(pm) = self.view.menu.take() else {
             return;
         };
-        self.focus.focus(pm.return_focus);
         cx.request_redraw_all();
-        if let Some(id) = &pm.program {
+        if pm.program.is_some() {
             self.model.programs.commit_sel();
-            if !self.detail_menu_target_is_current(id) {
-                return;
-            }
         }
+        if !self.menu_is_live(&pm) {
+            return;
+        }
+        self.focus.focus(pm.return_focus);
         match (pm.kind, chosen) {
             (MenuKind::AssistText, 1 | 2) => self.assist_text_menu_choice(chosen),
             (MenuKind::AssistService(id), 1 | 2) => {
@@ -533,14 +638,21 @@ impl PurgeApp {
             (MenuKind::DetailMore, item::COPY_COMMAND) => {
                 if let Some(command) = loaded_uninstall_command(&self.model.programs) {
                     let copied = if self.scripted {
-                        self.script_copied_command = Some(command.to_owned());
-                        true
+                        if self.script_clipboard_ok {
+                            self.script_copied_command = Some(command.to_owned());
+                        }
+                        self.script_clipboard_ok
                     } else {
                         platform::set_clipboard_text(command)
                     };
-                    if copied {
-                        self.toast(cx, "Uninstall command copied");
-                    }
+                    self.toast(
+                        cx,
+                        if copied {
+                            "Uninstall command copied"
+                        } else {
+                            "Purge could not copy the uninstall command."
+                        },
+                    );
                 }
             }
             (MenuKind::DetailMore, item::FORCE_REMOVE) => self.ask_force(cx, false),

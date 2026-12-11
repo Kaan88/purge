@@ -2259,9 +2259,9 @@ fn evidence_body(
             true,
         );
         if control == id("CopyPathButton")
-            && let Some(candidate) = l.selected()
+            && let Some((scan, candidate)) = l.scan_identity().zip(l.selected().copied())
         {
-            ui.key(control, Key::Candidate(*candidate));
+            ui.key(control, Key::CopyPath(scan, candidate));
         }
         ax += bw + 8.0;
     }

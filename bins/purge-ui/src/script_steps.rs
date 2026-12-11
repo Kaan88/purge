@@ -1401,12 +1401,14 @@ pub fn steps() -> Vec<Step> {
                 let was = app.model.programs.sort;
                 let pick = |app: &mut PurgeApp, cx: &mut Cx<'_, ()>, k: usize| {
                     app.click(cx, crate::screens::MORE);
+                    let Some(menu) = &app.view.menu else { return };
+                    let target_node = a11y::item_id(a11y::id(&menu.author), 3 + k);
                     app.event(
                         cx,
                         Event::Action(accesskit::ActionRequest {
                             action: accesskit::Action::Click,
                             target_tree: accesskit::TreeId::ROOT,
-                            target_node: a11y::item_id(a11y::id("CommandsMenu"), 3 + k),
+                            target_node,
                             data: None,
                         }),
                     );
@@ -1443,6 +1445,8 @@ pub fn steps() -> Vec<Step> {
                     tree.end(focus)
                 };
                 app.click(cx, crate::screens::MORE);
+                let Some(menu) = &app.view.menu else { return };
+                let menu_node = a11y::id(&menu.author);
                 let u = build(app);
                 let node = |u: &accesskit::TreeUpdate, n: accesskit::NodeId| {
                     u.nodes
@@ -1450,12 +1454,12 @@ pub fn steps() -> Vec<Step> {
                         .find(|(i, _)| *i == n)
                         .map(|(_, x)| x.clone())
                 };
-                let list = node(&u, a11y::id("CommandsMenu"));
+                let list = node(&u, menu_node);
                 let owner = node(&u, a11y::id("Commands"));
                 let options = list.as_ref().map_or(0, |l| l.children().len());
                 let controlled = owner
                     .as_ref()
-                    .is_some_and(|o| o.controls().contains(&a11y::id("CommandsMenu")));
+                    .is_some_and(|o| o.controls().contains(&menu_node));
                 let active = list
                     .as_ref()
                     .is_some_and(|l| l.children().contains(&u.focus));
@@ -2441,6 +2445,34 @@ pub fn steps() -> Vec<Step> {
                 app.click(cx, id("CopyPathButton"));
             },
             check: context_copy::registry_copied,
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "leftovers-copy-path-failure",
+            act: |app, cx| {
+                app.note = context_copy::path_press(app, cx).err().unwrap_or_default();
+            },
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
+                Ok("clipboard failure was reported".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "leftovers-copy-path-stale-release",
+            act: |app, cx| {
+                if app.note.is_empty() {
+                    app.note = context_copy::release_path_press(app, cx)
+                        .err()
+                        .unwrap_or_default();
+                }
+            },
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
+                Ok("the stale press copied nothing".into())
+            },
             settle: 250,
             early: false,
         },
@@ -10057,7 +10089,7 @@ fn assist_steps() -> Vec<Step> {
             name: "assist-saved-service-context-reveal",
             act: |app, cx| {
                 if let Some(row) = context_copy::service_row(app) {
-                    context_copy::reveal(app, cx, row);
+                    context_copy::reveal(app, cx, Id("AssistServiceMenu", row.1));
                 }
             },
             check: |app| {
@@ -10081,6 +10113,39 @@ fn assist_steps() -> Vec<Step> {
             check: |app| {
                 want(app.note.is_empty(), &app.note)?;
                 Ok("pointer, Menu and Shift+F10 opened the saved service actions".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assist-saved-service-menu-ownership",
+            act: |app, cx| {
+                app.note = context_copy::service_menu_ownership(app, cx)
+                    .err()
+                    .unwrap_or_default();
+            },
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
+                Ok("saving, scan sharing and a same-ID reset invalidated menu actions".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        page_step("assist-service-show-use", |app, cx| {
+            app.model.assist.settings.set_mode(AssistMode::Off);
+            cx.request_redraw_all();
+        }),
+        Step {
+            name: "assist-saved-service-menu-from-use",
+            act: |app, cx| {
+                app.note = context_copy::service_menu_from_use(app, cx)
+                    .err()
+                    .unwrap_or_default();
+                app.model.assist.settings.set_mode(AssistMode::Local);
+            },
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
+                Ok("Escape returned focus to the Use button".into())
             },
             settle: 250,
             early: false,
@@ -10713,6 +10778,24 @@ fn assist_steps() -> Vec<Step> {
                     "selection moved after the window lost focus",
                 )?;
                 Ok("focus loss ended the drag".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assist-reading-boundaries-and-menu",
+            act: |app, cx| {
+                if let Err(error) = context_copy::reading_boundaries(app, cx) {
+                    app.script_copied_body = Some(error);
+                } else {
+                    app.script_copied_body = None;
+                }
+            },
+            check: |app| {
+                if let Some(error) = &app.script_copied_body {
+                    return Err(error.clone());
+                }
+                Ok("reading shortcuts and the text menu respected selection boundaries".into())
             },
             settle: 250,
             early: false,
@@ -11681,6 +11764,24 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "assist-selection-clipboard-failure",
+            act: |app, cx| {
+                app.script_copied_body = None;
+                app.script_clipboard_ok = false;
+                app.press_key(cx, KeyName::Char('c'), CTRL);
+                app.script_clipboard_ok = true;
+            },
+            check: |app| {
+                want(
+                    app.script_copied_body.is_none() && app.ctl(id("AssistCopyFailed")).is_some(),
+                    "a failed selection copy had no warning or wrote to the clipboard",
+                )?;
+                Ok("selection copy failure was reported".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
             name: "assist-selection-clears-on-other-answer",
             act: |app, cx| {
                 app.note = context_copy::other_answer(app, cx)
@@ -11700,10 +11801,15 @@ fn assist_steps() -> Vec<Step> {
         },
         Step {
             name: "assist-answer-close",
-            act: assist_click::<6>,
+            act: |app, cx| {
+                app.note = context_copy::answer_scan_changed(app, cx)
+                    .err()
+                    .unwrap_or_default();
+            },
             check: |app| {
+                want(app.note.is_empty(), &app.note)?;
                 want(app.model.assist.dialog.is_none(), "full answer closed")?;
-                Ok("returned to the request cards".into())
+                Ok("changing scan closed the old answer and blocked a stale copy".into())
             },
             settle: 400,
             early: false,

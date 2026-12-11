@@ -96,6 +96,12 @@ impl PurgeApp {
     }
 
     pub(super) fn assist_settle(&mut self) {
+        if matches!(self.model.assist.dialog, Some(Dialog::Answer { scan, .. })
+            if scan != self.model.flow.leftovers.scan_identity())
+        {
+            self.model.assist.dialog = None;
+            self.view.assist.reset_modal();
+        }
         if self.model.page != Page::Settings {
             self.view.assist.reveal_settings = false;
         }
@@ -117,16 +123,30 @@ impl PurgeApp {
         }
     }
 
-    fn assist_body_live(&self) -> bool {
+    pub(super) fn assist_body_live(&self) -> bool {
         !self.model.flow.dialog_open()
             && self.view.assist.body_area.is_some()
             && match self.model.assist.dialog {
-                Some(Dialog::Answer(_) | Dialog::Outbox) => true,
+                Some(Dialog::Answer { scan, .. }) => {
+                    scan == self.model.flow.leftovers.scan_identity()
+                }
+                Some(Dialog::Outbox) => true,
                 Some(Dialog::Preview { .. } | Dialog::ShareScan { .. }) => {
                     self.view.assist.show_exact
                 }
                 _ => false,
             }
+    }
+
+    fn open_assist_text_menu(
+        &mut self,
+        cx: &mut Cx<'_, ()>,
+        placement: MenuPlacement,
+        control: Id,
+    ) {
+        self.view.assist.release_body();
+        cx.cancel_timer(BODY_EDGE_TIMER);
+        self.open_menu(MenuKind::AssistText, None, placement, control);
     }
 
     pub(super) fn assist_text_event(&mut self, cx: &mut Cx<'_, ()>, event: &Event) -> bool {
@@ -153,13 +173,7 @@ impl PurgeApp {
                 self.pointer = (*x, *y);
                 self.pressed = None;
                 if *button == Button::Right {
-                    v.release_body();
-                    self.open_menu(
-                        MenuKind::AssistText,
-                        None,
-                        MenuPlacement::Pointer(*x, *y),
-                        area.control,
-                    );
+                    self.open_assist_text_menu(cx, MenuPlacement::Pointer(*x, *y), area.control);
                 } else if let Some(gfx) = cx.gfx() {
                     let mut bitmap = Bitmap::new(1, 1);
                     let mut p = Painter::new(&mut bitmap, gfx, scale);
@@ -196,28 +210,22 @@ impl PurgeApp {
             }
             Event::PointerMove { x, y } if area.hit.h > 0.0 && area.hit.contains(*x, *y) => {
                 self.pointer = (*x, *y);
+                if self.hover.take().is_some() {
+                    self.view.page_dirty = true;
+                    cx.request_redraw_all();
+                }
                 cx.set_cursor(Cursor::Text);
                 return true;
             }
             Event::MenuKey { .. } if focused => {
                 self.focus.key_used();
-                self.open_menu(
-                    MenuKind::AssistText,
-                    None,
-                    MenuPlacement::Anchor(area.hit),
-                    area.control,
-                );
+                self.open_assist_text_menu(cx, MenuPlacement::Anchor(area.hit), area.control);
             }
             Event::Key(k) if focused && !k.mods.alt => {
                 let Some(name) = &k.name else { return false };
                 if *name == KeyName::F(10) && k.mods.shift && !k.mods.ctrl {
                     self.focus.key_used();
-                    self.open_menu(
-                        MenuKind::AssistText,
-                        None,
-                        MenuPlacement::Anchor(area.hit),
-                        area.control,
-                    );
+                    self.open_assist_text_menu(cx, MenuPlacement::Anchor(area.hit), area.control);
                 } else if k.mods.ctrl && *name == KeyName::Char('c') {
                     self.focus.key_used();
                     if let Some(TextAction::Copy(text)) = v.body.key(name, k.mods) {
@@ -244,7 +252,17 @@ impl PurgeApp {
                             &v.body,
                         );
                         v.body.set_lines(&lines);
+                        let before = (v.body.caret(), v.body.selection());
                         v.body.key(name, k.mods);
+                        if !k.mods.shift
+                            && matches!(
+                                name,
+                                KeyName::Up | KeyName::Down | KeyName::Home | KeyName::End
+                            )
+                            && before == (v.body.caret(), v.body.selection())
+                        {
+                            return false;
+                        }
                         if *name != KeyName::Char('a')
                             && let Some(caret) = v.long.caret_rect(
                                 &mut p,
@@ -837,6 +855,7 @@ impl PurgeApp {
     }
 
     pub(super) fn assist_action(&mut self, cx: &mut Cx<'_, ()>, control: Id) -> bool {
+        let scan = self.model.flow.leftovers.scan_identity();
         let overlay = self.overlay();
         let review_shown = self.assist_review_shown();
         let matching = self.model.page == Page::Programs
@@ -904,7 +923,11 @@ impl PurgeApp {
                     }
                 }
                 Id("AssistCopyAnswer", _) => {
-                    if let Some(Dialog::Answer(index)) = a.dialog
+                    if let Some(Dialog::Answer {
+                        index,
+                        scan: answer_scan,
+                    }) = a.dialog
+                        && answer_scan == scan
                         && let Some(Card::Answer { lines, .. }) = a.pane.cards().get(index)
                     {
                         let copied = write_dialog_clipboard(
@@ -1181,7 +1204,10 @@ impl PurgeApp {
                 if let Some(index) = control.1.checked_sub(1).map(|n| n as usize)
                     && matches!(a.pane.cards().get(index), Some(Card::Answer { .. }))
                 {
-                    a.dialog = Some(Dialog::Answer(index));
+                    a.dialog = Some(Dialog::Answer {
+                        index,
+                        scan: self.model.flow.leftovers.scan_identity(),
+                    });
                     self.view.assist.reset_modal();
                 }
                 Vec::new()

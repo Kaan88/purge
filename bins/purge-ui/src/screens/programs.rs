@@ -751,6 +751,8 @@ fn program_list(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, fit: Fit) {
         empty_state(ui, m, x, y, w);
     }
     let list_ring = ui.ringed(LIST);
+    v.list.painted_cursor = pr.sel.cursor().and_then(|i| v.list.painted.get(i)).cloned();
+    v.list.painted_inventory = pr.page.inventory_generation();
     for i in v.list.visible() {
         let row = Rect::new(x, y + i as f32 * ROW_H, w, ROW_H);
         program_row(ui, m, v, row, i);
