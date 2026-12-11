@@ -105,24 +105,38 @@ fn current(v: &UninstallPageView) -> usize {
         .unwrap_or(0)
 }
 
+fn leftovers_stage(phase: LeftoversPhase, steps: usize) -> usize {
+    match phase {
+        LeftoversPhase::Scanning | LeftoversPhase::Review | LeftoversPhase::Waiting => {
+            at_review(steps)
+        }
+        LeftoversPhase::Result | LeftoversPhase::Undone | LeftoversPhase::Interrupted => {
+            at_result(steps)
+        }
+        LeftoversPhase::Empty => at_end(steps),
+    }
+}
+
 /// Where the flow is: 0 with nothing started, then as [`at_review`] says.
-fn stage(m: &Model) -> usize {
+fn stage_with(m: &Model, pv: &UninstallPageView) -> usize {
     let page = &m.flow.page;
+    let n = pv.steps.len();
+    if m.flow.showing_external() {
+        return leftovers_stage(m.flow.leftovers.phase(), n);
+    }
     if page.target().is_none() {
         return 0;
     }
-    let pv = page.view(m.flow_env());
-    let n = pv.steps.len();
     if !page.ready() || page.is_busy() {
-        return 1 + current(&pv);
+        return 1 + current(pv);
     }
-    match m.flow.leftovers.phase() {
-        LeftoversPhase::Scanning | LeftoversPhase::Review | LeftoversPhase::Waiting => at_review(n),
-        LeftoversPhase::Result | LeftoversPhase::Undone | LeftoversPhase::Interrupted => {
-            at_result(n)
-        }
-        LeftoversPhase::Empty => at_end(n),
-    }
+    leftovers_stage(m.flow.leftovers.phase(), n)
+}
+
+#[cfg(test)]
+pub(crate) fn stage(m: &Model) -> usize {
+    let pv = m.flow.page.view(m.flow_env());
+    stage_with(m, &pv)
 }
 
 /// The last stage of the stepper: the leftovers review.
@@ -150,7 +164,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     let left = content.x + lk.margin;
     let right = content.right() - lk.margin;
     let w = right - left;
-    let st = stage(m);
+    let st = stage_with(m, &pv);
     stamp(m, v, &pv, ui.cx.now());
     let y = content.y + super::HEAD_CY;
 
@@ -166,14 +180,18 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     }
     let n = pv.steps.len();
     let phase = m.flow.leftovers.phase();
+    let external = m.flow.showing_external();
     // From the review on, the page is the leftovers review and what follows it (mockup `review`,
     // the holder choice, the security prompt, the receipt); while the scan is read the run's
-    // page stays, with the stepper.
-    if (st == at_review(n) && phase != LeftoversPhase::Scanning) || st >= at_result(n) {
+    // page stays, with the stepper. An external scan from the removed-program check has no
+    // uninstall run or stepper, so it uses the leftovers header and body in Scanning too.
+    if external || (st == at_review(n) && phase != LeftoversPhase::Scanning) || st >= at_result(n) {
         let mut top = super::leftovers::header(ui, m, v, &pv, left, right, y);
         // A batch goes on from here: while another program waits, its Next card ("Uninstall
         // next", Skip) stands above the review, the receipt and the skipped card.
-        if let Some(h) = next_card(ui, &pv, m.flow.page.queue_paused(), left, top, w) {
+        if phase != LeftoversPhase::Scanning
+            && let Some(h) = next_card(ui, &pv, m.flow.page.queue_paused(), left, top, w)
+        {
             top += h + 12.0;
         }
         let area = Rect::new(content.x, top, content.w, content.bottom() - top);
@@ -252,6 +270,9 @@ fn stamp(m: &Model, v: &mut View, pv: &UninstallPageView, now: std::time::Instan
     }
     let l = &m.flow.leftovers;
     if s.restore_at.is_none()
+        && !m.flow.showing_external()
+        && l.scan()
+            .is_none_or(|scan| scan.mode != purge_model::ScanMode::External)
         && l.phase() == LeftoversPhase::Result
         && l.program_name() == s.program
         && matches!(
@@ -265,19 +286,15 @@ fn stamp(m: &Model, v: &mut View, pv: &UninstallPageView, now: std::time::Instan
 
 /// The program's tile, its initial on its colour (the toolkit's avatar is TK-19's seam on
 /// Programs; here the model's initial and colour).
-fn program_tile(ui: &mut Ui, r: Rect, pv: &UninstallPageView) {
+fn program_tile(ui: &mut Ui, r: Rect, initial: &str, tile: usize) {
     let pal = ui.pal;
-    let initial = if pv.initial.is_empty() {
-        "?"
-    } else {
-        pv.initial.as_str()
-    };
+    let initial = if initial.is_empty() { "?" } else { initial };
     if ui.hc {
         ui.p.frame(r, r.w * 0.23, pal.page, pal.text);
         ui.p.text_center(Face::Semibold, r.w * 0.45, r, initial, pal.text);
     } else {
         let colours = purge_ui_model::programs::row::TILE_COLORS;
-        let colour: Rgb = colours[pv.tile % colours.len()];
+        let colour: Rgb = colours[tile % colours.len()];
         ui.p.rbox(r, r.w * 0.23, colour);
         ui.p.text_center(Face::Semibold, r.w * 0.45, r, initial, [255, 255, 255]);
     }
@@ -289,7 +306,7 @@ fn program_tile(ui: &mut Ui, r: Rect, pv: &UninstallPageView) {
 #[allow(clippy::too_many_arguments)] // a place, the words and the actions
 pub fn tile_header(
     ui: &mut Ui,
-    pv: &UninstallPageView,
+    tile: (&str, usize),
     title_id: Id,
     title: &str,
     subtitle: &str,
@@ -300,8 +317,8 @@ pub fn tile_header(
 ) -> f32 {
     let pal = ui.pal;
     let h1 = ui.look.h1;
-    let tile = Rect::new(left, cy - 20.0, 40.0, 40.0);
-    program_tile(ui, tile, pv);
+    let tile_rect = Rect::new(left, cy - 20.0, 40.0, 40.0);
+    program_tile(ui, tile_rect, tile.0, tile.1);
     let x = left + 40.0 + 12.0;
     let mut widths = 0.0;
     for a in actions {
@@ -431,7 +448,7 @@ fn run_header(
     }
     let bottom = tile_header(
         ui,
-        pv,
+        (&pv.initial, pv.tile),
         id("ProgramNameText"),
         &title,
         &subtitle,
@@ -1074,7 +1091,10 @@ fn safety_card(ui: &mut Ui, m: &Model, v: &View, r: Rect) -> f32 {
     // The restore point is made at the cleanup step: its outcome is this program's only once
     // its move is done (the leftovers page may still hold the last program's).
     let l = &m.flow.leftovers;
-    let ours = matches!(l.phase(), LeftoversPhase::Result | LeftoversPhase::Undone)
+    let ours = !m.flow.showing_external()
+        && l.scan()
+            .is_none_or(|scan| scan.mode != purge_model::ScanMode::External)
+        && matches!(l.phase(), LeftoversPhase::Result | LeftoversPhase::Undone)
         && l.program_name() == v.run.program;
     let rows = safety::rows(
         m.flow.page.controller().restore_point(),

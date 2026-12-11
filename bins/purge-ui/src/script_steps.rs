@@ -5044,6 +5044,7 @@ pub fn steps() -> Vec<Step> {
     s.extend(layout::steps());
     scroll_state::add_steps(&mut s);
     scroll_review::add_steps(&mut s);
+    s.extend(removed_review_idle_steps());
     s
 }
 
@@ -8428,6 +8429,30 @@ fn records_steps() -> Vec<Step> {
                     sub.contains("External scan"),
                     format!("the mode line is {sub:?}"),
                 )?;
+                want(app.model.page == Page::Pipeline, "on the Uninstall page")?;
+                want(
+                    app.ctl(id("EmptyCard")).is_none(),
+                    "external scan must not draw the idle card",
+                )?;
+                want(
+                    app.ctl(id("StepperHost")).is_none(),
+                    "external scan has no uninstall stepper",
+                )?;
+                want(
+                    label_of(app, "LeftoversTitleText") == "Leftovers of Notion",
+                    format!("header title is {:?}", label_of(app, "LeftoversTitleText")),
+                )?;
+                want(
+                    label_of(app, "SubtitleText").contains("External scan"),
+                    format!("header subtitle is {:?}", label_of(app, "SubtitleText")),
+                )?;
+                want(
+                    label_of(app, "StatusLeft") == "Notion \u{b7} External scan",
+                    format!("status strip is {:?}", label_of(app, "StatusLeft")),
+                )?;
+                for name in ["MoveButton", "VerdictText", "ScanBarImage"] {
+                    has(app, name)?;
+                }
                 let bars = bar_texts(app);
                 want(
                     bars.iter().any(|b| {
@@ -16079,4 +16104,576 @@ fn prefs_notice_steps() -> Vec<Step> {
         },
     ]);
     steps
+}
+
+fn sample_program_entries() -> Vec<purge_ui_model::programs::ProgramEntry> {
+    use purge_client::{Answer, ClientEvent, Engine, SampleEngine, Sink};
+    use purge_rpc::methods::{NoParams, StdioCall};
+    use std::sync::{Arc, Mutex};
+
+    let got: Arc<Mutex<Vec<ClientEvent>>> = Arc::default();
+    let into = got.clone();
+    let sink = Sink::from_fn(move |e| into.lock().unwrap().push(e));
+    let engine = SampleEngine::new(sink);
+    engine.request(StdioCall::ProgramsList(NoParams {}));
+    let list = got
+        .lock()
+        .unwrap()
+        .drain(..)
+        .find_map(|e| match e {
+            ClientEvent::Reply {
+                result: Ok(Answer::Programs(l)),
+                ..
+            } => Some(l),
+            _ => None,
+        })
+        .expect("the sample list");
+    purge_ui_model::programs::ProgramEntry::from_list(&list.rows, &list.patches)
+}
+
+fn seed_removed_programs(
+    app: &mut PurgeApp,
+    entries: Vec<purge_ui_model::programs::ProgramEntry>,
+    disappeared: Vec<purge_rpc::methods::ProgramRef>,
+) {
+    let mut pr = crate::model::Programs::new(
+        crate::clock::programs(),
+        purge_client::sample::sample_has_record,
+    );
+    let r = pr.page.on_list(Ok(entries));
+    pr.take(r);
+    let r = pr
+        .page
+        .on_changes(Some(purge_rpc::methods::InventoryChanges {
+            disappeared,
+            appeared: Vec::new(),
+        }));
+    pr.take(r);
+    let r = pr.page.on_first_frame();
+    pr.take(r);
+    pr.loaded = true;
+    app.model.programs = pr;
+    app.view.search.clear();
+    app.view.page_dirty = true;
+}
+
+fn fresh_removed_targets(
+    entries: &[purge_ui_model::programs::ProgramEntry],
+) -> (
+    purge_rpc::methods::ProgramRef,
+    purge_rpc::methods::ProgramRef,
+) {
+    let notion = purge_client::sample::sample_removed()[0].clone();
+    let firefox = entries
+        .iter()
+        .find(|e| e.entry.display_name.contains("Firefox"))
+        .map(|e| purge_rpc::methods::ProgramRef {
+            program_id: e.entry.program_id.clone(),
+            name: e.entry.display_name.clone(),
+        })
+        .expect("sample Firefox");
+    (notion, firefox)
+}
+
+/// Removed-program ("Review leftovers") flow starting from a fresh pipeline state (`target().is_none()`):
+/// idle baseline -> external review -> receipt -> Done -> second external review -> holder choice ->
+/// Back to review -> Skip -> Go to Programs -> normal uninstall cancelled -> external review
+/// overriding the incomplete uninstall.
+fn removed_review_idle_steps() -> Vec<Step> {
+    vec![
+        Step {
+            name: "removed-fresh-idle",
+            act: |app, _| {
+                app.model.flow.page = purge_ui_model::pipeline::UninstallPage::new();
+                app.model
+                    .flow
+                    .page
+                    .set_start_values(app.model.prefs.start_values(app.model.sample()));
+                app.model.flow.leftovers =
+                    purge_ui_model::leftovers::LeftoversModel::new(crate::flow::Flow::options());
+                app.model.flow.external_shown = false;
+                app.model.flow.forced_shown = None;
+                app.model.flow.watch_shown = None;
+                app.model.flow.confirm = None;
+                app.model.flow.takeover = None;
+                app.model.flow.force = None;
+                app.view.ask = None;
+                app.go(Page::Pipeline);
+            },
+            check: |app| {
+                want(app.model.page == Page::Pipeline, "on Uninstall")?;
+                want(
+                    app.model.flow.page.target().is_none(),
+                    "no uninstall target",
+                )?;
+                want(
+                    label_of(app, "EmptyCard") == "No uninstall in progress",
+                    format!("idle card is {:?}", label_of(app, "EmptyCard")),
+                )?;
+                has(app, "GoPrograms")?;
+                want(
+                    label_of(app, "StatusLeft") == "Nothing is running",
+                    format!("status strip is {:?}", label_of(app, "StatusLeft")),
+                )?;
+                Ok("fresh Uninstall page shows idle card".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "removed-fresh-review",
+            act: |app, _| {
+                let entries = sample_program_entries();
+                let (notion, firefox) = fresh_removed_targets(&entries);
+                seed_removed_programs(app, entries, vec![notion.clone(), firefox]);
+                app.go(Page::Programs);
+                let pr = &mut app.model.programs;
+                let r = pr.page.check_removed(&notion.program_id);
+                pr.take(r);
+            },
+            check: |app| {
+                want(app.model.page == Page::Pipeline, "on Uninstall")?;
+                want(
+                    app.model.flow.page.target().is_none(),
+                    "still no uninstall target",
+                )?;
+                let l = &app.model.flow.leftovers;
+                want(
+                    l.phase() == LeftoversPhase::Review,
+                    format!("review phase is {:?}", l.phase()),
+                )?;
+                want(
+                    app.ctl(id("EmptyCard")).is_none(),
+                    "idle card must not show over external review",
+                )?;
+                want(
+                    app.ctl(id("StepperHost")).is_none(),
+                    "external review has no uninstall stepper",
+                )?;
+                want(
+                    label_of(app, "LeftoversTitleText") == "Leftovers of Notion",
+                    format!("title is {:?}", label_of(app, "LeftoversTitleText")),
+                )?;
+                want(
+                    label_of(app, "SubtitleText").contains("External scan"),
+                    format!("subtitle is {:?}", label_of(app, "SubtitleText")),
+                )?;
+                want(
+                    label_of(app, "StatusLeft") == "Notion \u{b7} External scan",
+                    format!("status strip is {:?}", label_of(app, "StatusLeft")),
+                )?;
+                let bars = bar_texts(app);
+                want(
+                    bars.iter().any(|b| {
+                        b.starts_with("Removed outside Purge.")
+                            && b.contains("This list comes from")
+                    }),
+                    format!("external bar missing: {bars:?}"),
+                )?;
+                for name in [
+                    "MoveButton",
+                    "VerdictText",
+                    "ScanBarImage",
+                    "SkipReviewButton",
+                ] {
+                    has(app, name)?;
+                }
+                Ok("external review drawn with no uninstall target".into())
+            },
+            settle: 4500,
+            early: true,
+        },
+        Step {
+            name: "removed-fresh-receipt",
+            act: |app, cx| {
+                app.click(cx, id("MoveButton"));
+            },
+            check: |app| {
+                want(app.model.page == Page::Pipeline, "on Uninstall")?;
+                want(
+                    app.model.flow.page.target().is_none(),
+                    "no uninstall target",
+                )?;
+                want(
+                    app.model.flow.leftovers.phase() == LeftoversPhase::Result,
+                    format!("phase is {:?}", app.model.flow.leftovers.phase()),
+                )?;
+                want(
+                    app.ctl(id("EmptyCard")).is_none(),
+                    "idle card must not show over receipt",
+                )?;
+                want(
+                    label_of(app, "LeftoversTitleText") == "Uninstall",
+                    format!("title is {:?}", label_of(app, "LeftoversTitleText")),
+                )?;
+                want(
+                    label_of(app, "SubtitleText") == "Cleanup result \u{b7} Notion",
+                    format!("subtitle is {:?}", label_of(app, "SubtitleText")),
+                )?;
+                for name in [
+                    "ResultTitleText",
+                    "DoneButton",
+                    "UndoAllButton",
+                    "OpenHistory",
+                ] {
+                    has(app, name)?;
+                }
+                Ok(label_of(app, "ResultTitleText"))
+            },
+            settle: 5000,
+            early: true,
+        },
+        Step {
+            name: "removed-fresh-done",
+            act: |app, cx| {
+                app.click(cx, id("DoneButton"));
+            },
+            check: |app| {
+                want(
+                    app.model.page == Page::Programs,
+                    "Done returned to Programs",
+                )?;
+                want(app.model.flow.page.target().is_none(), "still no target")?;
+                Ok("Done returned to Programs".into())
+            },
+            settle: 600,
+            early: false,
+        },
+        Step {
+            name: "removed-fresh-second-review",
+            act: |app, _| {
+                let entries = sample_program_entries();
+                let (_, firefox) = fresh_removed_targets(&entries);
+                let pr = &mut app.model.programs;
+                let r = pr.page.check_removed(&firefox.program_id);
+                pr.take(r);
+            },
+            check: |app| {
+                want(app.model.page == Page::Pipeline, "on Uninstall")?;
+                want(
+                    app.model.flow.page.target().is_none(),
+                    "no uninstall target",
+                )?;
+                want(
+                    app.model.flow.leftovers.phase() == LeftoversPhase::Review,
+                    format!("phase is {:?}", app.model.flow.leftovers.phase()),
+                )?;
+                want(app.ctl(id("EmptyCard")).is_none(), "no idle card")?;
+                want(app.ctl(id("StepperHost")).is_none(), "no stepper")?;
+                want(
+                    label_of(app, "LeftoversTitleText").starts_with("Leftovers of Mozilla Firefox"),
+                    format!("title is {:?}", label_of(app, "LeftoversTitleText")),
+                )?;
+                let bars = bar_texts(app);
+                want(
+                    bars.iter().any(|b| b.starts_with("Removed outside Purge.")),
+                    format!("external bar missing: {bars:?}"),
+                )?;
+                has(app, "MoveButton")?;
+                Ok(label_of(app, "LeftoversTitleText"))
+            },
+            settle: 4500,
+            early: true,
+        },
+        Step {
+            name: "removed-fresh-holder-choice",
+            act: |app, cx| {
+                let held = crate::sample_broker::HELD_SAMPLE_ITEM.parse().unwrap();
+                app.model.flow.leftovers.set_checked(&held, true);
+                app.click(cx, id("MoveButton"));
+            },
+            check: |app| {
+                want(
+                    app.model.flow.page.target().is_none(),
+                    "no uninstall target",
+                )?;
+                want(
+                    app.model.flow.leftovers.locker_offers().is_some(),
+                    "holder choice open",
+                )?;
+                want(app.ctl(id("EmptyCard")).is_none(), "no idle card")?;
+                want(
+                    label_of(app, "SubtitleText") == ltext::LOCKER_SUBTITLE,
+                    format!("subtitle is {:?}", label_of(app, "SubtitleText")),
+                )?;
+                for name in [
+                    "LockerTitleText",
+                    "CloseLockersButton",
+                    "RebootLockersButton",
+                    "BackToReview",
+                ] {
+                    has(app, name)?;
+                }
+                Ok(label_of(app, "LockerTitleText"))
+            },
+            settle: 3000,
+            early: true,
+        },
+        Step {
+            name: "removed-fresh-back-to-review",
+            act: |app, cx| {
+                app.click(cx, id("BackToReview"));
+            },
+            check: |app| {
+                want(
+                    app.model.flow.page.target().is_none(),
+                    "no uninstall target",
+                )?;
+                want(
+                    app.model.flow.leftovers.phase() == LeftoversPhase::Review,
+                    "returned to review",
+                )?;
+                want(app.ctl(id("EmptyCard")).is_none(), "no idle card")?;
+                has(app, "MoveButton")?;
+                has(app, "SkipReviewButton")?;
+                Ok("Back to review kept external review".into())
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "removed-fresh-skip-ask",
+            act: |app, cx| {
+                app.click(cx, id("SkipReviewButton"));
+            },
+            check: |app| {
+                want(
+                    app.view.ask == Some(crate::view::Ask::SkipReview),
+                    "Skip confirmation open",
+                )?;
+                has(app, "AskOkButton")?;
+                Ok(ltext::SKIP_TITLE.into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "removed-fresh-skipped",
+            act: |app, cx| {
+                app.click(cx, id("AskOkButton"));
+            },
+            check: |app| {
+                want(
+                    app.model.flow.page.target().is_none(),
+                    "no uninstall target",
+                )?;
+                want(app.model.flow.leftovers.review_skipped(), "review skipped")?;
+                want(
+                    app.ctl(id("EmptyCard")).is_none(),
+                    "skipped external review must not draw the idle card",
+                )?;
+                want(
+                    label_of(app, "EmptyTitle") == ltext::SKIPPED_TITLE,
+                    format!("EmptyTitle is {:?}", label_of(app, "EmptyTitle")),
+                )?;
+                want(
+                    label_of(app, "StatusLeft") == app.model.flow.leftovers.subtitle(),
+                    format!("StatusLeft is {:?}", label_of(app, "StatusLeft")),
+                )?;
+                has(app, "GoPrograms")?;
+                Ok(ltext::SKIPPED_TITLE.into())
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "removed-fresh-skip-to-programs",
+            act: |app, cx| {
+                app.click(cx, id("GoPrograms"));
+            },
+            check: |app| {
+                want(app.model.page == Page::Programs, "on Programs")?;
+                want(app.model.flow.page.target().is_none(), "still no target")?;
+                Ok("Go to Programs returned to Programs".into())
+            },
+            settle: 600,
+            early: false,
+        },
+        Step {
+            name: "removed-fresh-pick-normal",
+            act: |app, cx| {
+                plain_programs(app, cx);
+                let pr = &app.model.programs;
+                let row = pr
+                    .rows
+                    .iter()
+                    .position(|&n| pr.all[n].quiet && !pr.all[n].removed)
+                    .unwrap_or(0);
+                click_row(app, cx, row);
+            },
+            check: |app| {
+                want(app.model.page == Page::Programs, "on Programs")?;
+                has(app, "DUninstallButton")?;
+                Ok("selected normal uninstall target".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "removed-fresh-then-normal-uninstall",
+            act: |app, cx| {
+                app.click(cx, id("DUninstallButton"));
+            },
+            check: |app| {
+                want(
+                    app.model.flow.confirm.is_some(),
+                    format!("normal uninstall confirm opened: {:?}", bar_texts(app)),
+                )?;
+                want(app.model.page == Page::Pipeline, "on Uninstall")?;
+                want(
+                    !app.model.flow.showing_external(),
+                    "normal uninstall cleared external_shown",
+                )?;
+                Ok("normal uninstall confirmation opened".into())
+            },
+            settle: 3500,
+            early: true,
+        },
+        Step {
+            name: "removed-fresh-normal-cancelled",
+            act: |app, cx| {
+                app.click(cx, id("ConfirmNotNowButton"));
+            },
+            check: |app| {
+                want(app.model.page == Page::Pipeline, "on Uninstall")?;
+                want(app.model.flow.page.target().is_some(), "has target")?;
+                want(!app.model.flow.page.ready(), "not ready")?;
+                want(!app.model.flow.page.is_busy(), "not busy")?;
+                has(app, "StepperHost")?;
+                has(app, "ProgramNameText")?;
+                want(
+                    app.ctl(id("LeftoversTitleText")).is_none(),
+                    "cancelled uninstall stays on its run view",
+                )?;
+                Ok("cancelled normal uninstall drew run view".into())
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "removed-after-cancelled-start",
+            act: |app, _| {
+                let entries = sample_program_entries();
+                let (notion, _) = fresh_removed_targets(&entries);
+                seed_removed_programs(app, entries, vec![notion.clone()]);
+                app.go(Page::Programs);
+                let pr = &mut app.model.programs;
+                let r = pr.page.check_removed(&notion.program_id);
+                pr.take(r);
+            },
+            check: |app| {
+                want(
+                    app.model.flow.takeover.is_some()
+                        || (app.model.flow.external_shown
+                            && app.model.flow.leftovers.phase() == LeftoversPhase::Review),
+                    "takeover or external review appeared",
+                )?;
+                Ok("started external review after cancelled uninstall".into())
+            },
+            // Wait past ARM_DELAY so TakeoverEndButton is armed for the next step.
+            settle: 900,
+            early: false,
+        },
+        Step {
+            name: "removed-after-cancelled-review",
+            act: end_the_other_session,
+            check: |app| {
+                want(app.model.page == Page::Pipeline, "on Uninstall")?;
+                want(
+                    app.model.flow.page.target().is_some() && !app.model.flow.page.ready(),
+                    "pipeline still has incomplete target",
+                )?;
+                want(
+                    app.model.flow.leftovers.phase() == LeftoversPhase::Review,
+                    format!("phase is {:?}", app.model.flow.leftovers.phase()),
+                )?;
+                want(app.ctl(id("EmptyCard")).is_none(), "no idle card")?;
+                want(
+                    app.ctl(id("StepperHost")).is_none(),
+                    "external review must override incomplete uninstall stepper",
+                )?;
+                want(
+                    label_of(app, "LeftoversTitleText") == "Leftovers of Notion",
+                    format!("title is {:?}", label_of(app, "LeftoversTitleText")),
+                )?;
+                want(
+                    label_of(app, "StatusLeft") == "Notion \u{b7} External scan",
+                    format!("status strip is {:?}", label_of(app, "StatusLeft")),
+                )?;
+                let bars = bar_texts(app);
+                want(
+                    bars.iter().any(|b| b.starts_with("Removed outside Purge.")),
+                    format!("external bar missing: {bars:?}"),
+                )?;
+                Ok("external review overrode incomplete uninstall".into())
+            },
+            settle: 4500,
+            early: true,
+        },
+        Step {
+            name: "removed-after-cancelled-skip-ask",
+            act: |app, cx| {
+                app.click(cx, id("SkipReviewButton"));
+            },
+            check: |app| {
+                want(
+                    app.view.ask == Some(crate::view::Ask::SkipReview),
+                    "Skip confirmation open",
+                )?;
+                has(app, "AskOkButton")?;
+                Ok(ltext::SKIP_TITLE.into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "removed-after-cancelled-skip-returns-to-run",
+            act: |app, cx| {
+                app.click(cx, id("AskOkButton"));
+            },
+            check: |app| {
+                want(app.model.page == Page::Pipeline, "on Uninstall")?;
+                want(
+                    app.model.flow.page.target().is_some() && !app.model.flow.page.ready(),
+                    "incomplete target still present",
+                )?;
+                want(app.model.flow.leftovers.review_skipped(), "review skipped")?;
+                want(
+                    !app.model.flow.showing_external(),
+                    "ended external review yields to incomplete run",
+                )?;
+                has(app, "StepperHost")?;
+                has(app, "ProgramNameText")?;
+                want(
+                    app.ctl(id("LeftoversTitleText")).is_none(),
+                    "no stale leftovers header",
+                )?;
+                want(
+                    app.ctl(id("EmptyTitle")).is_none(),
+                    "must not stay trapped on the skipped end card",
+                )?;
+                let bars = bar_texts(app);
+                want(
+                    bars.iter().any(|b| b.starts_with("Uninstall cancelled.")),
+                    format!("cancelled run bar missing: {bars:?}"),
+                )?;
+                want(
+                    app.ctls
+                        .iter()
+                        .any(|c| c.id.0 == "BarButton" && c.label == "Start over"),
+                    format!(
+                        "Start over button missing: {:?}",
+                        app.ctls
+                            .iter()
+                            .filter(|c| c.id.0 == "BarButton")
+                            .map(|c| (c.id, &c.label))
+                            .collect::<Vec<_>>()
+                    ),
+                )?;
+                Ok("skipping external review returned to incomplete uninstall run".into())
+            },
+            settle: 500,
+            early: false,
+        },
+    ]
 }
