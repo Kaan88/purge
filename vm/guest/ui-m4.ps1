@@ -219,9 +219,15 @@ function Stop-M4Step2Watcher {
     [IO.File]::WriteAllText($step2WatchStop, (NowIso))
     if (Test-Path -LiteralPath $step2WatchPidFile -PathType Leaf) {
         $wpid = [int](Get-Content -LiteralPath $step2WatchPidFile -Raw).Trim()
-        $p = Get-Process -Id $wpid -ErrorAction SilentlyContinue
-        if ($p -and $p.ProcessName -eq 'powershell') {
-            if (-not $p.WaitForExit(10000)) { Stop-Process -Id $wpid -Force -ErrorAction SilentlyContinue }
+        $cim = Get-CimInstance Win32_Process -Filter "ProcessId = $wpid" -ErrorAction SilentlyContinue
+        if ($cim -and "$($cim.CommandLine)" -match 'ui-m4\.ps1' -and "$($cim.CommandLine)" -match 'watch-step2') {
+            $p = Get-Process -Id $wpid -ErrorAction SilentlyContinue
+            if ($p -and -not $p.WaitForExit(10000)) {
+                $cim2 = Get-CimInstance Win32_Process -Filter "ProcessId = $wpid" -ErrorAction SilentlyContinue
+                if ($cim2 -and "$($cim2.CommandLine)" -match 'ui-m4\.ps1' -and "$($cim2.CommandLine)" -match 'watch-step2') {
+                    Stop-Process -Id $wpid -Force -ErrorAction SilentlyContinue
+                }
+            }
         }
     }
     if (Test-Path -LiteralPath $step2WatchFile -PathType Leaf) { return (Read-M4Json $step2WatchFile) }
@@ -230,7 +236,7 @@ function Stop-M4Step2Watcher {
 
 $emitContinue = $false
 $forcedSubRx = '^Forced scan\s*\u00b7\s*\d+\s+items?$'
-$recordStateRx = '^([1-9]\d*)\s+of\s+(\d+)\s+programs?\s+recorded\s*\u00b7\s*last on\b'
+$recordStateRx = '^([1-9]\d*)\s+of\s+(\d+)\s+programs?\s+recorded(?:\s*\u00b7\s*last on\b.*)?$'
 $windowsRefusal = 'This is a Windows folder or a folder Purge protects, so it cannot be force removed.'
 
 if ($Phase -eq 'watch-step2') {
@@ -536,11 +542,11 @@ try {
                 $btn = Find-E2eById $win 'RecordNowButton'
                 if ($btn -and $btn.Current.IsEnabled) {
                     $st = Get-E2eName (Find-E2eById $win 'RecordStateText')
-                    if ($st -and $st -match $recordStateRx) { return 'recorded' }
+                    if ($st -and $st -match $recordStateRx -and (Test-Path -LiteralPath $target.sevenzip_fingerprint_path -PathType Leaf)) { return 'recorded' }
                 }
                 $null
             } 180
-            if ($done.state -ne 'recorded') { throw 'Record now did not complete with recorded count and date' }
+            if ($done.state -ne 'recorded') { throw 'Record now did not complete with recorded count and 7-Zip fingerprint' }
             $stText = Get-E2eName (Find-E2eById $win 'RecordStateText')
             $recCount = 0
             $totCount = 0

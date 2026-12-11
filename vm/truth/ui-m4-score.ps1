@@ -90,7 +90,7 @@ function Invoke-Score([string]$Dir) {
     }
 
     $forcedSubRx = '^Forced scan\s*\u00b7\s*\d+\s+items?$'
-    $recordStateRx = '^([1-9]\d*)\s+of\s+(\d+)\s+programs?\s+recorded\s*\u00b7\s*last on\b'
+    $recordStateRx = '^([1-9]\d*)\s+of\s+(\d+)\s+programs?\s+recorded(?:\s*\u00b7\s*last on\b.*)?$'
     $windowsRefusal = 'This is a Windows folder or a folder Purge protects, so it cannot be force removed.'
     $stageRx = '^Response available\s*\u00b7\s*1 added unchecked\s*\u00b7\s*1 refused$'
     $sha64Rx = '^[0-9A-Fa-f]{64}$'
@@ -378,7 +378,18 @@ function Invoke-SelfTest {
         $good = Join-Path $tmp 'good'
         New-SyntheticEvidence $good
         $res = Invoke-Score $good
-        Assert-Case 'synthetic passing case passes all 7 rows' ($res.passed -eq $true -and $res.rows.Count -eq 7)
+        Assert-Case 'synthetic passing case passes all 7 rows (with last on date)' ($res.passed -eq $true -and $res.rows.Count -eq 7)
+
+        # Passing synthetic case with RecordStateText without optional "last on" suffix (records.rs:54-58).
+        $goodNoDate = Join-Path $tmp 'good-nodate'
+        New-SyntheticEvidence $goodNoDate
+        $exP = Join-Path $goodNoDate 'ui-m4\external-record.json'
+        $exJ = Read-J $exP
+        $exJ.record_state_text = '12 of 12 programs recorded'
+        Write-J $exJ $exP
+        Update-SyntheticSums $goodNoDate
+        $resNoDate = Invoke-Score $goodNoDate
+        Assert-Case 'synthetic passing case passes all 7 rows (without last on suffix)' ($resNoDate.passed -eq $true -and $resNoDate.rows.Count -eq 7)
 
         $cases = @(
             # evidence
@@ -398,7 +409,8 @@ function Invoke-SelfTest {
             @{ row = 'forced_folder'; rehash = $true; name = 'duplicate folder rows fail forced_folder'; act = { param($d) $p = Join-Path $d 'ui-m4\forced-folder-scan.json'; $j = Read-J $p; $j.folder_row_count = 2; Write-J $j $p } }
 
             # external
-            @{ row = 'external'; rehash = $true; name = '0 of 12 programs recorded fails external'; act = { param($d) $p = Join-Path $d 'ui-m4\external-record.json'; $j = Read-J $p; $j.record_state_text = "0 of 12 programs recorded $dot last on 11 Dec"; Write-J $j $p } }
+            @{ row = 'external'; rehash = $true; name = '0 of 12 programs recorded (with date) fails external'; act = { param($d) $p = Join-Path $d 'ui-m4\external-record.json'; $j = Read-J $p; $j.record_state_text = "0 of 12 programs recorded $dot last on 11 Dec"; Write-J $j $p } }
+            @{ row = 'external'; rehash = $true; name = '0 of 12 programs recorded (without date) fails external'; act = { param($d) $p = Join-Path $d 'ui-m4\external-record.json'; $j = Read-J $p; $j.record_state_text = '0 of 12 programs recorded'; Write-J $j $p } }
             @{ row = 'external'; rehash = $true; name = 'missing 7-Zip fingerprint fails external'; act = { param($d) $p = Join-Path $d 'ui-m4\external-record.json'; $j = Read-J $p; $j.sevenzip_fingerprint_present = $false; Write-J $j $p } }
             @{ row = 'external'; rehash = $true; name = 'failed vendor uninstall fails external'; act = { param($d) $p = Join-Path $d 'ui-m4\external-vendor-uninstall.json'; $j = Read-J $p; $j.removed_from_arp = $false; Write-J $j $p } }
             @{ row = 'external'; rehash = $true; name = 'wrong Removed button label fails external'; act = { param($d) $p = Join-Path $d 'ui-m4\external-open.json'; $j = Read-J $p; $j.removed_button_name = 'Check for leftovers'; Write-J $j $p } }
