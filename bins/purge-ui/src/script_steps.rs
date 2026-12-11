@@ -4047,6 +4047,33 @@ pub fn steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "history-header-overlap-fixture",
+            act: |app, _| {
+                let selected = app.model.history.page.selected().map(|s| s.id.clone());
+                let mut index = purge_client::sample_history::index();
+                if let Some(session) = index
+                    .sessions
+                    .iter_mut()
+                    .find(|s| Some(&s.id) == selected.as_ref())
+                {
+                    session.app = format!("{} {}", session.app, "Long cleanup name ".repeat(12));
+                    session.owner = None;
+                }
+                let h = &mut app.model.history;
+                h.page.on_index(Ok(index), &h.clock);
+            },
+            check: |app| {
+                let room = app.view.page_content - app.view.page_area.h;
+                want(
+                    room > 100.0,
+                    format!("history fixture has {room:.1} DIP to scroll"),
+                )?;
+                Ok("a long cleanup name makes the pane scrollable".into())
+            },
+            settle: 700,
+            early: false,
+        },
+        Step {
             name: "history-strip-behind-header",
             act: |app, _| {
                 if let Some(button) = app.ctl(id("CheckInterrupted")).map(|c| c.rect)
@@ -4092,6 +4119,10 @@ pub fn steps() -> Vec<Step> {
         Step {
             name: "quarantine",
             act: |app, _| {
+                // Restore the ordinary sample names after the tall overlap fixture.
+                let h = &mut app.model.history;
+                h.page
+                    .on_index(Ok(purge_client::sample_history::index()), &h.clock);
                 // Leave Zoom's read items behind so the later watch check reads them afresh.
                 if let Some(key) = app
                     .model
