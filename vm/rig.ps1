@@ -154,6 +154,26 @@ $script:CacheDir  = $(if ($env:RIG_CACHE_DIR) { $env:RIG_CACHE_DIR } else { Join
 $script:PwFile    = $null
 $script:PwTemp    = $false
 $script:RigLogFile = $null
+$script:RigGuestPollCheck = $null
+$script:RigDiskStop = $false
+$script:RigRamStop = $false
+if ($script:OnWindows -and ($env:RIG_C_RESERVE_GIB -or $env:RIG_E_RESERVE_GIB)) {
+    $script:RigDriveReserves = @{
+        C = [double]$env:RIG_C_RESERVE_GIB * 1GB
+        E = [double]$env:RIG_E_RESERVE_GIB * 1GB
+    }
+    $script:RigGuestPollCheck = {
+        foreach ($drive in 'C', 'E') {
+            $reserve = $script:RigDriveReserves[$drive]
+            if ($reserve -le 0) { continue }
+            $free = (Get-PSDrive -Name $drive).Free
+            if ($free -lt $reserve) {
+                $script:RigDiskStop = $true
+                throw "${drive}: reached the VM run's free-space reserve ($free bytes remain)"
+            }
+        }
+    }
+}
 
 # --------------------------------------------------------------------------------------------- basics
 
@@ -200,6 +220,15 @@ function Remove-PwTemp {
 # Runs VBoxManage with an argument array; never throws on a non-zero exit. Output lines are returned as
 # strings; stderr is merged.
 function Invoke-VBox([string[]]$A) {
+    if ($A[0] -eq 'startvm' -and $script:RigGuestPollCheck) { & $script:RigGuestPollCheck }
+    if ($A[0] -eq 'startvm' -and $script:OnWindows -and $env:RIG_RAM_RESERVE_GIB) {
+        $free = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).FreePhysicalMemory / 1MB
+        Write-RigLog ("  laptop RAM before boot: {0:N2} GiB free" -f $free)
+        if ($free -lt [double]$env:RIG_RAM_RESERVE_GIB) {
+            $script:RigRamStop = $true
+            throw ("Free laptop RAM {0:N2} GiB is below the boot reserve of {1} GiB" -f $free, $env:RIG_RAM_RESERVE_GIB)
+        }
+    }
     $ErrorActionPreference = 'Continue'
     $out = & $script:VBox @A 2>&1
     $code = $LASTEXITCODE
@@ -309,6 +338,11 @@ function Save-BootDiag([string]$Dir = '', [string]$Tag = 'boot') {
 # One restore and boot (Restore-Base's body before the retry).
 function Restore-BaseOnce {
     param([string]$Snapshot = 'rig-base', [int]$AgentTimeoutSec = 300, [string]$ExecutionEngine = '', [switch]$No3D)
+    # Once the laptop reserve stopped the run, nothing is powered off or restored: the running guest may still hold the
+    # evidence the caller pulls (Restore-Base does not retry this).
+    if ($script:RigDiskStop -or $script:RigRamStop) { throw "restore of $Snapshot refused: the run stopped at the laptop resource reserve" }
+    $measureSpace = $script:OnWindows -and $env:RIG_E_RESERVE_GIB
+    if ($measureSpace) { $freeBefore = (Get-PSDrive -Name E).Free }
     $st = Get-VmState
     Write-RigLog "restore $Snapshot (VM state: $st)"
     if (@('running', 'paused', 'stuck', 'starting', 'stopping', 'saving', 'restoring', 'livesnapshotting', 'teleporting') -contains $st) {
@@ -323,6 +357,10 @@ function Restore-BaseOnce {
         if ($r.code -eq 0) { $ok = $true } else { Write-RigLog "  restore try $i failed: $($r.out -join ' ')"; Start-Sleep -Seconds 3 }
     }
     if (-not $ok) { throw "snapshot restore $Snapshot failed" }
+    if ($measureSpace) {
+        $freeAfter = (Get-PSDrive -Name E).Free
+        Write-RigLog "  E: before restore $freeBefore bytes free; after restore $freeAfter bytes free"
+    }
     if ($ExecutionEngine) {
         # Machine-level setting (not stored in snapshots); the VM is powered off here, as modifyvm requires.
         $r = Invoke-VBox @('modifyvm', $script:VmName, '--vm-execution-engine', $ExecutionEngine)
@@ -408,6 +446,7 @@ function Invoke-GuestJob {
     $deadline = $t.AddSeconds($TimeoutSec)
     $done = $false
     while (-not $done -and (Get-Date) -lt $deadline) {
+        if ($script:RigGuestPollCheck) { & $script:RigGuestPollCheck }
         Start-Sleep -Seconds 5
         $done = ((Invoke-Guest @('stat', "C:\cr\jobs\$job.done")).code -eq 0)
     }

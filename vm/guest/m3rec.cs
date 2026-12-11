@@ -53,6 +53,7 @@ static partial class M3Sec {
     static extern int RegOpenKeyEx(UIntPtr root, string sub, int options, int access, out IntPtr key);
     [DllImport("advapi32.dll", SetLastError = true)] static extern int RegSetKeySecurity(IntPtr key, uint info, IntPtr sd);
     [DllImport("advapi32.dll", SetLastError = true)] static extern int RegCloseKey(IntPtr key);
+    [DllImport("advapi32.dll")] static extern int RegFlushKey(Microsoft.Win32.SafeHandles.SafeRegistryHandle key);
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     static extern bool ConvertStringSecurityDescriptorToSecurityDescriptor(string sddl, uint rev, out IntPtr sd, IntPtr size);
     [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr h);
@@ -459,15 +460,8 @@ static partial class M3Sec {
 
     // ------------------------------------------------------------------------------------------ uihist
 
-    static AutomationElement UiFindName(AutomationElement root, string name, ControlType type) {
-        foreach (AutomationElement e in root.FindAll(TreeScope.Descendants, Condition.TrueCondition)) {
-            try {
-                if ((e.Current.Name ?? "") != name) continue;
-                if (type != null && e.Current.ControlType != type) continue;
-                return e;
-            } catch { }
-        }
-        return null;
+    static AutomationElement UiFindId(AutomationElement root, string id) {
+        return root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.AutomationIdProperty, id));
     }
     static string UiActivate(AutomationElement e) {
         object p;
@@ -503,33 +497,54 @@ static partial class M3Sec {
         }
         rec["window_found"] = win != null;
         if (win == null) { WriteJson(outPath, rec); return 0; }
-        const string Banner = "The session was not recorded completely.";
+        const string OldBanner = "The session was not recorded completely.";
+        const string RecoveryInstructions = "Resume finishes what it started; Roll back puts back what it changed.";
         const string NoneText = "No cleanup was interrupted.";
+        const string StillStarting = "Purge is still starting its engine. Try again in a moment.";
         if (action == "check") {
             AutomationElement nav = null;
-            while (nav == null && DateTime.Now < end) { nav = UiFindName(win, "History & undo", null); if (nav == null) Thread.Sleep(1000); }
-            steps.Add(new Dictionary<string, object> { { "step", "find History & undo" }, { "ok", nav != null } });
+            while (nav == null && DateTime.Now < end) { nav = UiFindId(win, "NavHistory"); if (nav == null) Thread.Sleep(1000); }
+            steps.Add(new Dictionary<string, object> { { "step", "find History" }, { "ok", nav != null } });
             if (nav == null) { rec["texts"] = UiTexts(win); WriteJson(outPath, rec); return 0; }
-            steps.Add(new Dictionary<string, object> { { "step", "open History & undo" }, { "how", UiActivate(nav) } });
+            steps.Add(new Dictionary<string, object> { { "step", "open History" }, { "how", UiActivate(nav) } });
             AutomationElement check = null;
-            while (check == null && DateTime.Now < end) { check = UiFindName(win, "Check for interrupted cleanups", ControlType.Button); if (check == null) Thread.Sleep(1000); }
+            while (check == null && DateTime.Now < end) { check = UiFindId(win, "CheckInterrupted"); if (check == null) Thread.Sleep(1000); }
             steps.Add(new Dictionary<string, object> { { "step", "find Check for interrupted cleanups" }, { "ok", check != null } });
             if (check == null) { rec["texts"] = UiTexts(win); WriteJson(outPath, rec); return 0; }
             steps.Add(new Dictionary<string, object> { { "step", "invoke Check" }, { "how", UiActivate(check) }, { "t", Now() } });
             List<string> texts = null;
-            bool banner = false, none = false;
+            bool banner = false, none = false, continued = false;
+            var retryAt = DateTime.Now.AddSeconds(5);
             while (!banner && !none && DateTime.Now < end) {
                 Thread.Sleep(1000);
+                if (!continued) {
+                    var button = UiFindId(win, "DialogPrimaryButton");
+                    if (button != null && button.Current.IsEnabled && button.Current.Name == "Continue") {
+                        steps.Add(new Dictionary<string, object> { { "step", "invoke Continue" }, { "how", UiActivate(button) }, { "t", Now() } });
+                        continued = true;
+                    }
+                }
                 texts = UiTexts(win);
-                foreach (string s in texts) { if (s.IndexOf(Banner, StringComparison.Ordinal) >= 0) banner = true; if (s.IndexOf(NoneText, StringComparison.Ordinal) >= 0) none = true; }
+                if (!continued && DateTime.Now >= retryAt && texts.Exists(s => s.IndexOf(StillStarting, StringComparison.Ordinal) >= 0)) {
+                    check = UiFindId(win, "CheckInterrupted");
+                    if (check != null && check.Current.IsEnabled) {
+                        steps.Add(new Dictionary<string, object> { { "step", "retry Check after engine startup" }, { "how", UiActivate(check) }, { "t", Now() } });
+                    }
+                    retryAt = DateTime.Now.AddSeconds(5);
+                }
+                foreach (string s in texts) {
+                    if (s.IndexOf(OldBanner, StringComparison.Ordinal) >= 0 ||
+                        s.IndexOf(RecoveryInstructions, StringComparison.Ordinal) >= 0) banner = true;
+                    if (s.IndexOf(NoneText, StringComparison.Ordinal) >= 0) none = true;
+                }
             }
             rec["banner"] = banner; rec["no_interrupted"] = none; rec["texts"] = texts;
-            rec["resume_button"] = UiFindName(win, "Resume", ControlType.Button) != null;
-            rec["rollback_button"] = UiFindName(win, "Roll back", ControlType.Button) != null;
+            rec["resume_button"] = UiFindId(win, "RecoverResume") != null;
+            rec["rollback_button"] = UiFindId(win, "RecoverRollBack") != null;
         } else if (action == "resume" || action == "rollback") {
             string label = action == "resume" ? "Resume" : "Roll back";
             AutomationElement b = null;
-            while (b == null && DateTime.Now < end) { b = UiFindName(win, label, ControlType.Button); if (b == null) Thread.Sleep(1000); }
+            while (b == null && DateTime.Now < end) { b = UiFindId(win, action == "resume" ? "RecoverResume" : "RecoverRollBack"); if (b == null) Thread.Sleep(1000); }
             steps.Add(new Dictionary<string, object> { { "step", "find " + label }, { "ok", b != null } });
             if (b != null) steps.Add(new Dictionary<string, object> { { "step", "invoke " + label }, { "how", UiActivate(b) }, { "t", Now() } });
             rec["invoked"] = b != null;
@@ -578,12 +593,24 @@ static partial class M3Sec {
         if (!Regex.IsMatch(key, "^PurgeRig[A-Za-z0-9]+$")) return 2;
         var rec = new Dictionary<string, object> { { "t", Now() }, { "key", key }, { "pid", (long)Process.GetCurrentProcess().Id }, { "il", MyIl() }, { "args", string.Join(" ", a) } };
         using (var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64)) {
-            try { hklm.DeleteSubKeyTree(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\" + key, false); rec["arp_deleted"] = true; } catch (Exception e) { rec["arp_error"] = e.Message; }
+            try {
+                const string arp = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+                hklm.DeleteSubKeyTree(arp + "\\" + key, false);
+                rec["arp_deleted"] = true;
+                if (key == "PurgeRigRec") {
+                    // Make the fixture's vendor uninstall durable before the cleanup starts and power can be cut.
+                    using (var parent = hklm.OpenSubKey(arp)) {
+                        int code = RegFlushKey(parent.Handle);
+                        rec["arp_flush_code"] = code;
+                        if (code != 0) throw new IOException("RegFlushKey failed: " + code);
+                    }
+                }
+            } catch (Exception e) { rec["arp_error"] = e.Message; }
         }
         string dir = Path.GetDirectoryName(Process.GetCurrentProcess().MainModule.FileName);
         try { File.Delete(Path.Combine(dir, "app.exe")); rec["app_deleted"] = true; } catch (Exception e) { rec["app_error"] = e.Message; }
         try { WriteJson(Path.Combine(RecOut, "uninstalled-" + key + ".json"), rec); } catch { }
-        return 0;
+        return key == "PurgeRigRec" && rec.ContainsKey("arp_error") ? 1 : 0;
     }
 
     // --------------------------------------------------------------------------------------- client steps
