@@ -89,12 +89,22 @@ function Assert-UiScreenshots {
     }
 }
 
+# Pure: whether a setup whose ProductVersion is $Version may run in this mode (vm/RIG.md section 20). A release
+# run takes a stable Purge setup 1.0.0 or later (1.0.0, 1.1.0, ...), whatever release is under test; a dry run
+# also takes the 0.2.2 the snapshot holds (a 0.2.2-to-0.2.2 in-place install). A pre-release, another major
+# before 1.0.0 or an unparsable version is refused in both modes.
+function Test-UiSetupVersion([string]$Version, [bool]$DryRun) {
+    if ($Version -ceq '0.2.2') { return $DryRun }
+    if ($Version -cmatch '^(\d+)\.(\d+)\.(\d+)$') { return ([int]$Matches[1] -ge 1) }
+    return $false
+}
+
 function Invoke-UiReleaseRun([string]$Setup, [switch]$DryRun) {
     if (-not $Setup) { throw '-Setup is required' }
     $setupFile = Get-Item -LiteralPath $Setup
     if ($setupFile.PSIsContainer) { throw '-Setup must be an installer file' }
     $version = $setupFile.VersionInfo.ProductVersion.Trim()
-    if (($DryRun -and $version -notin '0.2.2', '1.0.0') -or (-not $DryRun -and $version -ne '1.0.0')) {
+    if (-not (Test-UiSetupVersion $version ([bool]$DryRun))) {
         throw "Unexpected setup product version $version for dry-run=$([bool]$DryRun)"
     }
     $sha = (Get-FileHash -LiteralPath $setupFile.FullName -Algorithm SHA256).Hash

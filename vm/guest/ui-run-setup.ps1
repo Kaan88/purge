@@ -48,7 +48,10 @@ try {
     }
     if ($Upgrade -and $record.before_ui -eq $record.files['Purge.exe'].sha256) { throw 'Installed UI binary was unchanged by upgrade' }
     $record.inno = Get-Content -LiteralPath $log | Select-String 'Setup version:' | Select-Object -First 1 -ExpandProperty Line
-    if ($Upgrade -and $Version -eq '1.0.0' -and $record.inno -notmatch '\b6\.7\.[1-9]\d*\b') { throw "Expected Inno Setup 6.7.x (got: $($record.inno))" }
+    # Every Purge 1.x setup is built with Inno Setup 6.7.x (install/inno/purge.iss; vm/RIG.md section 20), whatever
+    # release it is: the provenance check is not tied to one version.
+    $isRelease = ($Version -cmatch '^(\d+)\.(\d+)\.(\d+)$' -and [int]$Matches[1] -ge 1)
+    if ($Upgrade -and $isRelease -and $record.inno -notmatch '\b6\.7\.[1-9]\d*\b') { throw "Expected Inno Setup 6.7.x (got: $($record.inno))" }
     $record.ok = $true
     'UIRUN OK setup'
 } finally {

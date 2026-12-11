@@ -2851,7 +2851,7 @@ cl /nologo /std:c++17 /EHsc /O2 /MT /W4 /WX vm\guest\m5-trace-count.cpp advapi32
 Run matching on and off trials from `rig-base`, with the same phase order and versions in each boot. The release UI's
 `--sample --script` checks the initial setting and medium watch flow on the dev PC with `tools/desk/run-hidden.ps1`.
 
-## 20. Purge 1.0 release UI run on the laptop
+## 20. Purge release UI run (1.0 and later) on the laptop
 
 `Inbound-Win11-Test` starts and finishes powered off at `purge-022-base`. The snapshot is a child of
 `m3-uac-on`. It contains the official [Purge 0.2.2 setup](https://github.com/Kaan88/purge/releases/tag/v0.2.2)
@@ -2869,6 +2869,7 @@ existing elevated desktop agent, and the installed Purge UI runs at medium integ
 $env:VMPWFILE = '<laptop guest password file>'
 $env:RIG_CACHE_DIR = '<verified laptop installer cache>'
 .\vm\rig-m3.ps1 -Mode ui-run -RunName release-1.0 -Setup 'C:\path\Purge-Setup-1.0.0.exe'
+.\vm\rig-m3.ps1 -Mode ui-run -RunName release-1.1 -Setup 'C:\path\Purge-Setup-1.1.0.exe'
 .\vm\rig-m3.ps1 -Mode ui-run -RunName dry-preview -DryRun -Setup 'C:\path\Purge-Setup-0.2.2.exe'
 ```
 
@@ -2877,7 +2878,8 @@ The rig pins the official [Notepad++ 8.9.9.1 x64 NSIS installer](https://github.
 It verifies both SHA-256 digests on the host and inside the guest. On the laptop, the verified pair is in
 `C:\purge-build\purge-ui-run\cache`.
 
-The release mode requires version 1.0.0 and Inno Setup 6.7.1. Preview mode exercises a 0.2.2-to-0.2.2
+The release mode requires a stable Purge setup of version 1.0.0 or later (1.0.0 for the first release, 1.1.0 for the
+second) built with Inno Setup 6.7.x; `Test-UiSetupVersion` in `rig-ui-run.ps1` is the gate. Preview mode exercises a 0.2.2-to-0.2.2
 in-place install with a different UI binary. Before setup, the driver verifies the installed UI against
 the official snapshot-prep hash. It uses the released 0.2.2 UI to uninstall 7-Zip, quarantine one app
 file, and switch the appearance to Standard during the run. After setup it checks the migrated theme, committed

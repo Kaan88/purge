@@ -178,5 +178,37 @@ try {
     Remove-Item -LiteralPath $tmpMut -Force -ErrorAction SilentlyContinue
 }
 
+# ------------------------------------------------------------------------ 6. section 20 version gate (any Purge 1.x release)
+& {
+    . (Join-Path $Vm 'rig-ui-run.ps1')
+    $ErrorActionPreference = 'Stop'
+    $haveGate = [bool](Get-Command Test-UiSetupVersion -CommandType Function -ErrorAction SilentlyContinue)
+    Check 'ui-run version gate: Test-UiSetupVersion is defined (a release run takes any stable Purge 1.x setup)' $haveGate
+    if ($haveGate) {
+        Check 'ui-run version gate: a release run takes the stable 1.x setups 1.0.0, 1.1.0 and later' (
+            (Test-UiSetupVersion '1.0.0' $false) -and (Test-UiSetupVersion '1.1.0' $false) -and (Test-UiSetupVersion '2.0.0' $false)
+        )
+        Check 'ui-run version gate: a release run refuses the 0.2.2 base, a pre-release, a 0.x and an unparsable version' (
+            -not (Test-UiSetupVersion '0.2.2' $false) -and -not (Test-UiSetupVersion '1.1.0-rc.1' $false) -and
+            -not (Test-UiSetupVersion '0.3.0' $false) -and -not (Test-UiSetupVersion '' $false) -and -not (Test-UiSetupVersion '1.1' $false)
+        )
+        Check 'ui-run version gate: a dry run takes 0.2.2 and the 1.x setups, refuses a pre-release' (
+            (Test-UiSetupVersion '0.2.2' $true) -and (Test-UiSetupVersion '1.0.0' $true) -and (Test-UiSetupVersion '1.1.0' $true) -and
+            -not (Test-UiSetupVersion '1.1.0-rc.1' $true)
+        )
+    }
+    $drv = [IO.File]::ReadAllText((Join-Path $Vm 'rig-ui-run.ps1'))
+    Check 'ui-run driver: Invoke-UiReleaseRun gates through Test-UiSetupVersion; no 1.0.0-only release check is left' (
+        $drv.Contains('if (-not (Test-UiSetupVersion $version ([bool]$DryRun))) {') -and -not $drv.Contains("-ne '1.0.0'") -and
+        -not $drv.Contains("-notin '0.2.2', '1.0.0'")
+    )
+    $setupText = [IO.File]::ReadAllText((Join-Path $Guest 'ui-run-setup.ps1'))
+    Check 'ui-run-setup.ps1: the Inno 6.7.x provenance check applies to every Purge 1.x upgrade, not only to 1.0.0' (
+        $setupText.Contains('$isRelease = ($Version -cmatch ''^(\d+)\.(\d+)\.(\d+)$'' -and [int]$Matches[1] -ge 1)') -and
+        $setupText.Contains('if ($Upgrade -and $isRelease -and $record.inno -notmatch ''\b6\.7\.[1-9]\d*\b'')') -and
+        -not $setupText.Contains("-eq '1.0.0'")
+    )
+}
+
 Write-Host "$($script:passes) passed, $($script:fails) failed"
 if ($script:fails -ne 0) { exit 1 }
