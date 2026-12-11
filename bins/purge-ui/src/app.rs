@@ -259,6 +259,10 @@ pub struct PurgeApp {
     /// For the walk: the last frame's reading of the open title-row search (every text whole,
     /// the card inside the window, the contrast frame), from `script_steps::search_frame`.
     pub search_frame_check: Option<Result<String, String>>,
+    /// Scripted wrap checks, including geometry and painted line ends in Details.
+    pub details_wrap_check: Option<Result<String, String>>,
+    /// Scripted measurements of Assistant cards drawn with a separate viewport.
+    pub assistant_layout_check: Option<Result<String, String>>,
     pub(crate) script_prefs_retry: Option<bool>,
     pub(crate) script_prefs_frame: Option<Result<String, String>>,
     pub(crate) script_prefs_size: Option<(f32, f32)>,
@@ -699,6 +703,8 @@ impl PurgeApp {
             review_bounds_check: None,
             delete_outline_check: None,
             search_frame_check: None,
+            details_wrap_check: None,
+            assistant_layout_check: None,
             script_prefs_retry: None,
             script_prefs_frame: None,
             script_prefs_size: None,
@@ -965,7 +971,7 @@ impl PurgeApp {
     /// The control under a point: the last declared wins, and while something is open over the
     /// page only its own controls answer. Text takes no pointer, but for the sidebar's labels
     /// and tooltip, which hold themselves under the pointer and cover the page.
-    fn hit(&self, x: f32, y: f32) -> Option<&Ctl> {
+    pub(crate) fn hit(&self, x: f32, y: f32) -> Option<&Ctl> {
         let overlay = self.overlay();
         self.ctls.iter().rev().find(|c| {
             !c.disabled
@@ -1548,6 +1554,7 @@ impl PurgeApp {
             if self.view.details_program.as_ref() != program {
                 self.view.details_program = program.cloned();
                 self.view.details_scroll = Default::default();
+                self.view.details_paging_focus = None;
                 self.bar_ptrs.get_mut(Pane::Details).cancel();
             }
         } else if self.model.page == Page::Pipeline {
@@ -2541,6 +2548,9 @@ impl PurgeApp {
         if plain && self.dialog_list_key(c.id, &name) {
             return;
         }
+        if plain && self.reading_scroll_key(&c, &name) {
+            return;
+        }
         match c.role {
             Role::Edit(_) if c.id == TITLE_SEARCH => {
                 if plain && name == KeyName::Enter {
@@ -2733,10 +2743,14 @@ impl PurgeApp {
                 (f64::from(target.view.w), f64::from(target.view.h)),
             );
             viewport.scroll_to((0.0, f64::from(target.offset)));
-            let (_, offset) = viewport.reveal(
-                (0.0, f64::from(rect.y - target.view.y + target.offset - 3.0)),
-                (0.0, f64::from(rect.h + 6.0)),
-            );
+            let start = f64::from(rect.y - target.view.y + target.offset - 3.0);
+            let offset = if target.pane == crate::bars::Pane::Details && rect.h > target.view.h {
+                start.clamp(0.0, f64::from((target.content - target.view.h).max(0.0)))
+            } else {
+                viewport
+                    .reveal((0.0, start), (0.0, f64::from(rect.h + 6.0)))
+                    .1
+            };
             let offset = offset as f32;
             if caret.is_none() || offset != target.offset {
                 pane_scroll(&mut self.view, target.pane).jump_to(
@@ -2749,6 +2763,62 @@ impl PurgeApp {
             rect = crate::ui::within(rect, target.view);
         }
         targets[0].map(|_| rect)
+    }
+
+    fn reading_scroll_key(&mut self, ctl: &Ctl, name: &KeyName) -> bool {
+        use crate::bars::Pane;
+        use purge_ui_model::leftovers::LeftoversPhase;
+        if self.overlay()
+            || !matches!(
+                name,
+                KeyName::PageUp | KeyName::PageDown | KeyName::Home | KeyName::End
+            )
+            || matches!(
+                ctl.role,
+                Role::Edit(_) | Role::Combo { .. } | Role::List | Role::Item(_)
+            )
+        {
+            return false;
+        }
+        let v = &mut self.view;
+        let (pane, content, height) = if self.model.page == Page::Programs
+            && ctl
+                .scroll_targets
+                .iter()
+                .flatten()
+                .any(|target| target.pane == Pane::Details)
+        {
+            (Pane::Details, v.details_content, v.details_area.h)
+        } else if self.model.page == Page::Pipeline
+            && matches!(
+                self.model.flow.leftovers.phase(),
+                LeftoversPhase::Result | LeftoversPhase::Undone
+            )
+            && matches!(
+                ctl.id.0,
+                "ReceiptBody" | "OpenHistory" | "UndoAllButton" | "RetryHeldButton" | "DoneButton"
+            )
+        {
+            (Pane::Page, v.page_content, v.page_area.h)
+        } else {
+            return false;
+        };
+        if height <= 0.0 || content <= height {
+            return false;
+        }
+        if pane == Pane::Details {
+            v.details_paging_focus = Some(ctl.id);
+        }
+        let scroll = pane_scroll(v, pane);
+        let page = (height - 24.0).max(24.0);
+        let to = match name {
+            KeyName::PageUp => scroll.target() - page,
+            KeyName::PageDown => scroll.target() + page,
+            KeyName::Home => 0.0,
+            _ => content,
+        };
+        scroll.jump_to(to, content, height);
+        true
     }
 
     fn confirm_scroll_key(&mut self, name: &KeyName) -> bool {
@@ -3330,6 +3400,11 @@ impl PurgeApp {
             Role::Tab(on) => a11y::tab(label, &author, r, *on, 0),
             Role::Expander(open) => a11y::expander(label, &author, r, *open),
             Role::Text | Role::List => a11y::text(label, &author, r),
+            Role::ScrollRegion => {
+                let mut node = a11y::text(label, &author, r);
+                node.set_role(accesskit::Role::Group);
+                node
+            }
             Role::Edit(value) => {
                 let mut node = a11y::text_input(label, &author, r, value, false);
                 if c.id == screens::assist::KEY {
@@ -4943,6 +5018,11 @@ impl App for PurgeApp {
         }
         if self.script.is_some() && self.view.title_search.widget.is_open() {
             self.search_frame_check = Some(crate::script_steps::search_frame(self, p));
+        }
+        if self.script.is_some() {
+            self.details_wrap_check = crate::script_steps::layout::details_frame(self, p);
+            self.assistant_layout_check =
+                crate::script_steps::layout::assistant_frame(&self.note, cx, p, self.pal, look);
         }
         // The pointer was not followed over the page while it came in (`blocked`): what is
         // under it now is hot.

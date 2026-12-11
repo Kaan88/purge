@@ -20,6 +20,7 @@ use crate::script::{CTRL, NONE, SHIFT, Step};
 use crate::ui::{BUTTON_H, Id, Role, id};
 
 mod field_input;
+pub(crate) mod layout;
 mod program_identity;
 mod scroll_review;
 mod scroll_state;
@@ -4839,6 +4840,7 @@ pub fn steps() -> Vec<Step> {
     s.extend(prefs_notice_steps());
     s.extend(assist_service_conflict_steps());
     s.extend(program_identity::steps());
+    s.extend(layout::steps());
     scroll_state::add_steps(&mut s);
     scroll_review::add_steps(&mut s);
     s
@@ -5440,6 +5442,7 @@ fn ltext_keep_none() -> &'static str {
 
 /// The flow of the standard look: the run and then the review of its leftovers on one page.
 fn flow_steps() -> Vec<Step> {
+    let [undo_history, undo_return] = layout::undo_history_steps();
     vec![
         Step {
             name: "flow-select",
@@ -5607,6 +5610,13 @@ fn flow_steps() -> Vec<Step> {
             settle: 5000,
             early: true,
         },
+        layout::receipt_step(),
+        layout::receipt_paging_step(),
+        layout::receipt_end_step(),
+        layout::undo_step("layout-undo-final-pins-actions"),
+        layout::undo_end_step("layout-undo-final-end", false),
+        undo_history,
+        undo_return,
         Step {
             name: "flow-done",
             act: |app, cx| {
@@ -13925,6 +13935,8 @@ fn uninstall_step4_steps() -> Vec<Step> {
             settle: 500,
             early: false,
         },
+        layout::undo_step("layout-undo-queued-pins-actions"),
+        layout::undo_end_step("layout-undo-queued-end", true),
         Step {
             name: "u4-next-done-goes-on",
             act: |app, cx| {
