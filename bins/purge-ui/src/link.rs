@@ -4,8 +4,7 @@
 //!
 //! Everything here runs on the window's thread. The clients deliver their events from their own
 //! threads into a channel; the [`Sink`]'s wake sends the host one message, and the window then
-//! calls [`Link::pump`], which empties the channel and sends what the models asked for until both
-//! are quiet.
+//! calls [`Link::pump`], which applies queued events in order and sends what the models asked for.
 //!
 //! **The seam for the other pages (UI-PAGES).** A page's model gets its engine calls the way the
 //! Programs page does: a request enum drained in [`Link::pump`], each call kept in `pending` with
@@ -17,6 +16,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
@@ -340,8 +340,16 @@ struct IconLoad {
     settled: HashSet<ProgramId>,
 }
 
+// Upper bound across the whole pump. Publishing one coalesced display sync ends event
+// delivery for the turn, even if the budget has room for more events.
+const EVENTS_PER_PUMP: usize = 32;
+const PUMP_ROUNDS: usize = 32;
+
 pub struct Link {
     rx: Receiver<ClientEvent>,
+    next_event: Option<ClientEvent>,
+    wake: purge_client::Wake,
+    wake_pending: Arc<AtomicBool>,
     sink: Sink,
     engine: Option<Arc<dyn Engine>>,
     /// Where the data comes from: `Starting` until the startup has answered. Only `Sample` (an
@@ -371,14 +379,21 @@ impl Link {
         let (tx, rx) = channel();
         // The host's proxy may not be shareable across threads: one at a time is enough.
         let wake = Mutex::new(wake);
+        let wake_pending = Arc::new(AtomicBool::new(false));
+        let pending = wake_pending.clone();
         let wake: purge_client::Wake = Arc::new(move || {
-            if let Ok(w) = wake.lock() {
+            if !pending.swap(true, Ordering::AcqRel)
+                && let Ok(w) = wake.lock()
+            {
                 w();
             }
         });
         let sink = Sink::new(tx, wake.clone());
         Link {
             rx,
+            next_event: None,
+            wake: wake.clone(),
+            wake_pending,
             sink,
             engine: None,
             mode: Mode::Starting,
@@ -417,15 +432,57 @@ impl Link {
             .start(self.sink.clone());
     }
 
-    /// Empties the channel into the models and sends what they asked for, until both are quiet.
+    pub(crate) fn worker_wake(&self) -> purge_client::Wake {
+        self.wake.clone()
+    }
+
+    /// Acknowledge the posted message before draining. An input-driven pump leaves the
+    /// outstanding post in place so it cannot queue a second one.
+    pub(crate) fn acknowledge_wake(&self) {
+        // A send publishes its event before requesting a wake. Clearing before reading
+        // the queue covers earlier sends and lets any later sender request another turn.
+        self.wake_pending.swap(false, Ordering::AcqRel);
+    }
+
+    /// Delivers a bounded slice of the event queue and sends what the models asked for.
     /// True when anything changed (the window draws again).
     pub fn pump(&mut self, model: &mut Model) -> bool {
         let mut changed = false;
-        for _ in 0..10_000 {
+        let mut events_left = EVENTS_PER_PUMP;
+        let mut yield_events = false;
+        for _ in 0..PUMP_ROUNDS {
             let mut busy = false;
-            while let Ok(event) = self.rx.try_recv() {
-                self.on_event(model, event);
+            let mut sync_display = false;
+            while events_left > 0 && !yield_events {
+                let Some(event) = self.next_event.take().or_else(|| self.rx.try_recv().ok()) else {
+                    break;
+                };
+                let display_only = self.is_program_display_event(&event);
+                if sync_display && !display_only {
+                    // The next handler may read the Programs projection. Leave it at the head
+                    // of the queue and publish this turn's display work first.
+                    self.next_event = Some(event);
+                    break;
+                }
+                let may_reorder = matches!(
+                    &event,
+                    ClientEvent::ProgramsPatched(_) | ClientEvent::Reply { .. }
+                );
+                self.on_event(model, event, &mut sync_display);
+                events_left -= 1;
                 busy = true;
+                if sync_display
+                    && may_reorder
+                    && model.programs.page.shown() != model.programs.view.shown
+                {
+                    // Commit each row-order change so intermediate visibility changes keep
+                    // their existing cursor and Shift-anchor remapping semantics.
+                    break;
+                }
+            }
+            if sync_display {
+                model.programs.sync();
+                yield_events = true;
             }
             let requests = std::mem::take(&mut model.programs.out);
             for r in requests {
@@ -437,24 +494,49 @@ impl Link {
             busy |= self.pages_pump(model);
             busy |= self.assist_pump(model);
             if !busy {
-                break;
+                if yield_events || events_left == 0 {
+                    // Look ahead without delivering. Producers still wake the window when
+                    // they enqueue anything after this check.
+                    if self.next_event.is_none() {
+                        self.next_event = self.rx.try_recv().ok();
+                    }
+                    if self.next_event.is_some() {
+                        (self.wake)();
+                    }
+                }
+                return changed;
             }
             changed = true;
         }
+        (self.wake)();
         changed
     }
 
     // ---- events ------------------------------------------------------------------------------
 
-    fn on_event(&mut self, model: &mut Model, event: ClientEvent) {
+    fn is_program_display_event(&self, event: &ClientEvent) -> bool {
+        match event {
+            ClientEvent::Sizes { .. }
+            | ClientEvent::Icons { .. }
+            | ClientEvent::ProgramsPatched(_) => true,
+            ClientEvent::Reply { call, .. } => matches!(
+                self.pending.get(call),
+                Some(Pending::Sizes(_) | Pending::Icons(_))
+            ),
+            _ => false,
+        }
+    }
+
+    fn on_event(&mut self, model: &mut Model, event: ClientEvent, sync_display: &mut bool) {
         let pr = &mut model.programs;
         match event {
             ClientEvent::Startup(s) => self.on_startup(model, *s),
-            ClientEvent::Reply { call, result } => self.on_reply(model, call, result),
+            ClientEvent::Reply { call, result } => self.on_reply(model, call, result, sync_display),
             ClientEvent::Sizes { call, sizes } => {
                 if let Some(Pending::Sizes(generation)) = self.pending.get(&call) {
                     let r = pr.page.on_sizes(*generation, &sizes);
-                    pr.take(r);
+                    pr.out.extend(r);
+                    *sync_display = true;
                 }
             }
             ClientEvent::Icons { call, icons } => {
@@ -476,7 +558,7 @@ impl Link {
                             },
                         );
                     }
-                    pr.sync();
+                    *sync_display = true;
                 }
             }
             ClientEvent::Progress { call, progress } => {
@@ -496,7 +578,8 @@ impl Link {
             }
             ClientEvent::ProgramsPatched(patches) => {
                 let r = pr.page.on_late_patches(&patches);
-                pr.take(r);
+                pr.out.extend(r);
+                *sync_display = true;
             }
             ClientEvent::EngineClosed { reason } => {
                 pr.page
@@ -582,7 +665,13 @@ impl Link {
         }
     }
 
-    fn on_reply(&mut self, model: &mut Model, call: CallId, result: Result<Answer, ClientError>) {
+    fn on_reply(
+        &mut self,
+        model: &mut Model,
+        call: CallId,
+        result: Result<Answer, ClientError>,
+        sync_display: &mut bool,
+    ) {
         let Some(result) = self.assist_reply(model, call, result) else {
             return;
         };
@@ -610,6 +699,7 @@ impl Link {
             return;
         }
         let pr = &mut model.programs;
+        let display_only = matches!(what, Pending::Sizes(_) | Pending::Icons(_));
         let r = match (what, result) {
             (Pending::List, Ok(Answer::Programs(l))) => pr
                 .page
@@ -655,7 +745,12 @@ impl Link {
             (Pending::CheckScan, r) => pr.page.on_check_scan(Err(failure(r))),
             (Pending::Flow(_) | Pending::KbList, _) => vec![],
         };
-        pr.take(r);
+        if display_only {
+            pr.out.extend(r);
+            *sync_display = true;
+        } else {
+            pr.take(r);
+        }
     }
 
     // ---- requests ----------------------------------------------------------------------------
@@ -973,8 +1068,270 @@ fn open_url(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::tests::sample_programs;
+    use crate::model::tests::{numbered_programs, sample_programs};
     use crate::prefs::Prefs;
+    use purge_rpc::methods::{ProgramPatch, ProgramSize};
+    use std::sync::atomic::AtomicUsize;
+
+    fn waking_link() -> (Link, Arc<AtomicUsize>) {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let count = wakes.clone();
+        let link = Link::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        (link, wakes)
+    }
+
+    #[test]
+    fn unchanged_input_and_worker_wakes_skip_selection_reconciliation() {
+        use crate::model::tests::numbered_programs;
+
+        for count in [300, 2_000] {
+            for tick_count in [3, count] {
+                let mut programs = numbered_programs(count);
+                programs.with_sel(|s| s.select_all(tick_count));
+                let mut model = Model::new(Prefs::default(), programs, false);
+                let mut link = Link::new(|| {});
+                let before = model.programs.sel_reconciliations;
+                assert_eq!(before, 1);
+                for _ in 0..4 {
+                    // The unchanged pointer-move and worker-wake paths share this
+                    // pre-pump reconciliation entry point.
+                    model.programs.commit_sel();
+                    assert!(!link.pump(&mut model));
+                    link.sink.send(ClientEvent::ProgramsPatched(vec![]));
+                    model.programs.commit_sel();
+                    assert!(link.pump(&mut model));
+                }
+                assert_eq!(model.programs.sel_reconciliations, before);
+                assert_eq!(model.programs.page.ticked().len(), tick_count);
+            }
+        }
+    }
+
+    #[test]
+    fn program_batch_burst_yields_and_syncs_once_per_turn_in_order() {
+        let (mut link, wakes) = waking_link();
+        let batch_count = EVENTS_PER_PUMP * 2 + 2;
+        let mut model = Model::new(Prefs::default(), numbered_programs(batch_count + 1), false);
+        let ids = model.programs.view.shown.clone();
+        let sizes = CallId(1);
+        let icons = CallId(2);
+        link.pending.insert(sizes, Pending::Sizes(0));
+        link.pending.insert(icons, Pending::Icons(0));
+
+        link.sink.send(ClientEvent::Icons {
+            call: icons,
+            icons: vec![purge_client::ProgramIcon {
+                program_id: ids[0].clone(),
+                px: 1,
+                bgra: Some(vec![1, 2, 3, 255]),
+            }],
+        });
+        link.sink
+            .send(ClientEvent::ProgramsPatched(vec![ProgramPatch {
+                program_id: ids[0].clone(),
+                installer: None,
+                product_code: Some("patched".into()),
+                bundle: None,
+                appx: None,
+                system_component: None,
+                unnamed: None,
+                parent_key: None,
+            }]));
+        for i in 0..batch_count {
+            // Each consecutive pair writes the same row. Its final value proves the
+            // later batch ran last, and its neighbor proves both batches were delivered.
+            link.sink.send(ClientEvent::Sizes {
+                call: sizes,
+                sizes: ids[i..=i + 1]
+                    .iter()
+                    .map(|id| ProgramSize {
+                        program_id: id.clone(),
+                        bytes: Some((i + 1) as u64),
+                    })
+                    .collect(),
+            });
+        }
+        link.sink.send(ClientEvent::Reply {
+            call: sizes,
+            result: Ok(Answer::Done),
+        });
+        wakes.store(0, Ordering::Relaxed);
+
+        let total = batch_count + 3;
+        let mut consumed = 0;
+        while consumed < total {
+            let syncs = model.programs.sync_count;
+            let previous_wakes = wakes.load(Ordering::Relaxed);
+            link.acknowledge_wake();
+            assert!(link.pump(&mut model));
+            if consumed == 0 {
+                let row = model.programs.page.row(&ids[0]).unwrap();
+                assert_eq!(row.entry().entry.product_code.as_deref(), Some("patched"));
+            }
+            consumed = (consumed + EVENTS_PER_PUMP).min(total);
+            let delivered_batches = consumed.saturating_sub(2).min(batch_count);
+            assert_eq!(
+                link.pending.contains_key(&sizes),
+                consumed < total,
+                "the terminal reply must stay queued until its budgeted turn"
+            );
+            assert_eq!(model.programs.sync_count - syncs, 1);
+            assert_eq!(
+                wakes.load(Ordering::Relaxed) - previous_wakes,
+                usize::from(consumed < total)
+            );
+            for (i, id) in ids.iter().enumerate() {
+                let expected =
+                    (i <= delivered_batches).then_some((i + 1).min(delivered_batches) as i64);
+                assert_eq!(model.programs.page.row(id).unwrap().size_bytes(), expected);
+            }
+        }
+        assert!(model.programs.all[0].icon.is_some());
+        assert!(!link.pump(&mut model));
+    }
+
+    #[test]
+    fn non_display_reply_waits_between_size_batches_until_the_display_sync() {
+        let (mut link, wakes) = waking_link();
+        let mut model = Model::new(Prefs::default(), numbered_programs(1), false);
+        let id = model.programs.view.shown[0].clone();
+        let sizes = CallId(1);
+        let details = CallId(2);
+        link.pending.insert(sizes, Pending::Sizes(0));
+        link.pending.insert(details, Pending::Details(id.clone()));
+        let size_event = |bytes| ClientEvent::Sizes {
+            call: sizes,
+            sizes: vec![ProgramSize {
+                program_id: id.clone(),
+                bytes: Some(bytes),
+            }],
+        };
+        link.sink.send(size_event(10));
+        link.sink.send(ClientEvent::Reply {
+            call: details,
+            result: Ok(Answer::Program(None)),
+        });
+        link.sink.send(size_event(20));
+
+        let syncs = model.programs.sync_count;
+        link.acknowledge_wake();
+        assert!(link.pump(&mut model));
+        assert_eq!(model.programs.sync_count, syncs + 1);
+        assert!(link.pending.contains_key(&details));
+        assert!(
+            matches!(link.next_event, Some(ClientEvent::Reply { call, .. }) if call == details)
+        );
+        assert_eq!(model.programs.page.row(&id).unwrap().size_bytes(), Some(10));
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+
+        link.acknowledge_wake();
+        assert!(link.pump(&mut model));
+        assert!(!link.pending.contains_key(&details));
+        assert_eq!(model.programs.page.row(&id).unwrap().size_bytes(), Some(20));
+        assert!(!link.pump(&mut model));
+    }
+
+    #[test]
+    fn patch_that_hides_the_cursor_publishes_the_intermediate_row_order() {
+        use mdshared_ui::keys::Mods;
+
+        let (mut link, wakes) = waking_link();
+        let mut programs = numbered_programs(2);
+        let hidden = programs.view.shown[0].clone();
+        let survivor = programs.view.shown[1].clone();
+        programs.with_sel(|s| s.select_only(1));
+        programs.with_sel(|s| {
+            s.click(
+                0,
+                Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            );
+        });
+        let mut model = Model::new(Prefs::default(), programs, false);
+        for component in [true, false] {
+            link.sink
+                .send(ClientEvent::ProgramsPatched(vec![ProgramPatch {
+                    program_id: hidden.clone(),
+                    installer: None,
+                    product_code: None,
+                    bundle: None,
+                    appx: None,
+                    system_component: Some(component),
+                    unnamed: None,
+                    parent_key: None,
+                }]));
+        }
+
+        link.acknowledge_wake();
+        assert!(link.pump(&mut model));
+        assert_eq!(
+            model.programs.view.shown.as_slice(),
+            std::slice::from_ref(&survivor)
+        );
+        assert_eq!(model.programs.sel().cursor(), Some(0));
+        assert_eq!(model.programs.sel().anchor(), None);
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+
+        link.acknowledge_wake();
+        assert!(link.pump(&mut model));
+        assert_eq!(model.programs.view.shown, [hidden, survivor]);
+        assert_eq!(model.programs.sel().cursor(), Some(1));
+        assert_eq!(model.programs.sel().anchor(), None);
+    }
+
+    #[test]
+    fn pump_round_cap_wakes_for_remaining_model_requests() {
+        use purge_ui_model::programs::page::FORECAST_BATCH;
+
+        let (mut link, wakes) = waking_link();
+        let mut programs = numbered_programs((PUMP_ROUNDS + 1) * FORECAST_BATCH);
+        let requests = programs.page.on_first_frame();
+        programs.take(requests);
+        let mut model = Model::new(Prefs::default(), programs, false);
+
+        // Forecast requests are answered synchronously and produce the next request.
+        // No client events or producer wakes are needed to reach the round cap.
+        assert!(link.pump(&mut model));
+        assert!(matches!(
+            model.programs.out.as_slice(),
+            [ProgramsRequest::Forecasts { .. }]
+        ));
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        link.acknowledge_wake();
+        assert!(link.pump(&mut model));
+        assert!(model.programs.out.is_empty());
+        assert!(!link.pump(&mut model));
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn producer_wakes_coalesce_until_the_post_is_acknowledged() {
+        let (mut link, wakes) = waking_link();
+        let mut model = Model::new(Prefs::default(), numbered_programs(1), false);
+        let send = || ClientEvent::Sizes {
+            call: CallId(1),
+            sizes: vec![],
+        };
+        for _ in 0..8 {
+            link.sink.send(send());
+        }
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        // An incidental pump can drain events, but its work does not consume the post.
+        assert!(link.pump(&mut model));
+        link.sink.send(send());
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+
+        link.acknowledge_wake();
+        link.sink.send(send());
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        assert!(link.pump(&mut model));
+        assert!(!link.pump(&mut model));
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    }
 
     #[test]
     fn a_client_error_keeps_its_kind_and_whether_it_was_sent() {

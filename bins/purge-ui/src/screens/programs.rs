@@ -754,7 +754,7 @@ fn program_list(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, fit: Fit) {
     for i in v.list.visible() {
         let row = Rect::new(x, y + i as f32 * ROW_H, w, ROW_H);
         program_row(ui, m, v, row, i);
-        if list_ring && pr.sel.cursor() == Some(i) {
+        if list_ring && pr.sel().cursor() == Some(i) {
             draw_ring(ui.p, &pal, row.inset(1.0), 5.0);
         }
     }
@@ -804,7 +804,7 @@ fn list_header(ui: &mut Ui, m: &Model, v: &View, header: Rect) {
     let cell = |k: usize| v.table.cell(header, k);
     // The tri-state tick of the rows the list shows.
     let shown = pr.rows.len();
-    let on = pr.sel.len().min(shown);
+    let on = pr.sel().len().min(shown);
     let state = tick_state(on, shown);
     let c0 = cell(0);
     let checked = match state {
@@ -1105,7 +1105,7 @@ fn program_row(ui: &mut Ui, m: &Model, v: &View, row: Rect, i: usize) {
         return;
     };
     let g = &pr.all[at];
-    let ticked = pr.sel.contains(i);
+    let ticked = pr.sel().contains(i);
     let inspected = pr.current() == Some(at);
     let hot = v.list.hot == Some(i) && !v.list.bar_held;
     if inspected {

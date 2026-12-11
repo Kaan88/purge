@@ -336,7 +336,13 @@ pub struct Programs {
     /// The shown rows, in order: indices into `all`.
     pub rows: Vec<usize>,
     /// The selection, in row numbers of `rows`.
-    pub sel: Selection,
+    sel: Selection,
+    /// The cursor before the first pending selection write. The outer option marks pending work.
+    sel_before_cursor: Option<Option<ProgramId>>,
+    #[cfg(test)]
+    pub(crate) sel_reconciliations: usize,
+    #[cfg(test)]
+    pub(crate) sync_count: usize,
     pub tab: Tab,
     pub query: String,
     pub sort: SortKey,
@@ -372,6 +378,11 @@ impl Programs {
             all: Vec::new(),
             rows: Vec::new(),
             sel: Selection::new(),
+            sel_before_cursor: None,
+            #[cfg(test)]
+            sel_reconciliations: 0,
+            #[cfg(test)]
+            sync_count: 0,
             tab: Tab::Apps,
             query: String::new(),
             sort: SortKey::Name,
@@ -397,6 +408,10 @@ impl Programs {
     /// Copies the model's view into what the screens read, preserving the cursor and Shift
     /// anchor by program identity when the shown rows change.
     pub fn sync(&mut self) {
+        #[cfg(test)]
+        {
+            self.sync_count += 1;
+        }
         self.view = self.page.view();
         let icons = &self.icons;
         let gone = &self.gone;
@@ -505,28 +520,30 @@ impl Programs {
     /// after each event; every change of the model calls it first. Ticked rows that are not
     /// shown stay ticked ("1 not shown").
     pub fn commit_sel(&mut self) {
-        let after: Vec<ProgramId> = self
+        let Some(before_cursor) = self.sel_before_cursor.take() else {
+            return;
+        };
+        #[cfg(test)]
+        {
+            self.sel_reconciliations += 1;
+        }
+        let after: HashSet<usize> = self.sel.iter().filter(|r| *r < self.rows.len()).collect();
+        let ticked = self.page.ticked();
+        let mut added: Vec<ProgramId> = self
             .sel
             .iter()
             .filter_map(|r| self.rows.get(r))
-            .map(|i| self.all[*i].id.clone())
-            .collect();
-        let ticked = self.page.ticked();
-        let before: Vec<ProgramId> = self
-            .rows
-            .iter()
             .map(|i| &self.all[*i].id)
-            .filter(|id| ticked.contains(*id))
-            .cloned()
-            .collect();
-        let mut added: Vec<ProgramId> = after
-            .iter()
             .filter(|id| !ticked.contains(*id))
             .cloned()
             .collect();
-        let removed: Vec<ProgramId> = before
+        let removed: Vec<ProgramId> = self
+            .rows
             .iter()
-            .filter(|id| !after.contains(id))
+            .enumerate()
+            .filter(|(r, _)| !after.contains(r))
+            .map(|(_, i)| &self.all[*i].id)
+            .filter(|id| ticked.contains(*id))
             .cloned()
             .collect();
         let cursor = self.cursor_id();
@@ -536,11 +553,12 @@ impl Programs {
             let c = added.remove(at);
             added.push(c);
         }
-        // The cursor moved onto a row that was already ticked (a click on one of several
-        // selected): the details pane goes with it.
+        // Follow an actual cursor move onto the only shown tick. A write that leaves the
+        // cursor in place must keep a program explicitly inspected outside the filter.
         let moved = added.is_empty()
             && removed.is_empty()
-            && cursor.as_ref().is_some_and(|c| after.contains(c))
+            && cursor != before_cursor
+            && self.sel.cursor().is_some_and(|r| after.contains(&r))
             && cursor.as_ref() != self.page.current()
             && after.len() == 1;
         if moved && let Some(c) = cursor {
@@ -552,10 +570,22 @@ impl Programs {
         }
     }
 
+    pub fn sel(&self) -> &Selection {
+        &self.sel
+    }
+
+    /// Marks user changes for reconciliation against the program IDs in the current list.
+    pub fn sel_mut(&mut self) -> &mut Selection {
+        if self.sel_before_cursor.is_none() {
+            self.sel_before_cursor = Some(self.cursor_id());
+        }
+        &mut self.sel
+    }
+
     /// Changes the selection by the toolkit's rules and tells the model.
     pub fn with_sel<R>(&mut self, f: impl FnOnce(&mut Selection) -> R) -> R {
         self.commit_sel();
-        let out = f(&mut self.sel);
+        let out = f(self.sel_mut());
         self.commit_sel();
         out
     }
@@ -1259,6 +1289,90 @@ pub mod tests {
 
     fn sample_model() -> Model {
         Model::new(Prefs::default(), sample_programs(), true)
+    }
+
+    pub(crate) fn numbered_programs(count: usize) -> Programs {
+        use purge_model::{InstallScope, View};
+        use purge_rpc::methods::ProgramRow;
+
+        let entries = (0..count)
+            .map(|i| {
+                let name = if i == 0 {
+                    "Hidden program".to_owned()
+                } else {
+                    format!("Visible program {i:04}")
+                };
+                ProgramEntry::from_row(&ProgramRow {
+                    program_id: ProgramId::machine(View::K64, &name).unwrap(),
+                    name,
+                    publisher: None,
+                    version: None,
+                    scope: InstallScope::Machine,
+                    size_bytes: None,
+                    install_time: None,
+                })
+            })
+            .collect();
+        let mut programs = Programs::new(clock(), |_| false);
+        let requests = programs.page.on_list(Ok(entries));
+        programs.take(requests);
+        assert_eq!(programs.rows.len(), count);
+        programs
+    }
+
+    #[test]
+    fn writing_selection_without_moving_the_cursor_keeps_a_hidden_inspection() {
+        let mut programs = numbered_programs(3);
+        let hidden = programs.view.shown[0].clone();
+        programs.set_query("Visible");
+        let ticked = programs.view.shown[0].clone();
+        programs.with_sel(|s| s.select_only(0));
+        programs.inspect(&hidden);
+        assert_eq!(programs.page.current(), Some(&hidden));
+        assert_eq!(programs.sel().cursor(), Some(0));
+
+        programs.with_sel(|s| s.set_cursor(0));
+        assert_eq!(programs.page.current(), Some(&hidden));
+        assert_eq!(programs.page.ticked(), &HashSet::from([ticked.clone()]));
+
+        programs.with_sel(|s| s.set_cursor(1));
+        assert_eq!(programs.page.current(), Some(&hidden));
+        programs.with_sel(|s| s.set_cursor(0));
+        assert_eq!(programs.page.current(), Some(&ticked));
+    }
+
+    #[test]
+    fn bulk_selection_preserves_hidden_ticks_and_cursor_order() {
+        for count in [300, 2_000] {
+            let mut programs = numbered_programs(count + 1);
+            let hidden = programs.view.shown[0].clone();
+            programs.with_sel(|s| s.toggle(0));
+            programs.set_query("Visible");
+            let ids = programs.view.shown.clone();
+            assert_eq!(ids.len(), count);
+            let cursor = count / 2;
+            programs.with_sel(|s| s.toggle(count - 1));
+            programs.with_sel(|s| {
+                s.set_cursor(cursor);
+                s.select_all(count);
+            });
+            let mut order = vec![ids[count - 1].clone()];
+            order.extend(
+                ids[..count - 1]
+                    .iter()
+                    .filter(|id| **id != ids[cursor])
+                    .cloned(),
+            );
+            order.push(ids[cursor].clone());
+            assert_eq!(programs.view.selected, order);
+            assert_eq!(programs.sel().cursor(), Some(cursor));
+            assert_eq!(programs.page.current(), Some(&ids[cursor]));
+            assert_eq!(programs.page.ticked().len(), count + 1);
+            programs.with_sel(Selection::clear);
+            assert_eq!(programs.page.ticked(), &HashSet::from([hidden.clone()]));
+            programs.set_query("");
+            assert_eq!(programs.view.selected, [hidden]);
+        }
     }
 
     #[test]

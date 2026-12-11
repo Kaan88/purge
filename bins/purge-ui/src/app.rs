@@ -1334,13 +1334,13 @@ impl PurgeApp {
             self.take_picked_folder();
             return;
         }
-        let proxy = cx.proxy();
+        let wake = self.worker_wake(cx);
         let slot = self.picked_folder.clone();
         let started = platform::pick_folder_async(None, move |picked| {
             if let Ok(mut s) = slot.lock() {
                 *s = Some(picked);
             }
-            proxy.send(());
+            wake();
         });
         if !started {
             self.toast(cx, "A folder dialog is open already.");
@@ -2215,7 +2215,7 @@ impl PurgeApp {
             // A press under the last row clears; one on the group above the rows ("Needs
             // attention", the list's label) changes nothing.
             None if !mods.ctrl && !mods.shift && y > l.area.y + l.lead - l.offset => {
-                self.model.programs.sel.clear()
+                self.model.programs.sel_mut().clear()
             }
             None => {}
         }
@@ -2471,8 +2471,9 @@ impl PurgeApp {
                         self.view.search.clear();
                         self.model.programs.set_query("");
                     }
-                } else if self.model.page == Page::Programs && !self.model.programs.sel.is_empty() {
-                    self.model.programs.sel.clear();
+                } else if self.model.page == Page::Programs && !self.model.programs.sel().is_empty()
+                {
+                    self.model.programs.sel_mut().clear();
                 } else if matches!(self.model.page, Page::History | Page::Quarantine)
                     && self
                         .ctl(id("DeleteNowFlyout"))
@@ -2567,10 +2568,10 @@ impl PurgeApp {
             Role::Edit(_) if c.id == SEARCH && matches!(name, KeyName::Down | KeyName::Enter) => {
                 // Down the list from the search field.
                 self.focus.focus(LIST);
-                if self.model.programs.sel.cursor().is_none()
+                if self.model.programs.sel().cursor().is_none()
                     && !self.model.programs.rows.is_empty()
                 {
-                    self.model.programs.sel.select_only(0);
+                    self.model.programs.sel_mut().select_only(0);
                 }
             }
             Role::Edit(_) => {}
@@ -2880,7 +2881,7 @@ impl PurgeApp {
             } else {
                 // The arrows inspect the row they reach and change no tick (DESIGN_1_0
                 // "Programs and scan intake"); Space ticks it.
-                let to = rows.nav(pr.sel.cursor(), nav);
+                let to = rows.nav(pr.sel().cursor(), nav);
                 if let Some(to) = to {
                     pr.inspect_row(to);
                 }
@@ -2893,11 +2894,14 @@ impl PurgeApp {
         }
         match name {
             KeyName::Space => {
-                if let Some(c) = pr.sel.cursor() {
-                    pr.sel.toggle(c);
+                if let Some(c) = pr.sel().cursor() {
+                    pr.sel_mut().toggle(c);
                 }
             }
-            KeyName::Char('a') if mods.ctrl => pr.sel.select_all(pr.rows.len()),
+            KeyName::Char('a') if mods.ctrl => {
+                let count = pr.rows.len();
+                pr.sel_mut().select_all(count);
+            }
             KeyName::Enter | KeyName::Delete if !mods.ctrl && !mods.alt => self.ask_uninstall(cx),
             KeyName::Char(_) if !mods.ctrl && !mods.alt => {
                 // Typing a name goes to the first program that starts with it.
@@ -2911,7 +2915,7 @@ impl PurgeApp {
                 let shown = &pr.rows;
                 let to = self
                     .type_ahead
-                    .key(ch, cx.now(), shown.len(), pr.sel.cursor(), |i| {
+                    .key(ch, cx.now(), shown.len(), pr.sel().cursor(), |i| {
                         all[shown[i]].name.as_str()
                     });
                 if let Some(to) = to {
@@ -3207,6 +3211,22 @@ impl PurgeApp {
         }
     }
 
+    /// All worker messages share the same outstanding post. The window installs the link
+    /// at startup, before any input that can start these workers.
+    fn worker_wake(&self, cx: &Cx<'_, ()>) -> purge_client::Wake {
+        self.link.as_ref().map_or_else(
+            || {
+                let proxy = std::sync::Mutex::new(cx.proxy());
+                std::sync::Arc::new(move || {
+                    if let Ok(proxy) = proxy.lock() {
+                        proxy.send(());
+                    }
+                }) as purge_client::Wake
+            },
+            Link::worker_wake,
+        )
+    }
+
     /// Hands what the selection did to the Programs model, then routes the engine's events and
     /// the models' requests (`link`). Called after each event and each wake of a client.
     pub fn pump(&mut self, cx: &mut Cx<'_, ()>) {
@@ -3349,10 +3369,10 @@ impl PurgeApp {
         // learns of it: a late patch, its kind). Every row is in the tree, the ones scrolled out
         // of view too, so all of them count; the hash is made when they change (`sync`), not here.
         pr.tree_sig.hash(&mut h);
-        for r in pr.sel.ranges() {
+        for r in pr.sel().ranges() {
             (r.start, r.end).hash(&mut h);
         }
-        pr.sel.cursor().hash(&mut h);
+        pr.sel().cursor().hash(&mut h);
         self.view.list.offset.to_bits().hash(&mut h);
         if self.model.page == Page::History
             && let Some(layout) = self.view.hist.layout
@@ -3546,7 +3566,7 @@ impl PurgeApp {
                         key: nodes.key(&g.id),
                         label: g.accessible.clone(),
                         author: String::new(),
-                        selected: pr.sel.contains(i),
+                        selected: pr.sel().contains(i),
                     }
                 });
                 // Each row holds its two lines as one text, as the WinUI row's TextBlocks read
@@ -3573,7 +3593,7 @@ impl PurgeApp {
                         &format!("Select {}", g.name),
                         "",
                         r,
-                        Some(pr.sel.contains(i)),
+                        Some(pr.sel().contains(i)),
                         false,
                     );
                     if overlay {
@@ -3589,7 +3609,7 @@ impl PurgeApp {
                     n.set_hidden();
                 }
                 if focused == Some(LIST) {
-                    focus = match pr.sel.cursor().and_then(|r| pr.rows.get(r)) {
+                    focus = match pr.sel().cursor().and_then(|r| pr.rows.get(r)) {
                         Some(&at) => a11y::item_id(list, nodes.key(&pr.all[at].id)),
                         None => list,
                     };
@@ -4245,8 +4265,8 @@ impl PurgeApp {
                 {
                     // Select: that row only; a click on a selected row keeps it selected. Not
                     // behind a dialog (UI_TODO 25).
-                    if !self.model.programs.sel.contains(row) {
-                        self.model.programs.sel.select_only(row);
+                    if !self.model.programs.sel().contains(row) {
+                        self.model.programs.sel_mut().select_only(row);
                     }
                     self.view.list.reveal(row);
                 }
@@ -4261,7 +4281,7 @@ impl PurgeApp {
                     row_of(self, node).or_else(|| self.program_row_for_node(node, true))
                 {
                     self.focus.focus(LIST);
-                    self.model.programs.sel.set_cursor(row);
+                    self.model.programs.sel_mut().set_cursor(row);
                 }
             }
             a11y::Request::ScrollIntoView(node) => {
@@ -4718,17 +4738,17 @@ impl App for PurgeApp {
 
     fn start(&mut self, cx: &mut Cx<'_, ()>) {
         markers::mark("window_ctor");
-        // The engine starts with the window: its events wake the loop with an empty message.
+        // All workers wake the loop through the link's coalesced empty message.
         let proxy = cx.proxy();
-        if let Some(worker) = &self.settings_worker {
-            let settings_proxy = proxy.clone();
-            worker.send(SettingsWork::Notify(Box::new(move || {
-                settings_proxy.send(());
-            })));
-        }
         let mut link = Link::new(move || {
             proxy.send(());
         });
+        if let Some(worker) = &self.settings_worker {
+            let wake = link.worker_wake();
+            worker.send(SettingsWork::Notify(Box::new(move || {
+                wake();
+            })));
+        }
         link.broker.consent = self.broker_consent;
         link.scripted = self.scripted;
         link.start(&self.source);
@@ -4742,6 +4762,9 @@ impl App for PurgeApp {
     }
 
     fn message(&mut self, cx: &mut Cx<'_, ()>, _: ()) {
+        if let Some(link) = &self.link {
+            link.acknowledge_wake();
+        }
         self.take_picked_folder();
         self.take_settings_results(cx);
         self.pump(cx);
