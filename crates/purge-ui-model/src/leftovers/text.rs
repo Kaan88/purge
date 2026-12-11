@@ -414,9 +414,13 @@ pub fn describe_delete_after(step: Option<&DeleteAfter>, other_changes: bool) ->
                 if n == 1 { "item" } else { "items" }
             )
         }
+        // `kept` counts every item not fully deleted, including one whose walk stopped part-way
+        // with some of its files already gone, so none of them is said to be untouched.
         DeleteAfterOutcome::Partial => format!(
-            "Finished deleting {n} {} for good. See History for each item's outcome; {k} were not deleted.",
-            if n == 1 { "item" } else { "items" }
+            "Finished deleting {n} {} for good. See History for each item's outcome; {} {} not fully deleted.",
+            if n == 1 { "item" } else { "items" },
+            crate::vault::text::items(k),
+            if k == 1 { "was" } else { "were" }
         ),
         DeleteAfterOutcome::Declined => format!(
             "Nothing was deleted: the delete prompt was cancelled. What was moved is in quarantine and {KEPT}."
@@ -425,9 +429,15 @@ pub fn describe_delete_after(step: Option<&DeleteAfter>, other_changes: bool) ->
             "Nothing was deleted: this cleanup left nothing in quarantine that can be deleted now."
                 .into()
         }
+        // The broker says Failed when no item was fully deleted; a walk that stopped part-way may
+        // still have removed some files.
+        DeleteAfterOutcome::Failed if n == 0 => {
+            "The delete did not complete, and no item was fully deleted. Some files may already be gone; see History for each item's outcome."
+                .into()
+        }
         DeleteAfterOutcome::Failed => format!(
-            "Finished deleting {n} {} for good. The delete did not complete. See History for each item's outcome.",
-            if n == 1 { "item" } else { "items" }
+            "The delete did not complete. {} deleted for good; files of the others may already be gone. See History for each item's outcome.",
+            crate::vault::text::items(n)
         ),
     }
 }

@@ -267,6 +267,50 @@ pub(super) fn service_menu_from_use(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> 
     want(
         app.focus.is_focused(button),
         "Escape from the service menu did not return to Use",
+    )?;
+
+    // The control for the reset case below: with the list painted as it is, Use starts the
+    // change (a save, or the consent prompt first). The save finishes before the next step.
+    app.press_key(cx, KeyName::Enter, NONE);
+    let a = &mut app.model.assist;
+    let started = a.saving || a.pending_settings.is_some();
+    if a.pending_settings.take().is_some() {
+        a.dialog = None;
+    }
+    want(started, "Use on the painted service started no change")
+}
+
+/// Use, like the menu, acts on the painted list: a reset that reused the ID since the paint is
+/// refused instead of selecting the new service.
+pub(super) fn service_use_after_reset(
+    app: &mut PurgeApp,
+    cx: &mut Cx<'_, ()>,
+) -> Result<(), String> {
+    use purge_ui_model::assist::AssistSettings;
+
+    let row = service_row(app).ok_or("no saved service")?;
+    let button = Id("AssistUseSaved", row.1);
+    reveal(app, cx, button);
+    want(app.focus.is_focused(button), "Use did not receive focus")?;
+    want(!app.model.assist.saving, "the earlier Use is still saving")?;
+    let original = app.model.assist.settings.clone();
+    let message = app.model.assist.message.clone();
+    let mut reset = AssistSettings::reset_at(original.revision().saturating_add(100));
+    let replacement = reset.add_custom("Replacement", "http://localhost:1234", "model");
+    want(
+        replacement.0 == row.1,
+        "the service reset did not reuse the saved ID",
+    )?;
+    app.model.assist.service_settings_changed(reset.clone());
+    app.press_key(cx, KeyName::Enter, NONE);
+    let a = &app.model.assist;
+    let refused =
+        !a.saving && a.pending_settings.is_none() && a.dialog.is_none() && a.settings == reset;
+    app.model.assist.service_settings_changed(original);
+    app.model.assist.message = message;
+    want(
+        refused,
+        "Use selected the replacement from a reset since the paint",
     )
 }
 

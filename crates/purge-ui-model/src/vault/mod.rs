@@ -659,7 +659,7 @@ impl VaultModel {
         match deleting {
             Deleting::Review => {
                 self.result_title = Some(if result.purged == 0 {
-                    text::NOTHING_DELETED.into()
+                    text::nothing_deleted(result.kept).into()
                 } else {
                     format!("{} deleted for good", text::items(result.purged))
                 });
@@ -672,7 +672,7 @@ impl VaultModel {
                 let files = result.purged - backups;
                 let name = &target.name;
                 self.result_title = Some(if result.purged == 0 {
-                    text::NOTHING_DELETED.into()
+                    text::nothing_deleted(result.kept).into()
                 } else if files == 0 {
                     format!("The registry backups of {name} were deleted for good")
                 } else {
@@ -710,7 +710,7 @@ impl VaultModel {
             Deleting::EmptyAll => {
                 let backups = result.purged_backups.min(result.purged);
                 self.result_title = Some(if result.purged == 0 {
-                    text::NOTHING_DELETED.into()
+                    text::nothing_deleted(result.kept).into()
                 } else {
                     format!("{} deleted for good", text::items(result.purged))
                 });

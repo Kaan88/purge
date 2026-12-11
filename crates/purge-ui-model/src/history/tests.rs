@@ -1060,3 +1060,32 @@ fn closing_the_page_ends_the_broker_it_started() {
     assert_eq!(model.close(), [HistoryCall::DropBroker]);
     assert!(!model.broker_is_live());
 }
+
+#[test]
+fn the_recovery_banner_promises_the_prompt_only_before_a_change() {
+    // The VM rig finds the banner by its first sentence.
+    assert_eq!(
+        text::RECOVERY_TEXT,
+        "Resume finishes what it started; Roll back puts back what it changed. \
+         Both ask in the Purge security prompt before changing anything on this PC."
+    );
+}
+
+/// A recovery that changes nothing on the PC runs without the security prompt: no line about
+/// recovering promises a prompt before it is known that something will change.
+#[test]
+fn recovery_lines_promise_the_prompt_only_before_a_change() {
+    assert_eq!(
+        text::CONFIRM_ROLLBACK,
+        "Rolling back. If anything on this PC would change, the Purge security prompt asks first."
+    );
+    assert_eq!(
+        text::CONFIRM_RESUME,
+        "Resuming. If anything on this PC would change, the Purge security prompt asks first."
+    );
+    assert_eq!(
+        crate::vault::text::INTERRUPTED_CHOOSE_TEXT,
+        "Choose it in the timeline to resume it or roll it back. \
+         Both ask in the Purge security prompt before changing anything on this PC."
+    );
+}

@@ -14,10 +14,13 @@ pub const READING_ITEMS: &str = "Reading the items of this cleanup…";
 pub const CONFIRM_RESTORE: &str = "Confirm putting it back in the Purge security prompt.";
 /// Its second line.
 pub const NOTHING_PUT_BACK_YET: &str = "Nothing has been put back yet.";
-/// Waiting line of a roll back.
-pub const CONFIRM_ROLLBACK: &str = "Confirm the roll back in the Purge security prompt.";
-/// Waiting line of a resume.
-pub const CONFIRM_RESUME: &str = "Confirm the resume in the Purge security prompt.";
+/// Waiting line of a roll back. A recovery that changes nothing on the PC runs without the prompt,
+/// so the prompt is promised only before a change.
+pub const CONFIRM_ROLLBACK: &str =
+    "Rolling back. If anything on this PC would change, the Purge security prompt asks first.";
+/// Waiting line of a resume (the same rule).
+pub const CONFIRM_RESUME: &str =
+    "Resuming. If anything on this PC would change, the Purge security prompt asks first.";
 /// Their second line.
 pub const NOTHING_CHANGED_YET: &str = "Nothing has been changed yet.";
 /// Waiting line of the check for interrupted cleanups.
@@ -120,8 +123,10 @@ pub const COULD_NOT_READ_HISTORY: &str = "Couldn't read the history.";
 pub const COULD_NOT_FINISH: &str = "Couldn't finish that.";
 /// The recovery banner.
 pub const RECOVERY_TITLE: &str = "The session was not recorded completely.";
-/// Its text.
-pub const RECOVERY_TEXT: &str = "Resume finishes what it started; Roll back puts back what it changed. Both ask in the Purge security prompt first.";
+/// Its text. A recovery that changes nothing on the PC (only Purge's own records are missing) runs
+/// without the prompt, so the prompt is promised only before a change. The VM rig finds the banner
+/// by its first sentence: keep that one as it is.
+pub const RECOVERY_TEXT: &str = "Resume finishes what it started; Roll back puts back what it changed. Both ask in the Purge security prompt before changing anything on this PC.";
 /// The recovery banner's buttons.
 pub const RESUME: &str = "Resume";
 /// The second one.

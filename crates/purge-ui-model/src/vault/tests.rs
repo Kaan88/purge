@@ -737,7 +737,7 @@ fn the_backups_the_brokers_prompt_kept_are_not_said_to_be_deleted() {
     );
     assert_eq!(
         model.action_info(),
-        Some("2 items were not deleted. See History for each item's outcome.")
+        Some("2 items were not fully deleted. See History for each item's outcome.")
     );
 }
 
@@ -971,10 +971,10 @@ fn choose_items_lists_the_cleanups_items_and_deletes_one_by_its_id() {
     // The next delete starts a new broker; an item the prompt declined stays listed.
     rig.act(&mut model, |m| m.delete_item_now(eid(2)));
     assert_eq!(rig.brokers[1].purge_calls, [vec![eid(2)]]);
-    assert_eq!(model.result_title(), Some("Nothing was deleted"));
+    assert_eq!(model.result_title(), Some("No item was fully deleted"));
     assert_eq!(
         model.action_info(),
-        Some("1 item was not deleted. See History for each item's outcome.")
+        Some("1 item was not fully deleted. See History for each item's outcome.")
     );
     let ids: Vec<ExpiryId> = model.items().iter().map(|i| i.expiry_id).collect();
     assert_eq!(ids, [eid(2)]);
@@ -1134,4 +1134,20 @@ fn a_declined_empty_quarantine_deletes_nothing() {
     assert_eq!(rig.brokers[0].purge_calls.len(), 1);
     assert_eq!(model.action_info(), Some(text::DELETE_DECLINED));
     assert!(model.result_title().is_none() && !model.busy());
+}
+
+/// `kept` counts every item not fully deleted, including one whose delete stopped part-way with
+/// some of its files gone: no purge result says such an item was not deleted at all.
+#[test]
+fn kept_items_are_not_fully_deleted_and_never_nothing_deleted() {
+    assert_eq!(
+        text::kept(1),
+        "1 item was not fully deleted. See History for each item's outcome."
+    );
+    assert_eq!(
+        text::kept(3),
+        "3 items were not fully deleted. See History for each item's outcome."
+    );
+    assert_eq!(text::nothing_deleted(2), "No item was fully deleted");
+    assert_eq!(text::nothing_deleted(0), "Nothing was deleted");
 }

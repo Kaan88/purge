@@ -134,6 +134,48 @@ fn failed_delete_does_not_promise_recovery() {
 }
 
 #[test]
+fn failed_delete_reports_the_failure_before_what_was_deleted() {
+    let line = |outcome, purged, kept| {
+        text::describe_delete_after(
+            Some(&DeleteAfter {
+                outcome,
+                purged,
+                kept,
+            }),
+            false,
+        )
+    };
+    // Failed means no item was fully deleted; a walk that stopped part-way may have removed some
+    // files, so the line never says nothing was deleted.
+    assert_eq!(
+        line(DeleteAfterOutcome::Failed, 0, 1),
+        "The delete did not complete, and no item was fully deleted. Some files may already be gone; see History for each item's outcome."
+    );
+    assert_eq!(
+        line(DeleteAfterOutcome::Failed, 1, 1),
+        "The delete did not complete. 1 item deleted for good; files of the others may already be gone. See History for each item's outcome."
+    );
+    assert_eq!(
+        line(DeleteAfterOutcome::Failed, 3, 2),
+        "The delete did not complete. 3 items deleted for good; files of the others may already be gone. See History for each item's outcome."
+    );
+    // Partial: what was kept is "not fully deleted", with its own noun and verb.
+    assert_eq!(
+        line(DeleteAfterOutcome::Partial, 2, 1),
+        "Finished deleting 2 items for good. See History for each item's outcome; 1 item was not fully deleted."
+    );
+    assert_eq!(
+        line(DeleteAfterOutcome::Partial, 1, 3),
+        "Finished deleting 1 item for good. See History for each item's outcome; 3 items were not fully deleted."
+    );
+    for outcome in [DeleteAfterOutcome::Partial, DeleteAfterOutcome::Failed] {
+        let said = line(outcome, 0, 2);
+        assert!(!said.contains("Nothing was deleted"), "{said}");
+        assert!(!said.contains(" not deleted"), "{said}");
+    }
+}
+
+#[test]
 fn vanished_only_result_is_not_undoable_or_described_as_moved() {
     let mut broker = Broker::with_rows(vec![safe(1, true)]);
     broker.execute = Box::new(|| Ok(complete(0, 1)));
@@ -1096,7 +1138,7 @@ fn a_declined_or_failed_delete_step_leaves_the_items_in_quarantine_and_says_so()
             DeleteAfterOutcome::Failed,
             0,
             2,
-            "Finished deleting 0 items for good. The delete did not complete. See History for each item",
+            "The delete did not complete, and no item was fully deleted. Some files may already be gone; see History for each item's outcome.",
         ),
         (
             DeleteAfterOutcome::Nothing,
@@ -1108,7 +1150,7 @@ fn a_declined_or_failed_delete_step_leaves_the_items_in_quarantine_and_says_so()
             DeleteAfterOutcome::Partial,
             1,
             1,
-            "Finished deleting 1 item for good. See History for each item",
+            "Finished deleting 1 item for good. See History for each item's outcome; 1 item was not fully deleted.",
         ),
     ] {
         let mut broker = Broker::with_rows(vec![safe(1, true)]);
