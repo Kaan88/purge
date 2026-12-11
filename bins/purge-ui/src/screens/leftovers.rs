@@ -92,6 +92,51 @@ fn kind_glyph(kind: ItemKind) -> &'static str {
     }
 }
 
+/// The header's title, subtitle, tile letter and tile colour for the leftovers phase on screen.
+pub(crate) fn header_content(
+    m: &Model,
+    v: &View,
+    pv: &UninstallPageView,
+) -> (String, String, String, usize) {
+    let l = &m.flow.leftovers;
+    let name = if !l.program_name().is_empty() {
+        l.program_name().to_owned()
+    } else if !m.flow.showing_external() && !pv.empty {
+        pv.program_name.clone()
+    } else {
+        String::new()
+    };
+    let leftovers_of = if name.is_empty() {
+        text::TITLE.to_owned()
+    } else {
+        text::title_of(&name)
+    };
+    let (title, subtitle) = match l.phase() {
+        LeftoversPhase::Review => (leftovers_of, review_subtitle(l, v)),
+        LeftoversPhase::Waiting if l.locker_offers().is_some() => {
+            (leftovers_of, text::LOCKER_SUBTITLE.to_owned())
+        }
+        LeftoversPhase::Waiting | LeftoversPhase::Scanning => (leftovers_of, l.subtitle()),
+        _ => (
+            "Uninstall".to_owned(),
+            if name.is_empty() {
+                l.subtitle()
+            } else {
+                format!("Cleanup result \u{b7} {name}")
+            },
+        ),
+    };
+    let (initial, tile) = if !pv.empty && name == pv.program_name {
+        (pv.initial.clone(), pv.tile)
+    } else {
+        (
+            purge_ui_model::programs::row::initial_of(&name),
+            purge_ui_model::programs::row::tile_for(&name),
+        )
+    };
+    (title, subtitle, initial, tile)
+}
+
 /// The page's header from the scan on (mockup `review`, "Close lockers", "Security prompt" and
 /// the receipt): the program's tile, "Leftovers of Mozilla Firefox" or "Uninstall", the line for
 /// the phase, and the review's actions. Returns where the body starts.
@@ -105,23 +150,7 @@ pub fn header(
     cy: f32,
 ) -> f32 {
     let l = &m.flow.leftovers;
-    let name = if pv.program_name.is_empty() {
-        l.program_name().to_owned()
-    } else {
-        pv.program_name.clone()
-    };
-    let leftovers_of = text::title_of(&name);
-    let (title, subtitle) = match l.phase() {
-        LeftoversPhase::Review => (leftovers_of, review_subtitle(l, v)),
-        LeftoversPhase::Waiting if l.locker_offers().is_some() => {
-            (leftovers_of, text::LOCKER_SUBTITLE.to_owned())
-        }
-        LeftoversPhase::Waiting | LeftoversPhase::Scanning => (leftovers_of, l.subtitle()),
-        _ => (
-            "Uninstall".to_owned(),
-            format!("Cleanup result \u{b7} {name}"),
-        ),
-    };
+    let (title, subtitle, initial, tile) = header_content(m, v, pv);
     let weak = l.weak_button_text();
     let mut actions: Vec<(Id, &str, Style, Option<&str>, bool)> = Vec::new();
     if l.phase() == LeftoversPhase::Review {
@@ -157,7 +186,7 @@ pub fn header(
     }
     let bottom = super::pipeline::tile_header(
         ui,
-        pv,
+        (&initial, tile),
         id("LeftoversTitleText"),
         &title,
         &subtitle,
