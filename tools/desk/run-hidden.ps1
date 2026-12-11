@@ -12,7 +12,7 @@
 
   Waits for the program, then returns its exit code. Its stdout and stderr go to -Log (default: a file in %TEMP%),
   printed after it ends.
-  A --script walk defaults to a 540-second limit. Other runs default to 900 seconds. -TimeoutSec overrides either value.
+  A --script walk defaults to a 1740-second limit, below the 1800-second watchdog of Purge itself. Other runs default to 900 seconds. -TimeoutSec overrides either value.
 
 .EXAMPLE
   powershell -NoProfile -File tools\desk\run-hidden.ps1 -Exe E:\purge-target\ui\release\Purge.exe -Args '--sample --script'
@@ -20,7 +20,7 @@
 param(
     [Parameter(Mandatory)][string]$Exe,
     [Alias('Args')][string]$ArgList = '',
-    [int]$TimeoutSec = $(if ($ArgList -match '(?:^|\s)--script(?:\s|$)') { 540 } else { 900 }),
+    [int]$TimeoutSec = $(if ($ArgList -match '(?:^|\s)--script(?:\s|$)') { 1740 } else { 900 }),
     [string]$Desktop = 'PurgeTest',
     [string]$Log = '',
     [string]$WorkDir = ''

@@ -45,7 +45,7 @@ if (-not (Test-Path "$root\unpacked")) {
     if ($LASTEXITCODE -ne 0) { throw "tar fixtures.tgz: $LASTEXITCODE" }
     Set-Content -LiteralPath "$root\unpacked" -Value (Get-Date -Format o)
 }
-$integ = ((& whoami.exe /groups) | Select-String 'Mandatory Label\\(\S+ \S+ Level)' | ForEach-Object { $_.Matches[0].Groups[1].Value }) -join ','
+$integ = ((& (Join-Path $env:SystemRoot 'System32\whoami.exe') /groups) | Select-String 'Mandatory Label\\(\S+ \S+ Level)' | ForEach-Object { $_.Matches[0].Groups[1].Value }) -join ','
 $os = Get-CimInstance Win32_OperatingSystem
 $env:RUST_BACKTRACE = '1'
 $t0 = Get-Date

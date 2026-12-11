@@ -82,13 +82,13 @@ const HELP: &str = "Purge: uninstalls programs and what they leave behind.
   --shot-as <list>     with --shots or --shot: also draw each shot off screen at these
                        logical sizes and scales, as 1080x700@1,1360x860@1.5
   --timeout <n>        end the process after n seconds, whatever it is doing
-                       (implicit limit: 600 with --script, n + 15 with --seconds)
+                       (implicit limit: 1800 with --script, n + 15 with --seconds)
 
 In the window: Ctrl+1..4 opens Programs, Uninstall, History or Settings; Ctrl+K or Ctrl+F
 opens the search.";
 
-/// The full hidden walk takes about 421 seconds at its two supported sizes.
-const SCRIPT_LIMIT_S: u64 = 600;
+/// The full 789-step hidden walk takes about 600 seconds (597 s at 1360x860 on 2026-12-11); see DECISIONS 2026-12-11.
+const SCRIPT_LIMIT_S: u64 = 1800;
 const TIMED_WATCHDOG_GRACE: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
