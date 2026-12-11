@@ -518,7 +518,8 @@ fn toolbar(ui: &mut Ui, m: &Model, v: &mut View, left: f32, right: f32, y: f32, 
 /// The filter field: 32 high, radius 4, the search glyph, no shortcut.
 fn search_box(ui: &mut Ui, v: &mut View, r: Rect) {
     let pal = ui.pal;
-    let focused = ui.focus.is_focused(SEARCH) && ui.cx.focused();
+    let focused =
+        ui.focus.is_focused(SEARCH) && (ui.cx.focused() || v.script_search_window_focused);
     ui.reg(
         SEARCH,
         r,
@@ -549,18 +550,20 @@ fn search_box(ui: &mut Ui, v: &mut View, r: Rect) {
             scale: ui.p.scale,
         },
     ));
-    v.search.draw_blinking(
+    let caret_on = v
+        .search
+        .blink_caret(ui.cx.anim(), "search-caret", v.blink, focused);
+    v.search_ime_caret = Some(v.search.draw_highlighted(
         ui.p,
-        ui.cx.anim(),
-        "search-caret",
-        v.blink,
         area,
         Face::Ui,
         13.0,
         &colors,
+        mdshared_ui::tokens::highlight_pair(&pal, ui.hc),
         "Filter this list",
         focused,
-    );
+        caret_on,
+    ));
     ui.ring(SEARCH, r, 4.0);
 }
 
@@ -1944,6 +1947,7 @@ pub fn force_dialog(ui: &mut Ui, m: &Model, v: &mut View) {
         + super::DIALOG_PAD
         + super::DIALOG_FOOTER;
     let o = super::open_dialog(ui, "force", cw, ch);
+    v.force_rising = o.t < 1.0 && ui.p.origin().1 > 0;
     let x = o.card.x + super::DIALOG_PAD;
     let mut y = o.card.y + super::DIALOG_PAD;
     ui.p.paragraph(Face::Semibold, 20.0, x, y, cw, &title, pal.text);
@@ -2085,18 +2089,22 @@ fn path_field(ui: &mut Ui, v: &mut View, r: Rect) {
             scale: ui.p.scale,
         },
     ));
-    v.force_path.draw_blinking(
+    let active = focused && ui.cx.focused();
+    let caret_on = v
+        .force_path
+        .blink_caret(ui.cx.anim(), "force-path-caret", v.blink, active);
+    let caret = v.force_path.draw_highlighted(
         ui.p,
-        ui.cx.anim(),
-        "force-path-caret",
-        v.blink,
         area,
         Face::Ui,
         13.0,
         &colors,
+        mdshared_ui::tokens::highlight_pair(&pal, ui.hc),
         s::FORCE_PATH_PLACEHOLDER,
         focused,
+        caret_on,
     );
+    v.force_ime_caret = Some(super::client_rect(ui.p, caret));
     ui.ring(FORCE_PATH, r, 5.0);
 }
 

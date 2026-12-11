@@ -56,6 +56,7 @@ pub struct TitleSearch {
 impl TitleSearch {
     pub fn new() -> Self {
         let field = FramedField::new()
+            .with_undo()
             .with_icon(glyph::SEARCH)
             .with_placeholder(PLACEHOLDER)
             .with_round_ends()
@@ -94,6 +95,7 @@ impl TitleSearch {
         Self {
             widget,
             input: FieldInput::new()
+                .undo_rows(true)
                 .labels(crate::view::EDIT_LABELS)
                 .timer_name(TIMER),
             cut_tip: Tooltip::new(),
