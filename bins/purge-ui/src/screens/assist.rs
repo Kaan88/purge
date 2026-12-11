@@ -58,6 +58,48 @@ pub struct PromptEdit {
     pub ime_caret: Option<Rect>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub struct BodyArea {
+    pub control: Id,
+    pub text: Rect,
+    pub hit: Rect,
+    pub face: Face,
+    pub size: f32,
+    pub offset: f32,
+}
+
+impl BodyArea {
+    fn in_client(mut self, p: &mdshared_ui::gfx::Painter<'_>) -> Self {
+        self.text = super::client_rect(p, self.text);
+        self.hit = super::client_rect(p, self.hit);
+        self
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn body_input_uses_the_painted_origin() {
+    use mdshared_text::Bitmap;
+    use mdshared_ui::gfx::{Gfx, Painter};
+
+    let mut bitmap = Bitmap::new(1, 1);
+    let mut gfx = Gfx::new();
+    let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.5);
+    painter.offset(4.0, 18.0);
+    let body = BodyArea {
+        control: id("AssistAnswerBody"),
+        text: Rect::new(40.0, 30.0, 300.0, 160.0),
+        hit: Rect::new(36.0, 50.0, 304.0, 140.0),
+        face: Face::Ui,
+        size: 13.0,
+        offset: 75.0,
+    }
+    .in_client(&painter);
+    assert_eq!(body.text, Rect::new(44.0, 48.0, 300.0, 160.0));
+    assert_eq!(body.hit, Rect::new(40.0, 68.0, 304.0, 140.0));
+    assert_eq!(body.offset, 75.0);
+}
+
 pub struct AssistView {
     pub edits: [Edit; 4],
     pub prompts: [PromptEdit; 2],
@@ -75,8 +117,12 @@ pub struct AssistView {
     pub model_input: FieldInput,
     pub model_area: Rect,
     pub model_ime_caret: Option<Rect>,
-    body: SelectableText,
-    long: LongText,
+    pub body: SelectableText,
+    pub long: LongText,
+    pub body_area: Option<BodyArea>,
+    pub painted_service_history: Option<purge_ui_model::assist::settings::ServiceSettingsIdentity>,
+    pub body_drag: bool,
+    pub body_edge: mdshared_ui::dnd::AutoScroll,
 }
 
 impl Default for AssistView {
@@ -145,6 +191,10 @@ impl Default for AssistView {
             model_ime_caret: None,
             body: SelectableText::new().with_windowed_wrap(),
             long: LongText::new(),
+            body_area: None,
+            painted_service_history: None,
+            body_drag: false,
+            body_edge: Default::default(),
         }
     }
 }
@@ -198,12 +248,20 @@ impl AssistView {
     }
 
     pub fn reset_modal(&mut self) {
+        self.release_body();
+        self.body_area = None;
         self.copy_warning = None;
         self.modal = SmoothScroll::new();
         self.modal_area = Rect::default();
         self.modal_height = 0.0;
         self.body.set_text("");
         self.show_exact = false;
+    }
+
+    pub fn release_body(&mut self) -> bool {
+        self.body.release();
+        self.body_edge.stop();
+        std::mem::take(&mut self.body_drag)
     }
 }
 
@@ -1214,20 +1272,22 @@ pub fn dialog_title(a: &AssistantUi) -> String {
         Some(Dialog::ResetSettings(..)) => text::RESET_SETTINGS_TITLE.into(),
         Some(Dialog::Shutdown(_)) => text::SHUTDOWN_TITLE.into(),
         Some(Dialog::Outbox) => text::OUTBOX_TITLE.into(),
-        Some(Dialog::Answer(_)) => "Full assistant answer".into(),
+        Some(Dialog::Answer { .. }) => "Full assistant answer".into(),
         None => String::new(),
     }
 }
 
 pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
+    v.body_area = None;
     let Some(dialog) = &a.dialog else {
         return;
     };
     let cw = (ui.size.0 - 130.0).clamp(320.0, 760.0);
     let max_h = match dialog {
-        Dialog::Preview { .. } | Dialog::Outbox | Dialog::ProviderPicker | Dialog::Answer(_) => {
-            595.0
-        }
+        Dialog::Preview { .. }
+        | Dialog::Outbox
+        | Dialog::ProviderPicker
+        | Dialog::Answer { .. } => 595.0,
         Dialog::Consent(_) | Dialog::OutsideConsent(_) => 480.0,
         Dialog::ShareScan { .. } => 595.0,
         Dialog::Test { .. } | Dialog::LoadModels { .. } => 370.0,
@@ -1279,7 +1339,7 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
     let mut body_y = y + heading + 12.0;
     let offers_copy = matches!(
         dialog,
-        Dialog::Preview { .. } | Dialog::ShareScan { .. } | Dialog::Answer(_)
+        Dialog::Preview { .. } | Dialog::ShareScan { .. } | Dialog::Answer { .. }
     ) || matches!(dialog, Dialog::Outbox) && a.entry.is_some();
     if offers_copy && let Some(message) = v.copy_warning {
         let h = ui.p.paragraph_wrapped(
@@ -1506,7 +1566,7 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
             buttons.push((PRIMARY, text::PREVIEW_SEND, Style::Accent, None, armed));
             close = text::PREVIEW_DONT_SEND;
         }
-        Dialog::Answer(index) => {
+        Dialog::Answer { index, .. } => {
             if let Some(Card::Answer { lines, .. }) = a.pane.cards().get(*index) {
                 let answer = lines.join("\n");
                 header.push((id("AssistAnswerLabel"), text::ANSWER_LABEL));
@@ -1744,6 +1804,7 @@ fn dialog_text(
     let head: f32 = heights.iter().sum();
     let (control, content) = detail.unwrap_or((BODY, ""));
     if v.body.text() != content {
+        v.release_body();
         v.body.set_text(content);
     }
     let (face, size) = if control == BODY {
@@ -1751,7 +1812,7 @@ fn dialog_text(
     } else {
         (Face::Ui, 13.0)
     };
-    v.modal_area = area;
+    v.modal_area = super::client_rect(ui.p, area);
     let offset = v.modal.offset_f64(
         ui.cx.anim(),
         MODAL_SCROLL,
@@ -1799,20 +1860,47 @@ fn dialog_text(
     }
     if detail.is_some() {
         let rect = Rect::new(area.x, y, area.w - 12.0, frame.height as f32);
-        if let Some(hit) = within(rect, area) {
+        let hit = crate::ui::within(rect, area);
+        let text = Rect::new(rect.x + 4.0, y, width, rect.h);
+        let body_area = BodyArea {
+            control,
+            text,
+            hit,
+            face,
+            size,
+            offset,
+        }
+        .in_client(ui.p);
+        v.body_area = Some(body_area);
+        let first = ui.ctls.len();
+        ui.reg(control, body_area.hit, Role::Text, content, true);
+        // Tab reveals the start of the body when it is entirely below the viewport.
+        if hit.h <= 0.0 {
+            ui.ctls[first].layout_rect =
+                super::client_rect(ui.p, Rect::new(rect.x, y, rect.w, size + 4.0));
+            ui.scroll_targets(
+                first,
+                crate::ui::ScrollTarget {
+                    pane: Pane::AssistModal,
+                    view: v.modal_area,
+                    offset,
+                    content: v.modal_height,
+                },
+            );
+        } else {
             if control == BODY {
                 ui.p.fill(hit, ui.pal.field);
             }
             v.long.draw(
                 ui.p,
                 &ui.pal,
-                Rect::new(rect.x + 4.0, y, width, rect.h),
+                text,
                 face,
                 size,
                 &v.body,
-                false,
+                ui.focus.is_focused(control),
             );
-            ui.reg(control, hit, Role::Text, content, control == BODY);
+            ui.ring(control, hit.inset(1.0), 4.0);
         }
     }
     ui.p.restore(old);

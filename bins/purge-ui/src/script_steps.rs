@@ -19,6 +19,7 @@ use crate::model::{Dest, Page, SortKey, Tab};
 use crate::script::{CTRL, NONE, SHIFT, Step};
 use crate::ui::{BUTTON_H, Id, Role, id};
 
+mod context_copy;
 mod field_input;
 pub(crate) mod layout;
 mod program_identity;
@@ -1400,12 +1401,14 @@ pub fn steps() -> Vec<Step> {
                 let was = app.model.programs.sort;
                 let pick = |app: &mut PurgeApp, cx: &mut Cx<'_, ()>, k: usize| {
                     app.click(cx, crate::screens::MORE);
+                    let Some(menu) = &app.view.menu else { return };
+                    let target_node = a11y::item_id(a11y::id(&menu.author), 3 + k);
                     app.event(
                         cx,
                         Event::Action(accesskit::ActionRequest {
                             action: accesskit::Action::Click,
                             target_tree: accesskit::TreeId::ROOT,
-                            target_node: a11y::item_id(a11y::id("CommandsMenu"), 3 + k),
+                            target_node,
                             data: None,
                         }),
                     );
@@ -1442,6 +1445,8 @@ pub fn steps() -> Vec<Step> {
                     tree.end(focus)
                 };
                 app.click(cx, crate::screens::MORE);
+                let Some(menu) = &app.view.menu else { return };
+                let menu_node = a11y::id(&menu.author);
                 let u = build(app);
                 let node = |u: &accesskit::TreeUpdate, n: accesskit::NodeId| {
                     u.nodes
@@ -1449,12 +1454,12 @@ pub fn steps() -> Vec<Step> {
                         .find(|(i, _)| *i == n)
                         .map(|(_, x)| x.clone())
                 };
-                let list = node(&u, a11y::id("CommandsMenu"));
+                let list = node(&u, menu_node);
                 let owner = node(&u, a11y::id("Commands"));
                 let options = list.as_ref().map_or(0, |l| l.children().len());
                 let controlled = owner
                     .as_ref()
-                    .is_some_and(|o| o.controls().contains(&a11y::id("CommandsMenu")));
+                    .is_some_and(|o| o.controls().contains(&menu_node));
                 let active = list
                     .as_ref()
                     .is_some_and(|l| l.children().contains(&u.focus));
@@ -2428,6 +2433,54 @@ pub fn steps() -> Vec<Step> {
                 check_unticked_reason(app)
             },
             settle: 650,
+            early: false,
+        },
+        Step {
+            name: "leftovers-copy-registry-path-reveal",
+            act: context_copy::select_registry,
+            check: context_copy::registry_selected,
+            settle: 300,
+            early: false,
+        },
+        page_step("leftovers-copy-registry-path-focus", |app, cx| {
+            context_copy::reveal(app, cx, id("CopyPathButton"));
+        }),
+        Step {
+            name: "leftovers-copy-registry-path",
+            act: |app, cx| {
+                app.script_copied_body = None;
+                app.click(cx, id("CopyPathButton"));
+            },
+            check: context_copy::registry_copied,
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "leftovers-copy-path-failure",
+            act: |app, cx| {
+                app.note = context_copy::path_press(app, cx).err().unwrap_or_default();
+            },
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
+                Ok("clipboard failure was reported".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "leftovers-copy-path-stale-release",
+            act: |app, cx| {
+                if app.note.is_empty() {
+                    app.note = context_copy::release_path_press(app, cx)
+                        .err()
+                        .unwrap_or_default();
+                }
+            },
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
+                Ok("the stale press copied nothing".into())
+            },
+            settle: 250,
             early: false,
         },
         page_step("leftovers-restore-contrast", |app, cx| {
@@ -10076,6 +10129,71 @@ fn assist_steps() -> Vec<Step> {
             settle: 400,
             early: false,
         },
+        Step {
+            name: "assist-saved-service-context-reveal",
+            act: |app, cx| {
+                if let Some(row) = context_copy::service_row(app) {
+                    context_copy::reveal(app, cx, Id("AssistServiceMenu", row.1));
+                }
+            },
+            check: |app| {
+                let row = context_copy::service_row(app).ok_or("no saved service row")?;
+                want(
+                    app.ctl(row).is_some_and(|c| c.rect.h > 0.0),
+                    "service row is offscreen",
+                )?;
+                Ok("saved service is visible".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "assist-saved-service-context-menu",
+            act: |app, cx| {
+                app.note = context_copy::service_menu(app, cx)
+                    .err()
+                    .unwrap_or_default()
+            },
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
+                Ok("pointer, Menu and Shift+F10 opened the saved service actions".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assist-saved-service-menu-ownership",
+            act: |app, cx| {
+                app.note = context_copy::service_menu_ownership(app, cx)
+                    .err()
+                    .unwrap_or_default();
+            },
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
+                Ok("saving, scan sharing and a same-ID reset invalidated menu actions".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        page_step("assist-service-show-use", |app, cx| {
+            app.model.assist.settings.set_mode(AssistMode::Off);
+            cx.request_redraw_all();
+        }),
+        Step {
+            name: "assist-saved-service-menu-from-use",
+            act: |app, cx| {
+                app.note = context_copy::service_menu_from_use(app, cx)
+                    .err()
+                    .unwrap_or_default();
+                app.model.assist.settings.set_mode(AssistMode::Local);
+            },
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
+                Ok("Escape returned focus to the Use button".into())
+            },
+            settle: 250,
+            early: false,
+        },
         to_programs("assist-programs"),
         Step {
             name: "assist-scan",
@@ -10638,6 +10756,92 @@ fn assist_steps() -> Vec<Step> {
                 Ok("the long request wraps through the scrolled viewport".into())
             },
             settle: 500,
+            early: false,
+        },
+        Step {
+            name: "assist-select-wrapped-request",
+            act: |app, cx| {
+                if let Err(error) = context_copy::drag_across_wrap(app, cx) {
+                    app.script_copied_body = None;
+                    println!("     (wrapped selection: {error})");
+                }
+            },
+            check: |app| {
+                want(
+                    app.script_copied_body.is_some(),
+                    "drag and Shift did not select a wrapped source range",
+                )?;
+                Ok("selection survived redraw".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assist-copy-wrapped-request",
+            act: |app, cx| {
+                let expected = app.script_copied_body.take();
+                app.press_key(cx, KeyName::Char('c'), CTRL);
+                if app.script_copied_body != expected {
+                    app.script_copied_body = None;
+                }
+            },
+            check: |app| {
+                let text = app.view.assist.body.selected_text();
+                want(
+                    !text.is_empty() && app.script_copied_body.as_deref() == Some(text),
+                    "wrapped selection did not copy an exact substring",
+                )?;
+                Ok(format!("copied {} source bytes across a wrap", text.len()))
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assist-selection-edge-scroll",
+            act: context_copy::drag_to_edge,
+            check: |app| {
+                want(
+                    app.view.assist.body_drag
+                        && app.view.assist.modal.target() > 520.0
+                        && app.view.assist.body.has_selection(),
+                    "holding a selection at the bottom did not extend and scroll it",
+                )?;
+                Ok("a stationary drag scrolled the body".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assist-selection-focus-loss",
+            act: context_copy::leave_drag,
+            check: |app| {
+                want(
+                    !app.view.assist.body_drag
+                        && app.script_copied_body.as_deref()
+                            == Some(app.view.assist.body.selected_text()),
+                    "selection moved after the window lost focus",
+                )?;
+                Ok("focus loss ended the drag".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assist-reading-boundaries-and-menu",
+            act: |app, cx| {
+                if let Err(error) = context_copy::reading_boundaries(app, cx) {
+                    app.script_copied_body = Some(error);
+                } else {
+                    app.script_copied_body = None;
+                }
+            },
+            check: |app| {
+                if let Some(error) = &app.script_copied_body {
+                    return Err(error.clone());
+                }
+                Ok("reading shortcuts and the text menu respected selection boundaries".into())
+            },
+            settle: 250,
             early: false,
         },
         Step {
@@ -11489,16 +11693,7 @@ fn assist_steps() -> Vec<Step> {
         },
         Step {
             name: "assist-explain-item",
-            act: |app, cx| {
-                let a = &mut app.model.assist;
-                if let Some(item) = app.model.flow.leftovers.selected().copied() {
-                    let requests = a.pane.ask_about(&item, &a.settings);
-                    if !requests.is_empty() {
-                        a.requests.extend(requests);
-                    }
-                }
-                cx.request_redraw_all();
-            },
+            act: context_copy::explain_item,
             check: preview,
             settle: 1600,
             early: false,
@@ -11517,6 +11712,31 @@ fn assist_steps() -> Vec<Step> {
                     "the explanation reached its own answer card",
                 )?;
                 Ok("answer grouped with its request".into())
+            },
+            settle: 2000,
+            early: false,
+        },
+        Step {
+            name: "assist-second-answer-preview",
+            act: context_copy::explain_item,
+            check: preview,
+            settle: 1600,
+            early: false,
+        },
+        Step {
+            name: "assist-second-answer-received",
+            act: assist_click::<4>,
+            check: |app| {
+                let cards = app.model.assist.pane.cards();
+                want(
+                    cards
+                        .iter()
+                        .filter(|card| matches!(card, Card::Answer { .. }))
+                        .count()
+                        >= 2,
+                    "the fixture did not receive two distinct answer cards",
+                )?;
+                Ok("two answers are available to switch between".into())
             },
             settle: 2000,
             early: false,
@@ -11574,11 +11794,99 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "assist-copy-answer-selection",
+            act: |app, cx| {
+                app.note = context_copy::select_answer(app, cx)
+                    .err()
+                    .unwrap_or_default();
+            },
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
+                Ok("copied the selected answer text by key and menu".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assist-selection-clipboard-failure",
+            act: |app, cx| {
+                app.script_copied_body = None;
+                app.script_clipboard_ok = false;
+                app.press_key(cx, KeyName::Char('c'), CTRL);
+                app.script_clipboard_ok = true;
+            },
+            check: |app| {
+                want(
+                    app.script_copied_body.is_none() && app.ctl(id("AssistCopyFailed")).is_some(),
+                    "a failed selection copy had no warning or wrote to the clipboard",
+                )?;
+                Ok("selection copy failure was reported".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assist-selection-clears-on-other-answer",
+            act: |app, cx| {
+                app.note = context_copy::other_answer(app, cx)
+                    .err()
+                    .unwrap_or_default();
+            },
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
+                want(
+                    app.view.assist.body_area.is_some() && !app.view.assist.body.has_selection(),
+                    "selection carried over to the next answer",
+                )?;
+                Ok("the next answer opened with no selection".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
             name: "assist-answer-close",
             act: assist_click::<6>,
             check: |app| {
+                want(
+                    app.model.assist.dialog.is_none(),
+                    "the Answer Close button did not dismiss the dialog",
+                )?;
+                Ok("the Answer Close button returned to the cards".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "assist-answer-reopen-before-scan-change",
+            act: |app, cx| {
+                if let Some(control) = app.ctls.iter().find(|c| c.id.0 == "AssistReadAnswer") {
+                    app.activate(cx, control.id);
+                }
+            },
+            check: |app| {
+                want(
+                    matches!(
+                        app.model.assist.dialog,
+                        Some(crate::link::assist::Dialog::Answer { .. })
+                    ) && app.view.assist.body_area.is_some(),
+                    "no answer to invalidate on a scan change",
+                )?;
+                Ok("the answer is open again".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "assist-answer-scan-change",
+            act: |app, cx| {
+                app.note = context_copy::answer_scan_changed(app, cx)
+                    .err()
+                    .unwrap_or_default();
+            },
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
                 want(app.model.assist.dialog.is_none(), "full answer closed")?;
-                Ok("returned to the request cards".into())
+                Ok("changing scan closed the old answer and blocked a stale copy".into())
             },
             settle: 400,
             early: false,

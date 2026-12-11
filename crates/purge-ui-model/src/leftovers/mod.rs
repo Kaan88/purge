@@ -380,6 +380,13 @@ impl LeftoversModel {
         self.scan.as_ref().map(|_| self.scan_generation)
     }
 
+    /// Identifies one scan, including when a broker reuses its scan ID.
+    pub fn scan_identity(&self) -> Option<(ScanId, u64)> {
+        self.scan
+            .as_ref()
+            .map(|scan| (scan.scan_id, self.scan_generation))
+    }
+
     /// The plan of the running or last move.
     pub fn plan(&self) -> Option<&PlanCreated> {
         self.plan.as_ref()
