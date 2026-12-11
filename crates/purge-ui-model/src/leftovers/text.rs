@@ -333,8 +333,7 @@ pub fn keep_ask_body(name: &str) -> String {
 pub const KEEP_ASK_OK: &str = "Keep this item";
 /// The receipt after Skip (mockup rev 4).
 /// After the receipt's counts when files moved and none was deleted (mockup rev 4 receipt).
-pub const MOVED_RECOVERY: &str =
-    ". Put back restores items still in quarantine, not the program or permanently deleted files.";
+pub const MOVED_RECOVERY: &str = ". Put back restores what this cleanup still holds; it does not reinstall the program. History shows original locations and what you can still put back.";
 pub const SKIPPED_TITLE: &str = "Review skipped";
 pub const SKIPPED_TEXT: &str = "No items moved during this review.";
 
@@ -379,7 +378,7 @@ pub fn failed_line(n: u32) -> String {
 }
 
 pub fn reboot_line(n: u32) -> String {
-    format!("{n} will go at the next restart.")
+    format!("{n} scheduled for the next restart.")
 }
 
 pub fn skipped_line(n: u32) -> String {
@@ -404,13 +403,13 @@ pub fn restore_point(sequence: i64) -> String {
 
 /// The undo button after a delete step that deleted something, or the usual one.
 pub const UNDO_KEPT: &str = "Put back what is still in quarantine…";
-pub const UNDO_REGISTRY: &str = "Undo registry changes…";
+pub const UNDO_REGISTRY: &str = "Review remaining changes in History…";
 pub const UNDO_ALL: &str = "Put back all";
 
-const KEPT: &str = "can be put back for 30 days from the Quarantine page or History & undo";
+const KEPT: &str = "can be put back while Purge still holds the files; they become eligible for deletion after 30 days";
 
-/// The result line of the delete step. Whatever is not counted as deleted is in quarantine, and the
-/// line says so: a cancelled or failed second step never loses an item and never claims a delete.
+/// The result line of the delete step. A failed walk may leave a partially deleted folder that
+/// cannot be restored; History records the outcome of each item.
 pub fn describe_delete_after(step: Option<&DeleteAfter>) -> String {
     let Some(step) = step else {
         // An answer without the step (a broker that does not know the request): nothing was deleted.
@@ -424,8 +423,8 @@ pub fn describe_delete_after(step: Option<&DeleteAfter>) -> String {
             if n == 1 { "item" } else { "items" }
         ),
         DeleteAfterOutcome::Partial => format!(
-            "Then deleted for good: {n}. Still in quarantine: {k} (declined, or not deletable now); {} {KEPT}.",
-            if k == 1 { "it" } else { "they" }
+            "Finished deleting {n} {} for good. See History for each item's outcome; {k} did not finish deleting.",
+            if n == 1 { "item" } else { "items" }
         ),
         DeleteAfterOutcome::Declined => format!(
             "Nothing was deleted: the delete prompt was cancelled. What was moved is in quarantine and {KEPT}."
@@ -435,8 +434,8 @@ pub fn describe_delete_after(step: Option<&DeleteAfter>) -> String {
                 .into()
         }
         DeleteAfterOutcome::Failed => format!(
-            "The delete did not go through. What was moved is safe in quarantine and {KEPT}; \
-             you can delete it from the Quarantine page."
+            "Finished deleting {n} {} for good. The delete did not complete. See History for each item's outcome.",
+            if n == 1 { "item" } else { "items" }
         ),
     }
 }

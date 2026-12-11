@@ -26,10 +26,10 @@ use purge_model::{ProgramId, ScanMode};
 use purge_rpc::error::{ErrorData, Outcome};
 use purge_rpc::methods::{
     BaselineChanged, CandidateRef, CandidatesPage, CandidatesParams, ConfirmCode, ConsentShown,
-    ExecResult, ExplainParams, Explanation, LeftoversScanParams, LockerOffer, NonEmpty,
-    OutcomeResult, PageLimit, PlanCreateParams, PlanCreated, PlanExecuteParams, PlanSelectedParams,
-    Progress, RestorePoint, ScanId, ScanResult, ScanSessionParams, ScanStoredParams, SessionParams,
-    UndoParams, UndoResult, UninstallSessionId,
+    DeleteAfterOutcome, ExecResult, ExplainParams, Explanation, LeftoversScanParams, LockerOffer,
+    NonEmpty, OutcomeResult, PageLimit, PlanCreateParams, PlanCreated, PlanExecuteParams,
+    PlanSelectedParams, Progress, RestorePoint, ScanId, ScanResult, ScanSessionParams,
+    ScanStoredParams, SessionParams, UndoParams, UndoResult, UninstallSessionId,
 };
 
 use crate::broker_link::{self, BrokerLaunch, CallError, never_reached_a_broker};
@@ -738,7 +738,7 @@ impl LeftoversModel {
     pub fn can_undo(&self) -> bool {
         self.phase == LeftoversPhase::Result
             && self.result.as_ref().is_some_and(|r| {
-                (r.counts.done > 0 || r.counts.vanished > 0 || r.counts.pending_reboot > 0)
+                (r.counts.done > 0 || r.counts.pending_reboot > 0)
                     // Everything the run changed was a file that is now deleted for good.
                     && !(deleted_after(r) && !changed_more_than_it_deleted(r))
             })
@@ -748,6 +748,14 @@ impl LeftoversModel {
     /// it never reads "Put back all" (review M1): it names what still can come back.
     pub fn undo_text(&self) -> &'static str {
         match self.result.as_ref().and_then(|r| r.delete_after) {
+            Some(step)
+                if matches!(
+                    step.outcome,
+                    DeleteAfterOutcome::Partial | DeleteAfterOutcome::Failed
+                ) =>
+            {
+                text::UNDO_REGISTRY
+            }
             Some(step) if step.purged > 0 && step.kept > 0 => text::UNDO_KEPT,
             Some(step) if step.purged > 0 => text::UNDO_REGISTRY,
             _ => text::UNDO_ALL,
@@ -757,9 +765,16 @@ impl LeftoversModel {
     /// The undo button opens History & undo instead of running `undo.run` here: after a delete step
     /// that deleted something, and whenever the link has ended and the page cannot start a new one.
     pub fn undo_opens_history(&self) -> bool {
-        self.result
-            .as_ref()
-            .is_some_and(|r| deleted_after(r) || (!self.broker_live && !self.options.can_relaunch))
+        self.result.as_ref().is_some_and(|r| {
+            deleted_after(r)
+                || r.delete_after.is_some_and(|step| {
+                    matches!(
+                        step.outcome,
+                        DeleteAfterOutcome::Partial | DeleteAfterOutcome::Failed
+                    )
+                })
+                || (!self.broker_live && !self.options.can_relaunch)
+        })
     }
 
     /// Whether the result offers "Try the held items again".
@@ -1725,7 +1740,6 @@ impl LeftoversModel {
 
     fn build_result(&mut self, result: &ExecResult) {
         let counts = result.counts;
-        let moved = counts.done + counts.vanished;
         self.held_lines = result
             .held
             .iter()
@@ -1777,12 +1791,12 @@ impl LeftoversModel {
         }
         self.result_title = Some(match result.outcome {
             Outcome::NotClosed => text::NOT_CLOSED.into(),
-            Outcome::Complete => text::moved_title(moved),
-            _ => text::moved_of_title(moved, self.asked),
+            Outcome::Complete => "Cleanup finished".into(),
+            _ => "Cleanup partly finished".into(),
         });
         let mut parts = Vec::new();
         if counts.done > 0 {
-            parts.push(format!("{} moved", counts.done));
+            parts.push(format!("{} completed", counts.done));
         }
         if counts.vanished > 0 {
             parts.push(format!("{} already gone", counts.vanished));
@@ -1796,8 +1810,16 @@ impl LeftoversModel {
         let mut detail = parts.join(" · ");
         if result.outcome == Outcome::NotClosed {
             detail.push_str(text::NOT_CLOSED_DETAIL);
-        } else if counts.done > 0 && !deleted_after(result) {
-            // The receipt's line (mockup rev 4): where the moved files are and how they come back.
+        } else if counts.done > 0
+            && !deleted_after(result)
+            && !result.delete_after.is_some_and(|step| {
+                matches!(
+                    step.outcome,
+                    DeleteAfterOutcome::Partial | DeleteAfterOutcome::Failed
+                )
+            })
+        {
+            // The receipt explains the scope of Put back and points to History.
             detail.push_str(text::MOVED_RECOVERY);
         }
         self.result_detail = Some(detail);

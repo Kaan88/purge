@@ -9,7 +9,7 @@ to Rust. Rule: where BCU is better than UT, BCU's behavior wins. No UT code, bin
 
 Attribution: ported BCU logic keeps a `// Ported from BCU: <path>` comment, and `NOTICE` carries BCU's notice.
 
-Legend: **v1** = first release, **v2** = later, **—** = dropped (not useful for a private build).
+Legend: **v1** = first release, **v2** = later, **—** = dropped, **Not built** = not implemented, **Partial** = only the subset in Notes is implemented.
 
 ## Uninstaller (program list)
 
@@ -34,7 +34,7 @@ not reused.
 | Running processes → offer terminate | v1 | `Junk/Containers/RunProcessJunk.cs` | |
 | Force removal (+ batch) | v1 | `Junk/*` with entry as input | Confirmation checkbox like UT |
 | Remove entry (+ batch) | v1 | registry key delete | |
-| Jump to: registry, install folder, website, browse location/source, search online | Partial | — | Programs offers Open install folder and Search the web. The registry key is display-only; registry and install-source jumps are not built. |
+| Jump to: registry, install folder, website, browse location/source, search online | Partial | — | Programs offers Open install folder and Search the web. The registry key is display-only; registry, website and install-source jumps are not built. Browse location opens the install folder. |
 | Microsoft Store apps | v1 | `Factory/StoreAppFactory.cs` | PackageManager, lazy tab; sparse packages linked only by external location or harvest |
 | Steam / Scoop / Chocolatey / Windows features | v2 | `SteamFactory`, `ScoopFactory`, `ChocolateyFactory`, `WindowsFeatureFactory` | BCU extras |
 | Export list to HTML | v2 | — | |
@@ -77,7 +77,7 @@ Trial/registration, update checker, Control Panel applet, Total Commander integr
 
 ## Assistant: services, previews and outside clients
 
-Assistant services can be configured in Settings, requests are previewed before sending, and outside clients can connect through the MCP bridge.
+Assistant services can be configured in Settings and built-in requests are previewed before sending. Outside clients connect through the MCP bridge, need permission to read the current scan and control onward sharing.
 
 The broker supports report-only scanning of other user profiles, but the Settings control remains withheld pending a VM test.
 

@@ -1876,6 +1876,13 @@ pub fn steps() -> Vec<Step> {
                 for k in 1..=5 {
                     has_id(app, Id("ConfirmStep", k))?;
                 }
+                let last = app
+                    .ctl(id("ConfirmLeftoversText"))
+                    .ok_or("no confirmation helper")?;
+                want(
+                    last.rect.bottom() + 4.0 <= app.view.confirm_area.bottom(),
+                    "confirmation helper clears the footer",
+                )?;
                 want(
                     app.focus.focused() == Some(id("ConfirmNotNowButton")),
                     format!(

@@ -94,6 +94,50 @@ fn deleted(outcome: DeleteAfterOutcome, purged: u32, kept: u32) -> ExecResult {
     result
 }
 
+#[test]
+fn delete_failure_reports_outcomes_without_promising_recovery() {
+    for outcome in [DeleteAfterOutcome::Partial, DeleteAfterOutcome::Failed] {
+        let result = text::describe_delete_after(Some(&DeleteAfter {
+            outcome,
+            purged: 1,
+            kept: 1,
+        }));
+        assert!(
+            result.contains("1") && result.contains("History"),
+            "{result}"
+        );
+        assert!(
+            !result.contains("safe") && !result.contains("can be put back"),
+            "{result}"
+        );
+    }
+}
+
+#[test]
+fn failed_delete_does_not_promise_recovery() {
+    let line = text::describe_delete_after(Some(&DeleteAfter {
+        outcome: DeleteAfterOutcome::Failed,
+        purged: 0,
+        kept: 1,
+    }));
+    assert!(line.contains("History"), "{line}");
+    assert!(
+        !line.contains("safe") && !line.contains("can be put back"),
+        "{line}"
+    );
+}
+
+#[test]
+fn vanished_only_result_is_not_undoable_or_described_as_moved() {
+    let mut broker = Broker::with_rows(vec![safe(1, true)]);
+    broker.execute = Box::new(|| Ok(complete(0, 1)));
+    let mut model = scanned_default(&mut broker);
+    moved(&mut broker, &mut model);
+    assert!(!model.can_undo());
+    assert!(!model.result_title().unwrap().contains("Moved"));
+    assert!(model.result_detail().unwrap().contains("1 already gone"));
+}
+
 fn undo_complete() -> UndoResult {
     UndoResult {
         outcome: Outcome::Complete,
@@ -957,7 +1001,7 @@ fn quarantine_is_the_default_and_the_move_asks_for_no_delete() {
     assert_eq!(broker.execute_calls, 1);
     assert_eq!(broker.delete_calls, 0);
     assert!(model.delete_after_result().is_none());
-    assert_eq!(model.result_title(), Some("Moved 1 item to quarantine"));
+    assert_eq!(model.result_title(), Some("Cleanup finished"));
 }
 
 #[test]
@@ -981,7 +1025,7 @@ fn the_tick_asks_the_broker_for_the_delete_step_and_the_result_says_what_it_did(
     assert_eq!(broker.execute_calls, 0);
     assert_eq!(broker.last_restore_point, Some(RestorePoint::Off));
     assert_eq!(model.phase(), LeftoversPhase::Result);
-    assert_eq!(model.result_title(), Some("Moved 1 item to quarantine"));
+    assert_eq!(model.result_title(), Some("Cleanup finished"));
     let said = model.delete_after_result().expect("the delete line");
     assert!(said.starts_with(
         "Then deleted for good, as you asked: 1 quarantined item. That cannot be undone."
@@ -999,13 +1043,13 @@ fn a_declined_or_failed_delete_step_leaves_the_items_in_quarantine_and_says_so()
             DeleteAfterOutcome::Declined,
             0,
             2,
-            "Nothing was deleted: the delete prompt was cancelled. What was moved is in quarantine and can be put back for 30 days",
+            "Nothing was deleted: the delete prompt was cancelled. What was moved is in quarantine and can be put back while Purge still holds the files",
         ),
         (
             DeleteAfterOutcome::Failed,
             0,
             2,
-            "The delete did not go through. What was moved is safe in quarantine and can be put back for 30 days",
+            "Finished deleting 0 items for good. The delete did not complete. See History for each item",
         ),
         (
             DeleteAfterOutcome::Nothing,
@@ -1017,7 +1061,7 @@ fn a_declined_or_failed_delete_step_leaves_the_items_in_quarantine_and_says_so()
             DeleteAfterOutcome::Partial,
             1,
             1,
-            "Then deleted for good: 1. Still in quarantine: 1 (declined, or not deletable now); it can be put back for 30 days",
+            "Finished deleting 1 item for good. See History for each item",
         ),
     ] {
         let mut broker = Broker::with_rows(vec![safe(1, true)]);
@@ -1029,9 +1073,17 @@ fn a_declined_or_failed_delete_step_leaves_the_items_in_quarantine_and_says_so()
 
         // The move's own result is unchanged; the delete line never claims a delete that did not happen.
         assert_eq!(model.phase(), LeftoversPhase::Result);
-        assert_eq!(model.result_title(), Some("Moved 1 item to quarantine"));
+        assert_eq!(model.result_title(), Some("Cleanup finished"));
         let said = model.delete_after_result().expect("the delete line");
         assert!(said.starts_with(starts), "{said}");
+        if matches!(
+            outcome,
+            DeleteAfterOutcome::Partial | DeleteAfterOutcome::Failed
+        ) {
+            assert!(!model.result_detail().unwrap().contains("Put back restores"));
+            assert_eq!(model.undo_text(), "Review remaining changes in History…");
+            assert!(model.undo_opens_history());
+        }
         assert!(model.can_undo());
     }
 
@@ -1042,8 +1094,8 @@ fn a_declined_or_failed_delete_step_leaves_the_items_in_quarantine_and_says_so()
 }
 
 /// Review M1: after a delete step that deleted something, the result page never offers "Put back
-/// all". Nothing left to undo: no button. Registry changes left: "Undo registry changes…". Items
-/// still in quarantine: "Put back what is still in quarantine…". Each opens History & undo.
+/// all". Nothing left to undo: no button. Registry changes left: "Review remaining changes in History…". Items
+/// still in quarantine: "Review remaining changes in History…". Each opens History & undo.
 #[test]
 fn after_a_delete_step_the_undo_button_never_promises_what_was_deleted() {
     fn after(done: u32, step: Option<DeleteAfter>) -> (LeftoversModel, Broker) {
@@ -1073,7 +1125,7 @@ fn after_a_delete_step_the_undo_button_never_promises_what_was_deleted() {
     // Two files deleted and a registry change besides: the registry change can still be undone.
     let (mut registry, mut registry_broker) = after(3, step(DeleteAfterOutcome::Deleted, 2, 0));
     assert!(registry.can_undo());
-    assert_eq!(registry.undo_text(), "Undo registry changes…");
+    assert_eq!(registry.undo_text(), "Review remaining changes in History…");
     assert!(registry.undo_opens_history());
     assert_eq!(registry.click_undo_all(), [LeftoversCall::OpenHistory]);
     let calls = registry.undo_all();
@@ -1089,7 +1141,7 @@ fn after_a_delete_step_the_undo_button_never_promises_what_was_deleted() {
     // One deleted, one declined: what is still in quarantine can be put back, from History.
     let (mut partial, mut partial_broker) = after(2, step(DeleteAfterOutcome::Partial, 1, 1));
     assert!(partial.can_undo());
-    assert_eq!(partial.undo_text(), "Put back what is still in quarantine…");
+    assert_eq!(partial.undo_text(), "Review remaining changes in History…");
     assert!(partial.undo_opens_history());
     let calls = partial.undo_all();
     partial_broker.run(&mut partial, calls);
@@ -1392,16 +1444,16 @@ fn complete_result_names_moved_and_already_gone() {
         model
             .result_title()
             .expect("a title")
-            .contains("Moved 3 items")
+            .contains("Cleanup finished")
     );
     let detail = model.result_detail().expect("a detail");
-    assert!(detail.contains("2 moved"));
+    assert!(detail.contains("2 completed"));
     assert!(detail.contains("1 already gone"));
     assert!(
         detail.ends_with(
-            ". Put back restores items still in quarantine, not the program or permanently deleted files."
+            ". Put back restores what this cleanup still holds; it does not reinstall the program. History shows original locations and what you can still put back."
         ),
-        "the receipt says where the moved files are: {detail}"
+        "the receipt explains recovery: {detail}"
     );
     assert!(
         model
@@ -1451,7 +1503,7 @@ fn partial_result_shows_held_lockers_and_failures() {
         model
             .result_title()
             .expect("a title")
-            .contains("Moved 1 of 3 items")
+            .contains("Cleanup partly finished")
     );
     assert_eq!(model.held_lines().len(), 1);
     assert!(model.held_lines()[0].contains("firefox.exe"));
@@ -1593,7 +1645,7 @@ fn the_hand_off_shows_the_scan_it_was_given_and_the_plan_runs_to_the_result() {
         model
             .result_title()
             .expect("a title")
-            .contains("Moved 1 item")
+            .contains("Cleanup finished")
     );
     assert!(model.can_undo());
 }

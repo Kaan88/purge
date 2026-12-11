@@ -53,10 +53,8 @@ const WINDOW: &str = "window";
 // The beta builds wrote `watch=on` even when the watch switch was hidden.
 const WATCH_OPT_IN: &str = "watch_opt_in";
 
-/// "Include other user profiles" (M4 F5): false until the broker serves
-/// `leftovers.scan {other_profiles}` (package M4-PROFILES). While it is false the Settings page
-/// has no such row and every scan is sent without it, whatever the file says: a control whose
-/// engine side is not merged is absent (docs/M4_PLAN.md §3.4).
+/// "Include other user profiles" is withheld until a VM check of other-profile scanning
+/// (docs/PARITY.md). While false, Settings hides it and scans always send it off.
 pub const OTHER_PROFILES_SERVED: bool = false;
 
 /// The shipped broker serves the uninstall watch on both routes (M5-BROKER).

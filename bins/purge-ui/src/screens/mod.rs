@@ -1174,7 +1174,8 @@ fn confirm_height(ui: &mut Ui, c: &crate::flow::Confirm, cw: f32) -> f32 {
         h += bar.height(ui.p, cw) + 16.0;
     }
     h += 28.0 + z.quiet_line + 14.0;
-    h += 22.0 + DROPDOWN_H + 14.0 + 34.0;
+    let last = purge_ui_model::pipeline::strings::confirm::CONFIRM_LEFTOVERS;
+    h += 22.0 + DROPDOWN_H + 14.0 + ui.p.paragraph_height(Face::Ui, 12.0, cw, last) + 12.0;
     h + DIALOG_FOOTER
 }
 
@@ -1346,14 +1347,14 @@ fn confirm(ui: &mut Ui, m: &Model, v: &mut View) {
         "Restore point for the cleanup step",
     );
     y += DROPDOWN_H + 14.0;
-    ui.para(
-        Face::Ui,
-        12.0,
-        x,
-        y,
-        cw,
-        "The program's uninstaller runs next. Afterwards, review leftover items before Purge moves them to quarantine.",
-        pal.muted,
+    let last = purge_ui_model::pipeline::strings::confirm::CONFIRM_LEFTOVERS;
+    let bottom = ui.para(Face::Ui, 12.0, x, y, cw, last, pal.muted);
+    ui.reg(
+        id("ConfirmLeftoversText"),
+        Rect::new(x, y, cw, bottom - y),
+        Role::Text,
+        last,
+        false,
     );
     ui.p.restore(clip);
 

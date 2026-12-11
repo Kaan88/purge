@@ -126,7 +126,7 @@ pub fn caption_id(n: usize) -> Id {
 const TICKS: &[&str] = &[
     "After an uninstall, Purge ticks only leftovers it rates Safe. Likely items and weak matches wait for your own tick, and Protected items can never be ticked.",
     "When the uninstaller failed or Purge could not check that the program is gone, the scan is a forced one and nothing is ticked.",
-    "You see the whole list and confirm it in Purge's security prompt before anything moves. Everything moved can be put back from History.",
+    "You see the whole list and confirm it in Purge's security prompt before anything moves. History shows which items you can still put back.",
 ];
 
 /// The three Appearance rows (DESIGN_1_0, Settings → Appearance; the mockup's words).
@@ -181,7 +181,7 @@ fn privacy_rows() -> Vec<Row> {
         },
         Row {
             title: "Purge sends no telemetry",
-            detail: "You review each assistant request before sending.".into(),
+            detail: "You review built-in requests before sending. Outside clients need permission to read the current scan and control onward sharing.".into(),
             control: Control::Facts(&[]),
         },
     ]
@@ -384,7 +384,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         content.y + super::HEAD_CY,
         m.page.title(),
         id("SubtitleText"),
-        "Changes apply at once; service edits apply when saved.",
+        "Preferences save as you change them. Save service edits in the editor.",
         room,
     );
     let top = content.y + super::BODY_TOP;
