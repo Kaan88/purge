@@ -2902,14 +2902,16 @@ either case. Budget about 16–25 minutes on the laptop for the release run, plu
 
 Package A tests the second half of the M4/M6 UI flows on `Inbound-Win11-Test` starting and ending powered off
 at `purge-022-base`: force remove of a listed program (Notepad++ via `DMoreButton` -> More menu -> `ForceUnderstandBox`),
-force remove of a folder (Windows and installed-app refusals via `ForcePathError`, then a portable folder under
-`C:\Tools\PurgeRigPortable`), external removal (`RecordNowButton` -> `RecordStateText` -> vendor uninstall of 7-Zip
-outside Purge -> restart Purge -> `RemovedCheck_0` "Review leftovers" -> "Removed outside Purge."), Assistant offline
-(`http://127.0.0.1:11438` with no server), and Assistant suggestion (loopback `vm/guest/ui-run-provider.ps1 -AnswerFile`
-using `purge.assist-out/1` + `purge.probes/1` with one accepted place matching `crates/purge-scan/tests/probe/main.rs`
-and one refused place, verifying the `"Suggested"` badge / `AssistBadge_<n>`, refusal reason, `requests == 1`,
-and `"suggested by the assistant"` in the broker consent prompt). `-DryRun` runs the full suite and records
-`mode = "dry-run"` in `summary.json`.
+force remove of a folder (Windows and installed-app refusals via `ForcePathError` with host UAC between submissions, then
+a portable folder under `C:\Tools\PurgeRigPortable`), external removal (Programs `Commands` -> `"Record installed programs now"`
+-> host UAC -> `RecordStateText` + 7-Zip fingerprint -> vendor uninstall of 7-Zip outside Purge -> write `assistant-settings.json`
+-> restart Purge -> `RemovedCheck` `"Review leftovers"` -> `"Removed outside Purge."`), Assistant offline
+(`http://127.0.0.1:11438` with no server), and Assistant suggestion (`AssistLookButton` / `Task::Look` against loopback
+`vm/guest/ui-run-provider.ps1 -AnswerFile` returning the model wire schema `{opinions, places, warnings, answer}` with
+`%PROGRAMFILES%\7-Zip\PurgeRigProbe` matching `crates/purge-scan/tests/probe/main.rs:171-195` and
+`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run` refused by `reg.run`, verifying `AssistBadge_<n>` `"Suggested"`,
+refusal card, `requests == 1`, `"suggested by the assistant"` in the broker consent prompt, and clean Esc cancellation).
+`-DryRun` runs the full suite and records `mode = "dry-run"` in `summary.json`.
 
 ### Building the setup under test on the PC (no upload or release)
 
@@ -2940,40 +2942,40 @@ scheduled-task principal before writing any launcher `.cmd`, and writes `<Eviden
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File vm\rig-task.ps1 `
     -RunName ui-run-head-01 `
     -Driver vm\rig-m3.ps1 `
-    -DriverArgs @('-Mode', 'ui-run', '-RunName', 'head-01', '-Setup', 'C:\purge-build\setup\Purge-Setup-1.0.0.exe')
+    -DriverArgLine "-Mode ui-run -RunName head-01 -Setup C:\purge-build\setup\Purge-Setup-1.0.0.exe"
   ```
 - **Package A dry runs (2x, fresh run names) and scored run:**
   ```powershell
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File vm\rig-task.ps1 `
     -RunName ui-m4-dry-01 `
     -Driver vm\rig-ui-m4.ps1 `
-    -DriverArgs @('-Setup', 'C:\purge-build\setup\Purge-Setup-1.0.0.exe', '-Evidence', 'C:\purge-build\m4m6\ui-m4-dry-01', '-DryRun') `
+    -DriverArgLine "-Setup C:\purge-build\setup\Purge-Setup-1.0.0.exe -Evidence C:\purge-build\m4m6\ui-m4-dry-01 -DryRun" `
     -Scorer vm\truth\ui-m4-score.ps1 `
-    -ScorerArgs @('-Evidence', 'C:\purge-build\m4m6\ui-m4-dry-01')
+    -ScorerArgLine "-Evidence C:\purge-build\m4m6\ui-m4-dry-01"
 
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File vm\rig-task.ps1 `
     -RunName ui-m4-dry-02 `
     -Driver vm\rig-ui-m4.ps1 `
-    -DriverArgs @('-Setup', 'C:\purge-build\setup\Purge-Setup-1.0.0.exe', '-Evidence', 'C:\purge-build\m4m6\ui-m4-dry-02', '-DryRun') `
+    -DriverArgLine "-Setup C:\purge-build\setup\Purge-Setup-1.0.0.exe -Evidence C:\purge-build\m4m6\ui-m4-dry-02 -DryRun" `
     -Scorer vm\truth\ui-m4-score.ps1 `
-    -ScorerArgs @('-Evidence', 'C:\purge-build\m4m6\ui-m4-dry-02')
+    -ScorerArgLine "-Evidence C:\purge-build\m4m6\ui-m4-dry-02"
 
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File vm\rig-task.ps1 `
     -RunName ui-m4-scored-01 `
     -Driver vm\rig-ui-m4.ps1 `
-    -DriverArgs @('-Setup', 'C:\purge-build\setup\Purge-Setup-1.0.0.exe', '-Evidence', 'C:\purge-build\m4m6\ui-m4-scored-01') `
+    -DriverArgLine "-Setup C:\purge-build\setup\Purge-Setup-1.0.0.exe -Evidence C:\purge-build\m4m6\ui-m4-scored-01" `
     -Scorer vm\truth\ui-m4-score.ps1 `
-    -ScorerArgs @('-Evidence', 'C:\purge-build\m4m6\ui-m4-scored-01')
+    -ScorerArgLine "-Evidence C:\purge-build\m4m6\ui-m4-scored-01"
   ```
 
 ### Evidence layout
 
 Each run writes to `C:\purge-build\m4m6\<run>\`:
-- `summary.json`: run mode, setup version/SHA-256, disk samples, consent records, screenshots, final VM state, result.
+- `summary.json`: run mode, setup version/SHA-256, disk samples, consent records, screenshots, final VM state, snapshot restore flag and current snapshot name, result.
 - `SHA256SUMS.txt`: SHA-256 of every file in the evidence directory.
 - `host.log`, `setup.log`, `<phase>.log`: host and guest phase logs.
 - `*.png`: screenshots validated for size (>= 4096 bytes) and pixel variation.
-- `ui-m4\*.json`, `ui-run\`, `m3-e2e\`: guest records, scripted provider logs, and copied journals.
+- `ui-m4\*.json`, `ui-m4\journals\forced-program-journal.jsonl`, `ui-run\`, `m3-e2e\`: guest records, scripted provider logs, and copied journals.
 - `score-ui-m4.json`: output of `vm/truth/ui-m4-score.ps1` (rows: `evidence`, `forced_program`, `forced_folder`,
   `external`, `assist_offline`, `assist_suggest`, `safety`).
 
