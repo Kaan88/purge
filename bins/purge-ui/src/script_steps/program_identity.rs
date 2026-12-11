@@ -552,7 +552,224 @@ fn detail_more(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), String> {
     want(failures.is_empty(), failures.join("; "))
 }
 
-pub(super) fn steps() -> [Step; 18] {
+fn row_context_menu(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), String> {
+    use crate::view::MenuKind;
+    use mdshared_ui::host::Button;
+
+    let row = app.model.programs.row_of(&id(C)).ok_or("missing Charlie")?;
+    let bounds = app.view.list.rows().rect(app.view.list.area, row);
+    let bravo = app.model.programs.row_of(&id(B)).ok_or("missing Bravo")?;
+    let bravo_bounds = app.view.list.rows().rect(app.view.list.area, bravo);
+    super::press_at(app, cx, bravo_bounds.cx(), bravo_bounds.cy(), Button::Right);
+    let first = app.view.menu.as_ref().ok_or("no Bravo menu")?;
+    let stale = a11y::item_id(a11y::id(&first.author), 1);
+    let author = first.author.clone();
+    let overlap = crate::ui::within(place_page_menu(app, cx)?, bounds);
+    want(
+        overlap.w > 0.0
+            && overlap.h > 0.0
+            && app
+                .hit(overlap.cx(), overlap.cy())
+                .is_some_and(|c| c.id == LIST),
+        "the menu fixture must cover Charlie",
+    )?;
+    super::press_at(app, cx, overlap.cx(), overlap.cy(), Button::Right);
+    want(
+        app.view.menu.as_ref().is_some_and(|m| m.author == author)
+            && app.model.programs.page.current() == Some(&id(B)),
+        "a right press inside the menu replaced it or changed the inspected row",
+    )?;
+    let outside = bounds.x + 8.0;
+    super::press_at(app, cx, outside, bounds.cy(), Button::Right);
+    want(
+        app.view.menu.as_ref().and_then(|m| m.program.as_ref()) == Some(&id(C)),
+        "a second right-click did not replace Bravo's menu",
+    )?;
+    app.script_copied_command = None;
+    super::context_copy::invoke(app, cx, stale, accesskit::Action::Click);
+    want(
+        app.script_copied_command.is_none(),
+        "a node from Bravo's menu acted on Charlie",
+    )?;
+    want(
+        app.view.menu.is_none(),
+        "the unmatched accessibility request left Charlie's menu open",
+    )?;
+    super::press_at(app, cx, outside, bounds.cy(), Button::Right);
+    select_menu_row(app, "Copy uninstall command")?;
+    app.script_clipboard_ok = false;
+    app.press_key(cx, KeyName::Enter, NONE);
+    app.script_clipboard_ok = true;
+    want(
+        app.script_copied_command.is_none()
+            && app
+                .view
+                .toast
+                .as_ref()
+                .is_some_and(|t| t.text == "Purge could not copy the uninstall command."),
+        "failed command copy was silent",
+    )?;
+
+    super::press_at(app, cx, bounds.cx(), bounds.cy(), Button::Right);
+    want(
+        app.view.menu.as_ref().is_some_and(|menu| {
+            menu.kind == MenuKind::DetailMore && menu.program.as_ref() == Some(&id(C))
+        }),
+        "the menu must target Charlie",
+    )?;
+    select_menu_row(app, "Copy uninstall command")?;
+    app.press_key(cx, KeyName::Enter, NONE);
+    want(
+        app.script_copied_command.as_deref() == Some("Identity Charlie-uninstall"),
+        "Copy did not use Charlie's uninstall command",
+    )?;
+    want(
+        ticks_are(&app.model.programs, &[A, B]),
+        "the menu commands changed ticks",
+    )?;
+    let field = app
+        .ctl(crate::ui::id("SearchBox"))
+        .ok_or("no Programs filter field")?
+        .rect;
+    super::press_at(app, cx, field.cx(), field.cy(), Button::Right);
+    want(
+        app.view.menu.is_none() && app.view.search_input.menu_open(),
+        "the field edit menu lost precedence",
+    )?;
+    app.press_key(cx, KeyName::Escape, NONE);
+    app.model.programs.inspect(&id(B));
+    super::press_at(app, cx, bounds.cx(), bounds.cy(), Button::Right);
+    select_menu_row(app, "Force remove…")?;
+    app.press_key(cx, KeyName::Enter, NONE);
+    want(
+        app.model
+            .flow
+            .force
+            .as_ref()
+            .is_some_and(|d| d.title().contains(C)),
+        "Force remove did not name the pointed program",
+    )?;
+    app.press_key(cx, KeyName::Escape, NONE);
+    super::press_at(app, cx, bounds.cx(), bounds.cy(), Button::Right);
+    want(app.view.menu.is_some(), "no menu to invalidate at refresh")?;
+    inventory(&mut app.model.programs, &[A, B, D]);
+    app.event(cx, Event::Modifiers(NONE));
+    want(
+        app.view.menu.is_none(),
+        "refresh left the removed program's menu open",
+    )?;
+    inventory(&mut app.model.programs, &[A, B, C]);
+    app.model.programs.inspect(&id(C));
+    app.focus.focus(LIST);
+    Ok(())
+}
+
+fn button_menu_width(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), String> {
+    let button = crate::screens::MORE;
+    let ctl = app
+        .ctls
+        .iter_mut()
+        .find(|c| c.id == button)
+        .ok_or("no More button")?;
+    let rect = ctl.rect;
+    ctl.rect.w = 350.0;
+    app.open_button_menu(crate::view::MenuKind::PageMore, button);
+    app.ctls.iter_mut().find(|c| c.id == button).unwrap().rect = rect;
+    let width = place_page_menu(app, cx)?.w;
+    app.close_menu(false);
+    want(
+        width >= 350.0,
+        format!("the menu shrank below the button width: {width}"),
+    )
+}
+
+fn place_page_menu(
+    app: &mut PurgeApp,
+    cx: &mut Cx<'_, ()>,
+) -> Result<mdshared_ui::gfx::Rect, String> {
+    let scale = cx.scale();
+    let (w, h) = cx.size();
+    let gfx = cx.gfx().ok_or("no graphics context")?;
+    let mut bitmap = mdshared_text::Bitmap::new(1, 1);
+    let mut p = mdshared_ui::gfx::Painter::new(&mut bitmap, gfx, scale);
+    let menu = app.view.menu.as_mut().ok_or("no page menu")?;
+    menu.menu
+        .place_in(&mut p, mdshared_ui::gfx::Rect::new(0.0, 0.0, w, h));
+    Ok(menu.menu.rect())
+}
+
+fn row_context_same_id_refresh(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), String> {
+    let row = app.model.programs.row_of(&id(C)).ok_or("missing Charlie")?;
+    let list = &app.view.list;
+    let bounds = list.rows().rect(list.area, row);
+    super::press_at(
+        app,
+        cx,
+        bounds.cx(),
+        bounds.cy(),
+        mdshared_ui::host::Button::Right,
+    );
+    want(
+        app.view.menu.is_some(),
+        "no row menu before same-ID refresh",
+    )?;
+    inventory(&mut app.model.programs, &[A, B, C]);
+    app.event(cx, Event::Modifiers(NONE));
+    want(
+        app.view.menu.is_none(),
+        "refresh left the same-ID program menu open",
+    )
+}
+
+fn row_menu_keys(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), String> {
+    let row = app.model.programs.row_of(&id(C)).ok_or("missing Charlie")?;
+    app.model.programs.inspect(&id(B));
+    app.event(
+        cx,
+        Event::MenuKey {
+            mods: NONE,
+            repeat: false,
+        },
+    );
+    want(
+        app.view.menu.is_none(),
+        "the Menu key targeted a cursor that had not painted",
+    )?;
+    app.model.programs.inspect(&id(C));
+    for trigger in [
+        Event::MenuKey {
+            mods: NONE,
+            repeat: false,
+        },
+        Event::Key(mdshared_ui::host::KeyPress {
+            name: Some(KeyName::F(10)),
+            mods: SHIFT,
+            text: None,
+            repeat: false,
+        }),
+    ] {
+        app.event(cx, trigger);
+        want(
+            app.view
+                .menu
+                .as_ref()
+                .and_then(|menu| menu.program.as_ref())
+                == Some(&id(C)),
+            "the keyboard menu did not target the painted Charlie row",
+        )?;
+        app.press_key(cx, KeyName::Escape, NONE);
+        want(
+            app.focus.is_focused(LIST) && app.model.programs.sel().cursor() == Some(row),
+            "Escape lost the invoking row",
+        )?;
+    }
+    want(
+        ticks_are(&app.model.programs, &[A, B]),
+        "keyboard menus changed ticks",
+    )
+}
+
+pub(super) fn steps() -> [Step; 23] {
     [
         Step {
             name: "program-identity-show-components",
@@ -818,6 +1035,71 @@ pub(super) fn steps() -> [Step; 18] {
                 })
             },
             settle: 300,
+            early: false,
+        },
+        Step {
+            name: "program-context-fixture",
+            act: |app, _| {
+                ready_list(app);
+                inventory(&mut app.model.programs, &[A, B, C]);
+                set_ticks(&mut app.model.programs, &[A, B]);
+                app.model.programs.inspect(&id(B));
+                if let Some(row) = app.model.programs.row_of(&id(C)) {
+                    app.view.list.jump_reveal(row);
+                }
+            },
+            check: |app| {
+                want(
+                    app.view.painted_details.as_ref() == Some(&id(B)),
+                    "Bravo is inspected",
+                )?;
+                Ok("Alfa and Bravo are ticked".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
+            name: "program-row-context-menu",
+            act: |app, cx| app.note = row_context_menu(app, cx).err().unwrap_or_default(),
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
+                Ok("right-click replacement, stale UIA, clipboard failure, Force target and refresh".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "program-painted-row-menu-keys",
+            act: |app, cx| app.note = row_menu_keys(app, cx).err().unwrap_or_default(),
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
+                Ok("Menu and Shift+F10 used the presented cursor".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "program-row-menu-same-id-refresh",
+            act: |app, cx| {
+                app.note = row_context_same_id_refresh(app, cx)
+                    .err()
+                    .unwrap_or_default()
+            },
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
+                Ok("the row menu closed when the inventory changed under it".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "program-more-keeps-wide-button-anchor",
+            act: |app, cx| app.note = button_menu_width(app, cx).err().unwrap_or_default(),
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
+                Ok("More stays at least as wide as a wide button".into())
+            },
+            settle: 250,
             early: false,
         },
     ]

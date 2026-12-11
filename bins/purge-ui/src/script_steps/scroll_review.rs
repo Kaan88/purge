@@ -386,10 +386,20 @@ pub(super) fn add_steps(steps: &mut Vec<Step>) {
             app.go(Page::Programs);
         }, ok),
         step("programs-more-record-now-opens-records", |app, cx| {
-            app.open_menu(crate::view::MenuKind::PageMore);
+            if app.model.flow.dialog_open()
+                || app.model.assist.dialog.is_some()
+                || app.view.pmodal.is_some()
+            {
+                app.press_key(cx, KeyName::Escape, NONE);
+            }
+            app.open_button_menu(crate::view::MenuKind::PageMore, crate::screens::MORE);
             let Some(at) = app.view.menu.as_ref().and_then(|menu| {
                 menu.menu.items.iter().position(|item| item.label == "Record installed programs now")
-            }) else { return; };
+            }) else {
+                app.note = "the Programs More menu did not open".into();
+                return;
+            };
+            app.note.clear();
             for _ in 0..=at {
                 if app.view.menu.as_ref().and_then(|menu| menu.menu.hover) == Some(at) {
                     app.menu_key(cx, &KeyName::Enter);
@@ -397,7 +407,10 @@ pub(super) fn add_steps(steps: &mut Vec<Step>) {
                 }
                 app.menu_key(cx, &KeyName::Down);
             }
-        }, |app| visible_control(app, Page::Settings, "CardRecords")),
+        }, |app| {
+            want(app.note.is_empty(), &app.note)?;
+            visible_control(app, Page::Settings, "CardRecords")
+        }),
     ]);
 }
 

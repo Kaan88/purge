@@ -421,6 +421,7 @@ pub struct AssistSettings {
 }
 
 /// The settings history in which an editor's service ID was assigned.
+#[derive(Clone)]
 pub struct ServiceSettingsIdentity {
     epoch: Option<u64>,
     profile: Option<u64>,

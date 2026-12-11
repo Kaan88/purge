@@ -103,6 +103,10 @@ pub const PLAIN_LISTS: [(&str, &str); 5] = [
 pub enum Key {
     /// A leftovers item.
     Candidate(purge_rpc::methods::CandidateRef),
+    CopyPath(
+        (purge_rpc::methods::ScanId, u64),
+        purge_rpc::methods::CandidateRef,
+    ),
     /// A cleanup (History) or a batch of it (Quarantine).
     Session(purge_model::exec::session::SessionId),
     /// An item of the cleanup History shows.

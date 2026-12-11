@@ -643,7 +643,9 @@ impl PurgeApp {
                 self.persist_services(cx, next, None);
             }
             "AssistServiceBox" => self.assist_picker(Dialog::ProviderPicker),
-            "AssistServiceMenu" => self.open_menu(crate::view::MenuKind::AssistService(control.1)),
+            "AssistServiceMenu" => {
+                self.open_button_menu(crate::view::MenuKind::AssistService(control.1), control)
+            }
             "AssistEditorCancel" => {
                 self.close_service_editor();
                 self.focus.focus(id("AssistServiceBox"));
@@ -1569,6 +1571,20 @@ mod tests {
     #[test]
     fn service_conflict_after_a_same_profile_reset_saves_as_new() {
         let mut race = ServiceRace::new();
+        let menu_window = &mut race.second;
+        let editor = menu_window.model.assist.editor.take();
+        menu_window.model.page = Page::Settings;
+        menu_window.view.assist.painted_service_history =
+            Some(menu_window.model.assist.settings.service_identity());
+        let kind = crate::view::MenuKind::AssistService(race.second_id.0);
+        menu_window.open_menu(
+            kind,
+            None,
+            crate::view::MenuPlacement::Pointer(10.0, 10.0),
+            Id("AssistServiceMenu", race.second_id.0),
+        );
+        assert!(menu_window.view.menu.is_some());
+        menu_window.model.assist.editor = editor;
         let binding = race.first.store.assistant_binding().unwrap();
         let owner = race
             .first
@@ -1585,6 +1601,10 @@ mod tests {
         race.first.store.save_assistant(&reset).unwrap();
 
         race.deliver_stale_save(false);
+        let editor = race.second.model.assist.editor.take();
+        race.second.sync_program_menu();
+        assert!(race.second.view.menu.is_none());
+        race.second.model.assist.editor = editor;
 
         assert_kept_draft(
             &race.second,
