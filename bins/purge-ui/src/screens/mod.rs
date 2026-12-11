@@ -552,20 +552,27 @@ pub fn page_status(m: &Model, dest: Dest) -> String {
         }
         Dest::Uninstall => {
             if m.flow.showing_external() {
-                let mode = match m.flow.leftovers.scan().map(|s| s.mode) {
-                    Some(purge_model::ScanMode::Forced) => {
-                        purge_ui_model::leftovers::text::MODE_FORCED
-                    }
-                    Some(purge_model::ScanMode::Post) => purge_ui_model::leftovers::text::MODE_POST,
-                    Some(purge_model::ScanMode::External) | None => {
-                        purge_ui_model::leftovers::text::MODE_STORED
-                    }
-                };
-                let name = m.flow.leftovers.program_name();
-                if name.is_empty() {
-                    mode.to_string()
+                let l = &m.flow.leftovers;
+                if l.phase() == purge_ui_model::leftovers::LeftoversPhase::Empty {
+                    l.subtitle()
                 } else {
-                    format!("{name} \u{b7} {mode}")
+                    let mode = match l.scan().map(|s| s.mode) {
+                        Some(purge_model::ScanMode::Forced) => {
+                            purge_ui_model::leftovers::text::MODE_FORCED
+                        }
+                        Some(purge_model::ScanMode::Post) => {
+                            purge_ui_model::leftovers::text::MODE_POST
+                        }
+                        Some(purge_model::ScanMode::External) | None => {
+                            purge_ui_model::leftovers::text::MODE_STORED
+                        }
+                    };
+                    let name = l.program_name();
+                    if name.is_empty() {
+                        mode.to_string()
+                    } else {
+                        format!("{name} \u{b7} {mode}")
+                    }
                 }
             } else {
                 let pv = m.flow.page.view(m.flow_env());

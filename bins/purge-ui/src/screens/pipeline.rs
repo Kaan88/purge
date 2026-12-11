@@ -118,9 +118,8 @@ fn leftovers_stage(phase: LeftoversPhase, steps: usize) -> usize {
 }
 
 /// Where the flow is: 0 with nothing started, then as [`at_review`] says.
-pub(crate) fn stage(m: &Model) -> usize {
+fn stage_with(m: &Model, pv: &UninstallPageView) -> usize {
     let page = &m.flow.page;
-    let pv = page.view(m.flow_env());
     let n = pv.steps.len();
     if m.flow.showing_external() {
         return leftovers_stage(m.flow.leftovers.phase(), n);
@@ -129,9 +128,15 @@ pub(crate) fn stage(m: &Model) -> usize {
         return 0;
     }
     if !page.ready() || page.is_busy() {
-        return 1 + current(&pv);
+        return 1 + current(pv);
     }
     leftovers_stage(m.flow.leftovers.phase(), n)
+}
+
+#[cfg(test)]
+pub(crate) fn stage(m: &Model) -> usize {
+    let pv = m.flow.page.view(m.flow_env());
+    stage_with(m, &pv)
 }
 
 /// The last stage of the stepper: the leftovers review.
@@ -159,7 +164,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     let left = content.x + lk.margin;
     let right = content.right() - lk.margin;
     let w = right - left;
-    let st = stage(m);
+    let st = stage_with(m, &pv);
     stamp(m, v, &pv, ui.cx.now());
     let y = content.y + super::HEAD_CY;
 

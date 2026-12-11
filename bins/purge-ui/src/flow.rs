@@ -262,11 +262,19 @@ impl Flow {
     /// Whether the Uninstall page is currently showing a standalone leftovers review (a
     /// stored-fingerprint scan from the removed-program check, or a scan loaded directly with no
     /// uninstall target) rather than a run of `page`.
+    ///
+    /// Once an external review ends (`Empty`) while an incomplete pipeline run is waiting
+    /// (`target().is_some() && !ready()`), this yields back to that run so its stepper and
+    /// Retry / Start over / Find leftovers bars remain reachable; a fresh process (`target().is_none()`)
+    /// keeps the skipped/ended card instead of falling back to the idle card.
     pub fn showing_external(&self) -> bool {
+        let empty = self.leftovers.phase() == purge_ui_model::leftovers::LeftoversPhase::Empty;
         !self.page.is_busy()
-            && (self.external_shown
-                || (self.page.target().is_none()
-                    && self.leftovers.phase() != purge_ui_model::leftovers::LeftoversPhase::Empty))
+            && if self.page.target().is_none() {
+                self.external_shown || !empty
+            } else {
+                self.external_shown && (!empty || self.page.ready())
+            }
     }
 }
 
@@ -405,9 +413,15 @@ impl Model {
 
     /// "Uninstall next" of the Next card.
     pub fn flow_next(&mut self) {
-        // What this program came to, for its Done row in the Queue card.
-        if !self.flow.external_shown {
-            let l = &self.flow.leftovers;
+        // What this program came to, for its Done row in the Queue card: only when this queued
+        // program actually reached its own (non-external) leftovers review, never from a stale
+        // external review still sitting in `leftovers` after a cancelled or failed run.
+        let l = &self.flow.leftovers;
+        if !self.flow.external_shown
+            && self.flow.page.ready()
+            && l.scan()
+                .is_none_or(|scan| scan.mode != purge_model::ScanMode::External)
+        {
             let note = match l.phase() {
                 purge_ui_model::leftovers::LeftoversPhase::Result => {
                     l.result_title_text().to_owned()
