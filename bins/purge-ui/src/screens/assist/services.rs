@@ -475,6 +475,10 @@ pub fn settings(ui: &mut Ui, m: &Model, v: &mut View, card: Rect, viewport: Rect
                 tw,
                 &service_line(e),
             );
+            let row = Id("AssistServiceRow", e.id.0);
+            let bounds = Rect::new(x, y, w, (name + detail).max(BUTTON_H));
+            ui.reg(row, bounds, crate::ui::Role::Text, &e.name, true);
+            ui.ring(row, bounds, 4.0);
             if active(a).is_some_and(|current| current.id == e.id) {
                 ui.chip(x + w - 120.0, y + 16.0, "In use", Tone::Outline);
             } else {

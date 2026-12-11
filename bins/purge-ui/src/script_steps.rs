@@ -19,6 +19,7 @@ use crate::model::{Dest, Page, SortKey, Tab};
 use crate::script::{CTRL, NONE, SHIFT, Step};
 use crate::ui::{BUTTON_H, Id, Role, id};
 
+mod context_copy;
 mod field_input;
 mod program_identity;
 pub(crate) use field_input::field_selection_frame;
@@ -2412,6 +2413,26 @@ pub fn steps() -> Vec<Step> {
                 check_unticked_reason(app)
             },
             settle: 650,
+            early: false,
+        },
+        Step {
+            name: "leftovers-copy-registry-path-reveal",
+            act: context_copy::select_registry,
+            check: context_copy::registry_selected,
+            settle: 300,
+            early: false,
+        },
+        page_step("leftovers-copy-registry-path-focus", |app, cx| {
+            context_copy::reveal(app, cx, id("CopyPathButton"));
+        }),
+        Step {
+            name: "leftovers-copy-registry-path",
+            act: |app, cx| {
+                app.script_copied_body = None;
+                app.click(cx, id("CopyPathButton"));
+            },
+            check: context_copy::registry_copied,
+            settle: 250,
             early: false,
         },
         page_step("leftovers-restore-contrast", |app, cx| {
@@ -10014,6 +10035,38 @@ fn assist_steps() -> Vec<Step> {
             settle: 400,
             early: false,
         },
+        Step {
+            name: "assist-saved-service-context-reveal",
+            act: |app, cx| {
+                if let Some(row) = context_copy::service_row(app) {
+                    context_copy::reveal(app, cx, row);
+                }
+            },
+            check: |app| {
+                let row = context_copy::service_row(app).ok_or("no saved service row")?;
+                want(
+                    app.ctl(row).is_some_and(|c| c.rect.h > 0.0),
+                    "service row is offscreen",
+                )?;
+                Ok("saved service is visible".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "assist-saved-service-context-menu",
+            act: |app, cx| {
+                app.note = context_copy::service_menu(app, cx)
+                    .err()
+                    .unwrap_or_default()
+            },
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
+                Ok("pointer, Menu and Shift+F10 opened the saved service actions".into())
+            },
+            settle: 250,
+            early: false,
+        },
         to_programs("assist-programs"),
         Step {
             name: "assist-scan",
@@ -10576,6 +10629,74 @@ fn assist_steps() -> Vec<Step> {
                 Ok("the long request wraps through the scrolled viewport".into())
             },
             settle: 500,
+            early: false,
+        },
+        Step {
+            name: "assist-select-wrapped-request",
+            act: |app, cx| {
+                if let Err(error) = context_copy::drag_across_wrap(app, cx) {
+                    app.script_copied_body = None;
+                    println!("     (wrapped selection: {error})");
+                }
+            },
+            check: |app| {
+                want(
+                    app.script_copied_body.is_some(),
+                    "drag and Shift did not select a wrapped source range",
+                )?;
+                Ok("selection survived redraw".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assist-copy-wrapped-request",
+            act: |app, cx| {
+                let expected = app.script_copied_body.take();
+                app.press_key(cx, KeyName::Char('c'), CTRL);
+                if app.script_copied_body != expected {
+                    app.script_copied_body = None;
+                }
+            },
+            check: |app| {
+                let text = app.view.assist.body.selected_text();
+                want(
+                    !text.is_empty() && app.script_copied_body.as_deref() == Some(text),
+                    "wrapped selection did not copy an exact substring",
+                )?;
+                Ok(format!("copied {} source bytes across a wrap", text.len()))
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assist-selection-edge-scroll",
+            act: context_copy::drag_to_edge,
+            check: |app| {
+                want(
+                    app.view.assist.body_drag
+                        && app.view.assist.modal.target() > 520.0
+                        && app.view.assist.body.has_selection(),
+                    "holding a selection at the bottom did not extend and scroll it",
+                )?;
+                Ok("a stationary drag scrolled the body".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assist-selection-focus-loss",
+            act: context_copy::leave_drag,
+            check: |app| {
+                want(
+                    !app.view.assist.body_drag
+                        && app.script_copied_body.as_deref()
+                            == Some(app.view.assist.body.selected_text()),
+                    "selection moved after the window lost focus",
+                )?;
+                Ok("focus loss ended the drag".into())
+            },
+            settle: 250,
             early: false,
         },
         Step {
@@ -11427,16 +11548,7 @@ fn assist_steps() -> Vec<Step> {
         },
         Step {
             name: "assist-explain-item",
-            act: |app, cx| {
-                let a = &mut app.model.assist;
-                if let Some(item) = app.model.flow.leftovers.selected().copied() {
-                    let requests = a.pane.ask_about(&item, &a.settings);
-                    if !requests.is_empty() {
-                        a.requests.extend(requests);
-                    }
-                }
-                cx.request_redraw_all();
-            },
+            act: context_copy::explain_item,
             check: preview,
             settle: 1600,
             early: false,
@@ -11455,6 +11567,31 @@ fn assist_steps() -> Vec<Step> {
                     "the explanation reached its own answer card",
                 )?;
                 Ok("answer grouped with its request".into())
+            },
+            settle: 2000,
+            early: false,
+        },
+        Step {
+            name: "assist-second-answer-preview",
+            act: context_copy::explain_item,
+            check: preview,
+            settle: 1600,
+            early: false,
+        },
+        Step {
+            name: "assist-second-answer-received",
+            act: assist_click::<4>,
+            check: |app| {
+                let cards = app.model.assist.pane.cards();
+                want(
+                    cards
+                        .iter()
+                        .filter(|card| matches!(card, Card::Answer { .. }))
+                        .count()
+                        >= 2,
+                    "the fixture did not receive two distinct answer cards",
+                )?;
+                Ok("two answers are available to switch between".into())
             },
             settle: 2000,
             early: false,
@@ -11507,6 +11644,38 @@ fn assist_steps() -> Vec<Step> {
                     "the clipboard writer received the full answer",
                 )?;
                 Ok("the retry copied the full answer".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assist-copy-answer-selection",
+            act: |app, cx| {
+                app.note = context_copy::select_answer(app, cx)
+                    .err()
+                    .unwrap_or_default();
+            },
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
+                Ok("copied the selected answer text by key and menu".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assist-selection-clears-on-other-answer",
+            act: |app, cx| {
+                app.note = context_copy::other_answer(app, cx)
+                    .err()
+                    .unwrap_or_default();
+            },
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
+                want(
+                    app.view.assist.body_area.is_some() && !app.view.assist.body.has_selection(),
+                    "selection carried over to the next answer",
+                )?;
+                Ok("the next answer opened with no selection".into())
             },
             settle: 250,
             early: false,

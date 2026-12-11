@@ -641,7 +641,9 @@ impl PurgeApp {
                 self.persist_services(cx, next, None);
             }
             "AssistServiceBox" => self.assist_picker(Dialog::ProviderPicker),
-            "AssistServiceMenu" => self.open_menu(crate::view::MenuKind::AssistService(control.1)),
+            "AssistServiceMenu" => {
+                self.open_button_menu(crate::view::MenuKind::AssistService(control.1), control)
+            }
             "AssistEditorCancel" => {
                 self.close_service_editor();
                 self.focus.focus(id("AssistServiceBox"));

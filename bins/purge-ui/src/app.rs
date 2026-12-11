@@ -964,6 +964,7 @@ impl PurgeApp {
             !c.disabled
                 && (screens::holds_pointer(c.id)
                     || screens::shows_tip(c.id)
+                    || c.id.0 == "AssistServiceRow"
                     || !matches!(c.role, Role::Text | Role::Live | Role::Progress(_)))
                 && c.rect.w > 0.0
                 && c.rect.h > 0.0
@@ -1096,6 +1097,7 @@ impl PurgeApp {
         let dragging = self.view.force_input.is_dragging();
         ended |= self.view.force_input.cancel() || dragging;
         ended |= self.view.assist.cancel();
+        ended |= self.view.assist.release_body();
         // Plan step 5: the History timeline's press or pan.
         ended |= screens::history::cancel(&mut self.view);
         // TK-14: the sheet drops a press under way.
@@ -1689,6 +1691,27 @@ impl PurgeApp {
                 } else if let Some(path) = self.model.flow.leftovers.detail().map(|d| d.path) {
                     let _ =
                         mdshared_ui::platform::reveal_in_file_manager(std::path::Path::new(&path));
+                }
+            }
+            "CopyPathButton" => {
+                let leftovers = &self.model.flow.leftovers;
+                if let Some(Key::Candidate(candidate)) = self.key_of(id)
+                    && leftovers.selected() == Some(&candidate)
+                    && let Some(path) = leftovers.detail().map(|d| d.path)
+                {
+                    let copied = assist::write_dialog_clipboard(
+                        &path,
+                        self.scripted.then_some(self.script_clipboard_ok),
+                        &mut self.script_copied_body,
+                    );
+                    self.toast(
+                        cx,
+                        if copied {
+                            "Path copied"
+                        } else {
+                            "Purge could not copy the path."
+                        },
+                    );
                 }
             }
             "WeakShowLink" => self.model.flow.leftovers.set_show_weak(true),
@@ -2285,11 +2308,15 @@ impl PurgeApp {
         if self.model.flow.elevation.showing().is_some() && k.repeat && name == KeyName::Enter {
             return;
         }
-        if self.assist_modal_key(&name) {
-            return;
-        }
         // Programs step 3: an open menu has the keys.
         if self.menu_key(cx, &name) {
+            return;
+        }
+        if name == KeyName::F(10) && mods.shift && !mods.ctrl && !mods.alt && self.object_menu(None)
+        {
+            return;
+        }
+        if self.assist_modal_key(&name) {
             return;
         }
         // TK-14: the open sheet has the keys, unless a dialog of the flow stands over it: Escape
@@ -3079,6 +3106,7 @@ impl PurgeApp {
         let had_assist_dialog = self.model.assist.dialog.is_some();
         let changed = link.pump(&mut self.model);
         let outside_retry_at = link.outside_retry_at();
+        self.sync_program_menu();
         let settings_reloaded = self.announce_assist_settings_reload(cx);
         self.sync_assist_page();
         if changed || settings_reloaded {
@@ -3788,8 +3816,12 @@ impl PurgeApp {
             // Programs step 3: the open menu, tied to its button, with the keyboard in it.
             let author = programs::menu_author(pm.kind);
             let n = a11y::menu(tree, &pm.menu, programs::menu_label(pm.kind), author);
-            a11y::set_controls(tree, a11y::id(&pm.anchor.author()), n.popup);
-            top.push(n.popup);
+            a11y::set_controls(tree, a11y::id(&pm.return_focus.author()), n.popup);
+            if pm.kind == crate::view::MenuKind::AssistText {
+                inside.push(n.popup);
+            } else {
+                top.push(n.popup);
+            }
             focus = n.active.unwrap_or(n.popup);
         }
         if !self.overlay()
@@ -3905,8 +3937,8 @@ impl PurgeApp {
             return true;
         }
         // Programs step 3: the open menu's row is lit, then a Click chooses it.
-        if !self.overlay()
-            && let Some(pm) = &mut self.view.menu
+        if let Some(pm) = &mut self.view.menu
+            && (!overlay || pm.kind == crate::view::MenuKind::AssistText)
         {
             let author = programs::menu_author(pm.kind);
             if let Some(row) = a11y::key_of(author, pm.menu.items.len(), node) {
@@ -4672,12 +4704,15 @@ impl App for PurgeApp {
         // elsewhere is what ends its drag and closes its menu.
         // Then the scrollbars: a press on one, and everything while one is held, is the bar's
         // and reaches nothing under it (TK-4).
+        let body_drag = self.view.assist.body_drag;
         let taken = title_taken
             || !blocked
                 && (self.force_event(cx, &event)
                     || self.assist_field_event(cx, &event)
                     || self.search_event(cx, &event)
+                    || (body_drag && self.assist_text_event(cx, &event))
                     || self.bar_event(cx, &event)
+                    || (!body_drag && self.assist_text_event(cx, &event))
                     || self.history_event(cx, &event));
         match event {
             _ if blocked || taken => {}
@@ -4697,6 +4732,16 @@ impl App for PurgeApp {
                 button: Button::Left,
                 clicks,
             } => self.press(cx, x, y, clicks),
+            Event::Press {
+                x,
+                y,
+                button: Button::Right,
+                ..
+            } => {
+                if self.object_menu(Some((x, y))) {
+                    cx.request_redraw_all();
+                }
+            }
             Event::Release {
                 x,
                 y,
@@ -4704,6 +4749,12 @@ impl App for PurgeApp {
             } => self.release(cx, x, y),
             Event::Wheel { dx, dy, precise } => self.wheel(cx, dx, dy, precise),
             Event::Key(k) => self.key(cx, k),
+            Event::MenuKey { .. } => {
+                self.focus.key_used();
+                if self.object_menu(None) {
+                    cx.request_redraw_all();
+                }
+            }
             // winit sends no release when the window loses the mouse in the middle of a press
             // (Alt+Tab, a dialog): everything that holds one lets go where it is. The host follows
             // a `Focus(false)` with a `PressLost` for each button still down; both let go.
@@ -4770,6 +4821,7 @@ impl App for PurgeApp {
             .prompts
             .each_ref()
             .map(|prompt| prompt.area);
+        let previous_body_area = self.view.assist.body_area;
         let ctls = {
             let mut ui = Ui {
                 p: &mut *p,
@@ -4804,6 +4856,13 @@ impl App for PurgeApp {
             }
         }
         self.ctls = ctls;
+        if self.view.assist.body_drag
+            && previous_body_area != self.view.assist.body_area
+            && self.drag_assist_body_with(p)
+        {
+            self.view.page_dirty = true;
+            cx.request_redraw_all();
+        }
         self.assist_prompts_drawn(cx, previous_prompt_areas);
         self.sync_edit_ime(cx);
         if self.script.is_some() && self.force_live() && self.view.force_rising {

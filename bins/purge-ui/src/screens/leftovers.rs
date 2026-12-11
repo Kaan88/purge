@@ -2110,7 +2110,7 @@ fn evidence(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
             c.label = owner.clone();
         }
     }
-    // Actions: Open folder (files), Always keep (unless protected).
+    // Actions wrap within the evidence pane at compact widths.
     let mut ax = x;
     if is_file(kind) {
         let bw = ui.small_button_w("Open folder", Some(glyph::FOLDER_OPEN));
@@ -2124,24 +2124,44 @@ fn evidence(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         );
         ax += bw + 8.0;
     }
-    if d.can_keep {
-        let bw = ui.small_button_w(text::KEEP_ALWAYS, Some(glyph::SHIELD));
+    for (control, label, icon, style) in [
+        (
+            id("CopyPathButton"),
+            "Copy path",
+            glyph::COPY,
+            Style::Standard,
+        ),
+        (
+            id("KeepAlwaysButton"),
+            text::KEEP_ALWAYS,
+            glyph::SHIELD,
+            Style::Subtle,
+        ),
+    ] {
+        if control == id("KeepAlwaysButton") && !d.can_keep {
+            continue;
+        }
+        let bw = ui.small_button_w(label, Some(icon));
         if ax + bw > x + w {
             ax = x;
             y += 26.0 + 8.0;
         }
         ui.button(
-            id("KeepAlwaysButton"),
+            control,
             Rect::new(ax, y, bw, 26.0),
-            text::KEEP_ALWAYS,
-            Style::Subtle,
-            Some(glyph::SHIELD),
+            label,
+            style,
+            Some(icon),
             true,
         );
+        if control == id("CopyPathButton")
+            && let Some(candidate) = l.selected()
+        {
+            ui.key(control, Key::Candidate(*candidate));
+        }
+        ax += bw + 8.0;
     }
-    if is_file(kind) || d.can_keep {
-        y += 26.0 + 12.0;
-    }
+    y += 26.0 + 12.0;
     if let Some(error) = v.keep_error() {
         y += super::keep_error(ui, x, y, w, error);
     }

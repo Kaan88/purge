@@ -2,11 +2,13 @@
 
 mod services;
 
+use mdshared_text::Bitmap;
 use mdshared_ui::cursor::Cursor;
-use mdshared_ui::gfx::Gfx;
-use mdshared_ui::host::{Cx, Event};
+use mdshared_ui::gfx::{Gfx, Painter};
+use mdshared_ui::host::{Button, Cx, Event};
 use mdshared_ui::keys::KeyName;
 use mdshared_ui::platform;
+use mdshared_ui::seltext::Action as TextAction;
 use mdshared_ui::textarea::Outcome as PromptOutcome;
 use mdshared_ui::textfield::FieldOutcome;
 use purge_ui_model::assist::{AssistRequest, Card, Reach, Task, text};
@@ -19,8 +21,15 @@ use crate::screens::assist::{
     picker_choice, picker_matches,
 };
 use crate::ui::{Id, Key, id};
+use crate::view::{MenuKind, MenuPlacement};
 
-fn write_dialog_clipboard(text: &str, stub: Option<bool>, copied: &mut Option<String>) -> bool {
+const BODY_EDGE_TIMER: &str = "assist-body-edge";
+
+pub(super) fn write_dialog_clipboard(
+    text: &str,
+    stub: Option<bool>,
+    copied: &mut Option<String>,
+) -> bool {
     match stub {
         Some(ok) => {
             if ok {
@@ -94,6 +103,246 @@ impl PurgeApp {
             self.view.assist.cancel();
         } else if !self.focus.is_focused(MODEL) {
             self.view.assist.model_combo.focus_lost();
+        }
+        if !self.assist_body_live() {
+            self.view.assist.release_body();
+            if self
+                .view
+                .menu
+                .as_ref()
+                .is_some_and(|m| m.kind == MenuKind::AssistText)
+            {
+                self.close_menu(false);
+            }
+        }
+    }
+
+    fn assist_body_live(&self) -> bool {
+        !self.model.flow.dialog_open()
+            && self.view.assist.body_area.is_some()
+            && match self.model.assist.dialog {
+                Some(Dialog::Answer(_) | Dialog::Outbox) => true,
+                Some(Dialog::Preview { .. } | Dialog::ShareScan { .. }) => {
+                    self.view.assist.show_exact
+                }
+                _ => false,
+            }
+    }
+
+    pub(super) fn assist_text_event(&mut self, cx: &mut Cx<'_, ()>, event: &Event) -> bool {
+        if !self.assist_body_live() || self.view.menu.is_some() {
+            return false;
+        }
+        let v = &mut self.view.assist;
+        let area = v.body_area.unwrap();
+        let focused = self.focus.is_focused(area.control);
+        let mods = self.fake_mods.unwrap_or(cx.mods());
+        let scale = cx.scale();
+        match event {
+            Event::Press {
+                x,
+                y,
+                button,
+                clicks,
+            } if area.hit.h > 0.0
+                && area.hit.contains(*x, *y)
+                && matches!(button, Button::Left | Button::Right) =>
+            {
+                self.focus.pointer_used();
+                self.focus.focus(area.control);
+                self.pointer = (*x, *y);
+                self.pressed = None;
+                if *button == Button::Right {
+                    v.release_body();
+                    self.open_menu(
+                        MenuKind::AssistText,
+                        None,
+                        MenuPlacement::Pointer(*x, *y),
+                        area.control,
+                    );
+                } else if let Some(gfx) = cx.gfx() {
+                    let mut bitmap = Bitmap::new(1, 1);
+                    let mut p = Painter::new(&mut bitmap, gfx, scale);
+                    let (x, y) = (*x - area.text.x, *y - area.text.y);
+                    let lines = v.long.lines_at(
+                        &mut p,
+                        &self.pal,
+                        area.text.w,
+                        area.face,
+                        area.size,
+                        &v.body,
+                        y,
+                    );
+                    v.body.press(&lines, x, y, mods, (*clicks).min(3) as u8);
+                    v.body_drag = true;
+                    self.assist_body_edge(cx);
+                }
+            }
+            Event::PointerMove { x, y } if v.body_drag => {
+                self.pointer = (*x, *y);
+                self.drag_assist_body(cx);
+                self.assist_body_edge(cx);
+            }
+            Event::PointerLeave if v.body_drag => return true,
+            Event::Release {
+                x,
+                y,
+                button: Button::Left,
+            } if v.body_drag => {
+                self.pointer = (*x, *y);
+                self.drag_assist_body(cx);
+                self.view.assist.release_body();
+                cx.cancel_timer(BODY_EDGE_TIMER);
+            }
+            Event::PointerMove { x, y } if area.hit.h > 0.0 && area.hit.contains(*x, *y) => {
+                self.pointer = (*x, *y);
+                cx.set_cursor(Cursor::Text);
+                return true;
+            }
+            Event::MenuKey { .. } if focused => {
+                self.focus.key_used();
+                self.open_menu(
+                    MenuKind::AssistText,
+                    None,
+                    MenuPlacement::Anchor(area.hit),
+                    area.control,
+                );
+            }
+            Event::Key(k) if focused && !k.mods.alt => {
+                let Some(name) = &k.name else { return false };
+                if *name == KeyName::F(10) && k.mods.shift && !k.mods.ctrl {
+                    self.focus.key_used();
+                    self.open_menu(
+                        MenuKind::AssistText,
+                        None,
+                        MenuPlacement::Anchor(area.hit),
+                        area.control,
+                    );
+                } else if k.mods.ctrl && *name == KeyName::Char('c') {
+                    self.focus.key_used();
+                    if let Some(TextAction::Copy(text)) = v.body.key(name, k.mods) {
+                        self.copy_assist_selection(&text);
+                    }
+                } else if (!k.mods.ctrl
+                    && matches!(
+                        name,
+                        KeyName::Left | KeyName::Right | KeyName::Up | KeyName::Down
+                    ))
+                    || matches!(name, KeyName::Home | KeyName::End)
+                    || (k.mods.ctrl && *name == KeyName::Char('a'))
+                {
+                    self.focus.key_used();
+                    if let Some(gfx) = cx.gfx() {
+                        let mut bitmap = Bitmap::new(1, 1);
+                        let mut p = Painter::new(&mut bitmap, gfx, scale);
+                        let lines = v.long.lines_at_caret(
+                            &mut p,
+                            &self.pal,
+                            area.text.w,
+                            area.face,
+                            area.size,
+                            &v.body,
+                        );
+                        v.body.set_lines(&lines);
+                        v.body.key(name, k.mods);
+                        if *name != KeyName::Char('a')
+                            && let Some(caret) = v.long.caret_rect(
+                                &mut p,
+                                &self.pal,
+                                area.text.w,
+                                area.face,
+                                area.size,
+                                &v.body,
+                            )
+                        {
+                            let top = area.text.y + caret.y;
+                            let delta = if top < v.modal_area.y {
+                                top - v.modal_area.y
+                            } else {
+                                (top + caret.h - v.modal_area.bottom()).max(0.0)
+                            };
+                            if delta != 0.0 {
+                                v.modal.jump_to(
+                                    area.offset + delta,
+                                    v.modal_height,
+                                    v.modal_area.h,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        self.view.page_dirty = true;
+        cx.request_redraw_all();
+        true
+    }
+
+    fn copy_assist_selection(&mut self, text: &str) {
+        let copied = write_dialog_clipboard(
+            text,
+            self.scripted.then_some(self.script_clipboard_ok),
+            &mut self.script_copied_body,
+        );
+        self.view.assist.clipboard_result(copied);
+    }
+
+    pub(super) fn assist_text_menu_choice(&mut self, chosen: u32) {
+        if !self.assist_body_live() {
+            return;
+        }
+        if chosen == 1 && self.view.assist.body.has_selection() {
+            let text = self.view.assist.body.selected_text().to_owned();
+            self.copy_assist_selection(&text);
+        } else if chosen == 2 {
+            self.view.assist.body.select_all();
+        }
+    }
+
+    fn drag_assist_body(&mut self, cx: &mut Cx<'_, ()>) -> bool {
+        let scale = cx.scale();
+        let Some(gfx) = cx.gfx() else { return false };
+        let mut bitmap = Bitmap::new(1, 1);
+        let mut p = Painter::new(&mut bitmap, gfx, scale);
+        self.drag_assist_body_with(&mut p)
+    }
+
+    pub(super) fn drag_assist_body_with(&mut self, p: &mut Painter) -> bool {
+        let v = &mut self.view.assist;
+        let Some(area) = v.body_area.filter(|a| a.hit.h > 0.0) else {
+            return false;
+        };
+        let x = self.pointer.0 - area.text.x;
+        let y = self.pointer.1.clamp(area.hit.y, area.hit.bottom()) - area.text.y;
+        let lines = v
+            .long
+            .lines_at(p, &self.pal, area.text.w, area.face, area.size, &v.body, y);
+        let before = v.body.selection();
+        v.body.drag(&lines, x, y);
+        v.body.selection() != before
+    }
+
+    fn assist_body_edge(&mut self, cx: &mut Cx<'_, ()>) {
+        let v = &mut self.view.assist;
+        let speed = v
+            .body_edge
+            .speed(v.modal_area.y, v.modal_area.bottom(), self.pointer.1);
+        let now = cx.now();
+        if let Some(next) = v.body_edge.tick(
+            now,
+            speed,
+            v.modal.target(),
+            v.modal_height - v.modal_area.h,
+        ) {
+            v.modal.jump_to(next, v.modal_height, v.modal_area.h);
+            cx.timer_at(BODY_EDGE_TIMER, now + mdshared_ui::dnd::FRAME);
+            self.view.page_dirty = true;
+            cx.request_redraw_all();
+        } else {
+            cx.cancel_timer(BODY_EDGE_TIMER);
         }
     }
 
@@ -356,6 +605,12 @@ impl PurgeApp {
     }
 
     pub(super) fn assist_timer(&mut self, cx: &mut Cx<'_, ()>, name: &str) -> bool {
+        if name == BODY_EDGE_TIMER {
+            if self.assist_body_live() && self.view.assist.body_drag {
+                self.assist_body_edge(cx);
+            }
+            return true;
+        }
         let live = self.assist_fields_live();
         if name == MODEL_TIMER {
             let v = &mut self.view.assist;

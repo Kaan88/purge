@@ -334,16 +334,22 @@ pub enum MenuKind {
     Filter,
     /// Edit, rename, or remove one saved assistant service.
     AssistService(u32),
+    /// Copy or select the body of an Assistant dialog.
+    AssistText,
 }
 
-/// An open menu of the Programs page: the toolkit's menu, its kind and the button it hangs from
-/// (which gets the keyboard back when it closes).
+pub enum MenuPlacement {
+    Pointer(f32, f32),
+    Anchor(Rect),
+}
+
+/// The open toolkit menu and the control to return focus to when it closes.
 pub struct PageMenu {
     pub kind: MenuKind,
     /// The program the details pane's More button belonged to when opened.
     pub program: Option<ProgramId>,
     pub menu: mdshared_ui::menu::Menu<u32>,
-    pub anchor: Id,
+    pub return_focus: Id,
 }
 
 /// What is open over the Programs page: a dialog or a sheet of its own.

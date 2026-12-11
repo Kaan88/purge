@@ -548,7 +548,88 @@ fn detail_more(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), String> {
     want(failures.is_empty(), failures.join("; "))
 }
 
-pub(super) fn steps() -> [Step; 18] {
+fn row_context_menu(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), String> {
+    use crate::view::MenuKind;
+    use mdshared_ui::host::Button;
+
+    let row = app.model.programs.row_of(&id(C)).ok_or("missing Charlie")?;
+    let bounds = app.view.list.rows().rect(app.view.list.area, row);
+    let mut signature = None;
+    for trigger in 0..3 {
+        match trigger {
+            0 => super::press_at(app, cx, bounds.cx(), bounds.cy(), Button::Right),
+            1 => app.event(
+                cx,
+                Event::MenuKey {
+                    mods: NONE,
+                    repeat: false,
+                },
+            ),
+            _ => app.press_key(cx, KeyName::F(10), SHIFT),
+        }
+        let menu = app
+            .view
+            .menu
+            .as_ref()
+            .ok_or("no Programs row context menu")?;
+        want(
+            menu.kind == MenuKind::DetailMore && menu.program.as_ref() == Some(&id(C)),
+            "the menu must target Charlie",
+        )?;
+        let items = menu
+            .menu
+            .items
+            .iter()
+            .map(|item| (item.id, item.label.clone(), item.enabled))
+            .collect::<Vec<_>>();
+        if let Some(first) = &signature {
+            want(
+                *first == items,
+                "all three routes must give the same commands",
+            )?;
+        } else {
+            signature = Some(items);
+        }
+        want(
+            ticks_are(&app.model.programs, &[A, B]),
+            "the context menu changed ticks",
+        )?;
+        if trigger == 0 {
+            app.script_copied_command = None;
+            select_menu_row(app, "Copy uninstall command")?;
+            app.press_key(cx, KeyName::Enter, NONE);
+            want(
+                app.script_copied_command.as_deref() == Some("Identity Charlie-uninstall"),
+                "Copy did not use Charlie's uninstall command",
+            )?;
+        } else {
+            app.press_key(cx, KeyName::Escape, NONE);
+        }
+        want(
+            app.view.menu.is_none()
+                && app.focus.is_focused(LIST)
+                && app.model.programs.sel.cursor() == Some(row),
+            "closing the menu must restore focus to Charlie",
+        )?;
+    }
+    want(
+        ticks_are(&app.model.programs, &[A, B]),
+        "the menu commands changed ticks",
+    )?;
+    let field = app
+        .ctl(crate::ui::id("SearchBox"))
+        .ok_or("no Programs filter field")?
+        .rect;
+    super::press_at(app, cx, field.cx(), field.cy(), Button::Right);
+    want(
+        app.view.menu.is_none() && app.view.search_input.menu_open(),
+        "the field edit menu lost precedence",
+    )?;
+    app.press_key(cx, KeyName::Escape, NONE);
+    Ok(())
+}
+
+pub(super) fn steps() -> [Step; 20] {
     [
         Step {
             name: "program-identity-show-components",
@@ -812,6 +893,37 @@ pub(super) fn steps() -> [Step; 18] {
                 })
             },
             settle: 300,
+            early: false,
+        },
+        Step {
+            name: "program-context-fixture",
+            act: |app, _| {
+                ready_list(app);
+                inventory(&mut app.model.programs, &[A, B, C]);
+                set_ticks(&mut app.model.programs, &[A, B]);
+                app.model.programs.inspect(&id(B));
+                if let Some(row) = app.model.programs.row_of(&id(C)) {
+                    app.view.list.jump_reveal(row);
+                }
+            },
+            check: |app| {
+                want(
+                    app.view.painted_details.as_ref() == Some(&id(B)),
+                    "Bravo is inspected",
+                )?;
+                Ok("Alfa and Bravo are ticked".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
+            name: "program-row-context-menu",
+            act: |app, cx| app.note = row_context_menu(app, cx).err().unwrap_or_default(),
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
+                Ok("pointer, Menu and Shift+F10 used Charlie and preserved ticks".into())
+            },
+            settle: 250,
             early: false,
         },
     ]
