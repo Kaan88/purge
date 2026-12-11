@@ -30,6 +30,18 @@ function Send-M4File([string]$Source, [string]$Destination) {
     if ($r.code -ne 0) { throw "Could not copy $Source to guest: $($r.out -join ' ')" }
 }
 
+function Save-M4GuestDir([string]$Label, [string]$SubPath, [switch]$Required) {
+    # VirtualBox copyfrom --recursive C:\cr\out\<SubPath> <dst> copies the folder's contents directly
+    # into <dst>, so pass <uiEvidence>\<SubPath> to preserve the ui-m4\, ui-run\, m3-e2e\ layout.
+    $dst = Join-Path $uiEvidence $SubPath
+    $null = New-Item -ItemType Directory -Force -Path $dst
+    $r = Invoke-Guest @('copyfrom', '--recursive', "C:\cr\out\$SubPath", $dst)
+    if ($r.code -ne 0) {
+        if ($Required) { throw "$Label evidence transfer failed: $($r.out -join ' ')" }
+        Write-RigLog "  partial $Label evidence: $($r.out -join ' ')"
+    }
+}
+
 function Assert-M4Disk {
     try {
         Assert-UiDisk
@@ -229,9 +241,9 @@ try {
             try {
                 if ((Get-VmState) -eq 'running') {
                     try {
-                        Save-UiGuestEvidence 'ui-m4 phases' 'ui-m4' -Required:($uiSummary.result -eq 'passed')
-                        Save-UiGuestEvidence 'ui-run setup' 'ui-run' -Required:($uiSummary.result -eq 'passed')
-                        Save-UiGuestEvidence 'm3-e2e consent' 'm3-e2e' -Required:($uiSummary.result -eq 'passed')
+                        Save-M4GuestDir 'ui-m4 phases' 'ui-m4' -Required:($uiSummary.result -eq 'passed')
+                        Save-M4GuestDir 'ui-run setup' 'ui-run' -Required:($uiSummary.result -eq 'passed')
+                        Save-M4GuestDir 'm3-e2e consent' 'm3-e2e' -Required:($uiSummary.result -eq 'passed')
                     } catch { $evidenceSaveFailed = $true; throw }
                 }
             } finally {
