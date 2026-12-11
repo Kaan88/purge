@@ -36,7 +36,7 @@ Inputs:
 
 1. **The best leftover cleaner on Windows, measured.** Purge should find more of each app's real leftovers than UT, BCU or any surveyed tool. It must never offer anything that existed before the install, anything another installed product still owns, or the user's own data as preselected.
 2. **Attribution from evidence, not names.** Every candidate carries typed evidence. A name match never preselects anything.
-3. **Everything is reversible.** Quarantine, lossless registry backup and a journal. Undo is one click, and each action type has its own inverse.
+3. **Undoable operations keep recovery data.** Quarantine, lossless registry backup and a journal support undo while the recovery data remains available. Permanent deletion cannot be undone.
 4. **Ready for an AI agent without depending on one.** One JSON API serves the UI, the CLI and a future MCP server. The agent proposes and vetoes; the engine proves; the user approves.
 5. **Native Windows 11 look** (WinUI 3, Fluent, Mica). The only performance priority is launch time.
 

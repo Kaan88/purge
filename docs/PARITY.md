@@ -9,7 +9,7 @@ to Rust. Rule: where BCU is better than UT, BCU's behavior wins. No UT code, bin
 
 Attribution: ported BCU logic keeps a `// Ported from BCU: <path>` comment, and `NOTICE` carries BCU's notice.
 
-Legend: **v1** = first release, **v2** = later, **—** = dropped (not useful for a private build).
+Legend: **v1** = first release, **v2** = later, **—** = dropped, **Not built** = not implemented, **Partial** = only the subset in Notes is implemented.
 
 ## Uninstaller (program list)
 
@@ -27,14 +27,14 @@ not reused.
 | Recently installed filter + highlight | v1 | `InfoAdders/InstallDateAdder.cs` | Popup on new programs → v2 |
 | Search / sort | v1 | — | |
 | Uninstall (run built-in uninstaller) | v1 | `UninstallerType`, `ApplicationUninstallerEntry` | |
-| Modify | v1 | `ModifyPath` | |
+| Modify / Repair | Not built | `ModifyPath` | No Modify or Repair action is available. |
 | Batch uninstall | v1 | `BulkUninstallTask` | BCU is better: queue, quiet mode, concurrency → follow BCU |
 | Silent/quiet uninstall | v1 | `NsisQuietUninstallStringGenerator`, `InnoSetupQuiet…`, `MsiUninstallStringGenerator`, `PredefinedAppQuiet…` | Not in UT; BCU extra |
 | Uninstall failed → offer cleanup | v1 | — | |
 | Running processes → offer terminate | v1 | `Junk/Containers/RunProcessJunk.cs` | |
 | Force removal (+ batch) | v1 | `Junk/*` with entry as input | Confirmation checkbox like UT |
 | Remove entry (+ batch) | v1 | registry key delete | |
-| Jump to: registry, install folder, website, browse location/source, search online | v1 | — | |
+| Jump to: registry, install folder, website, browse location/source, search online | Partial | — | Programs offers Open install folder and Search the web. The registry key is display-only; registry, website and install-source jumps are not built. Browse location opens the install folder. |
 | Microsoft Store apps | v1 | `Factory/StoreAppFactory.cs` | PackageManager, lazy tab; sparse packages linked only by external location or harvest |
 | Steam / Scoop / Chocolatey / Windows features | v2 | `SteamFactory`, `ScoopFactory`, `ChocolateyFactory`, `WindowsFeatureFactory` | BCU extras |
 | Export list to HTML | v2 | — | |
@@ -75,9 +75,13 @@ not reused.
 Trial/registration, update checker, Control Panel applet, Total Commander integration, UAC-bypass scheduled task
 (Purge uses an asInvoker UI + on-demand elevated broker; final consent in the broker; optional "always start as administrator"), interface languages (English only), System Tools menu shortcuts (cheap to add later).
 
-## AI cleanup (future)
+## Assistant: services, previews and outside clients
+
+Assistant services can be configured in Settings and built-in requests are previewed before sending. Outside clients connect through the MCP bridge. Outside clients need your permission to read each scan. After that, the client controls onward sharing.
+
+The broker supports report-only scanning of other user profiles, but the Settings control remains withheld pending a VM test.
 
 Deterministic scanners produce every candidate with its evidence. AI may propose probes and signatures; only
 engine evidence creates candidates; agent items are never preselected; AI evidence never raises a band; AI
 never executes (ENGINE_PLAN.md §8). A hard deny-list (Windows, System32, shared components, other installed apps'
-folders/keys) always applies, and everything deleted is backed up first.
+folders/keys) always applies, and permanent deletion of quarantined files cannot be undone.

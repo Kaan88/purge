@@ -169,7 +169,7 @@ pub fn header(
     bottom + 10.0
 }
 
-/// "Uninstalled 10:42 · scanned in 1.4 s · restorable for 30 days" (mockup), from what the page
+/// Uninstall time, scan time and file deletion eligibility, from what the page
 /// stamped; the model's line for a forced or stored scan.
 fn review_subtitle(l: &LeftoversModel, v: &View) -> String {
     let post = l
@@ -186,7 +186,7 @@ fn review_subtitle(l: &LeftoversModel, v: &View) -> String {
         parts.push(format!("scanned in {s:.1} s"));
     }
     parts.push(format!(
-        "restorable for {} days",
+        "held files eligible for deletion after {} days",
         purge_ui_model::pipeline::safety::PUT_BACK_DAYS
     ));
     parts.join(" \u{b7} ")

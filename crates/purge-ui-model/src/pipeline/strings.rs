@@ -347,7 +347,7 @@ pub fn running_text(names: &[String], processes: usize) -> String {
 pub const FOOTER_READY: &str = "The scan is in. The leftovers page shows what Purge found; nothing moves until you confirm there.";
 /// The footer while the pipeline runs.
 pub const FOOTER_RUNNING: &str =
-    "Nothing is moved or removed by Purge until you confirm the list on the leftovers page.";
+    "Purge moves nothing to quarantine until you confirm the list on the leftovers page.";
 
 /// Bar action: forced cleanup.
 pub const ACTION_FORCE: &str = "Run forced cleanup";
@@ -522,8 +522,8 @@ pub mod confirm {
     /// The restore-point box's label.
     pub const RESTORE_LABEL: &str = "Restore point for the cleanup step";
     /// The dialog's last line.
-    pub const NOTHING_MOVES: &str =
-        "Nothing is moved or removed by Purge until you confirm the list on the next page.";
+    pub const CONFIRM_LEFTOVERS: &str =
+        "Purge moves nothing to quarantine until you confirm the leftovers list.";
     /// The primary button.
     pub const UNINSTALL: &str = "Uninstall";
     /// The close button (the default).

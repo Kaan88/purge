@@ -76,16 +76,15 @@ pub const NOTHING_TO_DELETE: &str = "This cleanup has no quarantined files to de
 
 /// The opt-in of a whole cleanup's "Delete now" (DECISIONS 2026-11-24), off each time it is
 /// offered. It is a request: the broker asks for the backups in a prompt of their own.
-pub const ALSO_BACKUPS_TEXT: &str =
-    "Also delete its registry backups (its registry changes can then no longer be undone)";
+pub const ALSO_BACKUPS_TEXT: &str = "Also delete this cleanup's undo backups";
 /// The "Delete now" choice's intro once the files are gone.
-pub const DELETE_NOW_INTRO_BACKUPS: &str = "This cleanup's files are already deleted. Its registry backups are what is left; tick the box to delete them too.";
+pub const DELETE_NOW_INTRO_BACKUPS: &str = "Only undo backups remain. Tick the box to delete them.";
 /// The choice for a cleanup that only holds backups.
 pub const DELETE_NOW_BACKUPS_ONLY: &str = "This cleanup holds registry or other undo backups. Tick the box to review deleting them for good.";
 /// The choice for a legacy index entry that does not record what is held.
 pub const DELETE_NOW_CHECK_HELD: &str = "Purge checks whether this cleanup still holds any files. Its security prompt names everything it offers to delete for good.";
 /// The "Delete now" choice's intro.
-pub const DELETE_NOW_INTRO: &str = "Delete this cleanup’s quarantined files for good. The security prompt lists each file and asks you to approve the deletion.";
+pub const DELETE_NOW_INTRO: &str = "Delete this cleanup’s quarantined items for good. This cannot be undone. The security prompt lists the files and folders you can approve.";
 /// The "Delete now" choice's button.
 pub const CONTINUE_TO_PROMPT: &str = "Continue to the security prompt…";
 
@@ -94,7 +93,7 @@ pub const EXPIRED: &str = "Expired";
 /// Within [`super::WARN_DAYS`] of the file retention's end.
 pub const EXPIRING: &str = "Expiring";
 /// Files deleted, registry backups kept.
-pub const REGISTRY_ONLY: &str = "Registry undo only";
+pub const REGISTRY_ONLY: &str = "Only undo backups remain";
 /// Partly undone.
 pub const PARTLY_RESTORED: &str = "Partly restored";
 /// Everything can be put back.
@@ -138,11 +137,11 @@ pub fn expired_title(n: usize) -> String {
 
 /// The kept note of a purge.
 pub fn kept(n: u32) -> String {
-    if n == 1 {
-        "1 item kept. You declined it or Purge could not delete it.".into()
-    } else {
-        format!("{n} items kept. You declined them or Purge could not delete them.")
-    }
+    let verb = if n == 1 { "was" } else { "were" };
+    format!(
+        "{} {verb} not deleted. See History for each item's outcome.",
+        items(n)
+    )
 }
 
 /// "N item(s)".

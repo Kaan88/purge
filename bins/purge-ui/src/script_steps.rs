@@ -1890,6 +1890,13 @@ pub fn steps() -> Vec<Step> {
                 for k in 1..=5 {
                     has_id(app, Id("ConfirmStep", k))?;
                 }
+                let last = app
+                    .ctl(id("ConfirmLeftoversText"))
+                    .ok_or("no confirmation helper")?;
+                want(
+                    last.rect.bottom() + 4.0 <= app.view.confirm_area.bottom(),
+                    "confirmation helper clears the footer",
+                )?;
                 want(
                     app.focus.focused() == Some(id("ConfirmNotNowButton")),
                     format!(
@@ -4093,6 +4100,33 @@ pub fn steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "history-header-overlap-fixture",
+            act: |app, _| {
+                let selected = app.model.history.page.selected().map(|s| s.id.clone());
+                let mut index = purge_client::sample_history::index();
+                if let Some(session) = index
+                    .sessions
+                    .iter_mut()
+                    .find(|s| Some(&s.id) == selected.as_ref())
+                {
+                    session.app = format!("{} {}", session.app, "Long cleanup name ".repeat(12));
+                    session.owner = None;
+                }
+                let h = &mut app.model.history;
+                h.page.on_index(Ok(index), &h.clock);
+            },
+            check: |app| {
+                let room = app.view.page_content - app.view.page_area.h;
+                want(
+                    room > 100.0,
+                    format!("history fixture has {room:.1} DIP to scroll"),
+                )?;
+                Ok("a long cleanup name makes the pane scrollable".into())
+            },
+            settle: 700,
+            early: false,
+        },
+        Step {
             name: "history-strip-behind-header",
             act: |app, _| {
                 if let Some(button) = app.ctl(id("CheckInterrupted")).map(|c| c.rect)
@@ -4138,6 +4172,10 @@ pub fn steps() -> Vec<Step> {
         Step {
             name: "quarantine",
             act: |app, _| {
+                // Restore the ordinary sample names after the tall overlap fixture.
+                let h = &mut app.model.history;
+                h.page
+                    .on_index(Ok(purge_client::sample_history::index()), &h.clock);
                 // Leave Zoom's read items behind so the later watch check reads them afresh.
                 if let Some(key) = app
                     .model
@@ -4171,6 +4209,62 @@ pub fn steps() -> Vec<Step> {
                 want(q.batches().len() == 6, "six cleanups hold something")?;
                 want(q.review_button().enabled, "something is past its retention")?;
                 Ok(q.totals().to_string())
+            },
+            settle: 700,
+            early: false,
+        },
+        Step {
+            name: "quarantine-backups-only-select",
+            act: |app, _| {
+                let q = &mut app.model.quarantine;
+                q.selected = q
+                    .page
+                    .batches()
+                    .iter()
+                    .find(|b| b.name == "Adobe Reader XI")
+                    .map(|b| b.id.clone());
+            },
+            check: |app| {
+                want(
+                    app.model.quarantine.selected_at().is_some(),
+                    "backup-only cleanup selected",
+                )?;
+                has(app, "VDeleteNow")?;
+                Ok("backup-only cleanup selected".into())
+            },
+            settle: 700,
+            early: false,
+        },
+        Step {
+            name: "quarantine-backups-only-choice",
+            act: |app, cx| {
+                app.click(cx, id("VDeleteNow"));
+            },
+            check: |app| {
+                let flyout = app.ctl(id("DeleteNowFlyout")).ok_or("no delete choice")?;
+                want(
+                    flyout.label == "Only undo backups remain. Tick the box to delete them.",
+                    &flyout.label,
+                )?;
+                want(
+                    app.ctl(id("FlyoutContinue")).is_some_and(|c| c.disabled),
+                    "Continue waits for the tick",
+                )?;
+                delete_choice_fits(app)
+            },
+            settle: 700,
+            early: false,
+        },
+        Step {
+            name: "quarantine-backups-only-restore",
+            act: |app, _| {
+                let q = &mut app.model.quarantine;
+                q.flyout = None;
+                q.selected = q.page.batches().first().map(|b| b.id.clone());
+            },
+            check: |app| {
+                has(app, "VDeleteNow")?;
+                Ok("restored first cleanup".into())
             },
             settle: 700,
             early: false,
@@ -5562,7 +5656,7 @@ fn flow_steps() -> Vec<Step> {
                     .collect();
                 want(
                     net[1] == "In place: Leftovers go to quarantine first"
-                        && net[2].starts_with("In place: Put items back from History")
+                        && net[2].starts_with("In place: Put back held files from History")
                         && net.iter().all(|r| !r.starts_with("Done")),
                     format!("the safety net says {net:?}"),
                 )?;
@@ -6051,6 +6145,12 @@ fn appearance_steps() -> Vec<Step> {
                 want(
                     privacy == "Privacy",
                     format!("the next caption reads {privacy:?}"),
+                )?;
+                let fact = app.ctl(Id("PrivacyFact", 1)).ok_or("no privacy guidance")?;
+                want(
+                    fact.label.contains("Outside clients need your permission")
+                        && fact.rect.bottom() <= app.view.page_area.bottom(),
+                    "the privacy guidance is visible",
                 )?;
                 // The link's section stays current, though the next section's title is near.
                 want(

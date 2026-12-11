@@ -937,14 +937,9 @@ mod tests {
         let result = model.flow.leftovers.result().unwrap();
         assert_eq!(result.counts.pending_reboot, 1);
         assert!(result.locker_actions.is_empty());
-        assert!(
-            model
-                .flow
-                .leftovers
-                .result_title_text()
-                .contains(&ticked.to_string()),
-            "{}",
-            model.flow.leftovers.result_title_text()
+        assert_eq!(
+            model.flow.leftovers.result_title_text(),
+            "Cleanup partly finished"
         );
         let r = model.flow.leftovers.click_undo_all();
         model.flow.ltake(r);
