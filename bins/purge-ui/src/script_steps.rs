@@ -3312,6 +3312,67 @@ pub fn steps() -> Vec<Step> {
             settle: 700,
             early: false,
         },
+        // The waiting lines of Roll back and Resume, shown as they are while the administrator
+        // part starts (the sample never starts one, so the launch is answered here: "Not now").
+        Step {
+            name: "history-rollback-waiting-line",
+            act: |app, cx| {
+                let _ = app.model.history.page.recover(true);
+                app.view.page_dirty = true;
+                cx.request_redraw_all();
+            },
+            check: |app| recovery_waiting_bar(app, purge_ui_model::history::text::CONFIRM_ROLLBACK),
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "history-resume-waiting-line",
+            act: |app, cx| {
+                end_recovery_wait(app);
+                let _ = app.model.history.page.recover(false);
+                app.view.page_dirty = true;
+                cx.request_redraw_all();
+            },
+            check: |app| recovery_waiting_bar(app, purge_ui_model::history::text::CONFIRM_RESUME),
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "history-recovery-waiting-ended",
+            act: |app, cx| {
+                app.view.page_dirty = true;
+                cx.request_redraw_all();
+                end_recovery_wait(app);
+                // Choosing another cleanup and back clears the "not started" answer.
+                let h = &mut app.model.history.page;
+                let ids: Vec<_> = h
+                    .sessions()
+                    .iter()
+                    .map(|s| (s.id.clone(), s.interrupted))
+                    .collect();
+                if let (Some((other, _)), Some((interrupted, _))) =
+                    (ids.iter().find(|(_, i)| !i), ids.iter().find(|(_, i)| *i))
+                {
+                    h.select(other);
+                    h.select(interrupted);
+                }
+            },
+            check: |app| {
+                let h = &app.model.history.page;
+                want(
+                    !h.busy() && h.action_info().is_none() && h.action_error().is_none(),
+                    "the recovery wait left a bar behind",
+                )?;
+                want(
+                    h.selected().is_some_and(|s| s.interrupted),
+                    "the interrupted cleanup",
+                )?;
+                has(app, "RecoverRollBack")?;
+                Ok("back to the interrupted cleanup".to_string())
+            },
+            settle: 500,
+            early: false,
+        },
         Step {
             name: "history-list-view",
             act: |app, cx| {
@@ -7278,6 +7339,40 @@ fn shell_steps() -> Vec<Step> {
 // ---- forced removal (M4-FORCE-UI, docs/M4_PLAN.md F1 and F2) --------------------------------------
 
 /// Every bar's text on the page as the last frame declared it ("Title Message").
+/// The History page shows `line` as its waiting bar, inside the page.
+fn recovery_waiting_bar(app: &PurgeApp, line: &str) -> Result<String, String> {
+    let h = &app.model.history.page;
+    want(
+        h.waiting() == Some(line),
+        format!("waiting {:?}", h.waiting()),
+    )?;
+    let bar = app
+        .ctls
+        .iter()
+        .find(|c| c.id.0 == "InfoBarHost" && c.label.starts_with(line))
+        .ok_or_else(|| format!("no bar starting {line:?}: {:?}", bar_texts(app)))?;
+    let page = app.view.page_area;
+    let r = bar.rect;
+    want(
+        r.x >= page.x && r.right() <= page.right() + 0.5,
+        format!("the bar {r:?} leaves the page {page:?}"),
+    )?;
+    Ok(bar.label.clone())
+}
+
+/// Ends the History page's recovery wait: a pending launch is answered "Not now", a recovery
+/// already sent to a live link is answered as cancelled (the walk never sends either).
+fn end_recovery_wait(app: &mut PurgeApp) {
+    let page = &mut app.model.history.page;
+    let _ = page.on_launch(purge_ui_model::broker_link::BrokerLaunch {
+        started: false,
+        cancelled: true,
+        message: String::new(),
+        declined_explanation: true,
+    });
+    let _ = page.on_recovered(Err(purge_ui_model::CallError::Cancelled));
+}
+
 fn bar_texts(app: &PurgeApp) -> Vec<String> {
     app.ctls
         .iter()
