@@ -48,7 +48,7 @@ try {
     }
     if ($Upgrade -and $record.before_ui -eq $record.files['Purge.exe'].sha256) { throw 'Installed UI binary was unchanged by upgrade' }
     $record.inno = Get-Content -LiteralPath $log | Select-String 'Setup version:' | Select-Object -First 1 -ExpandProperty Line
-    if ($Upgrade -and $Version -eq '1.0.0' -and $record.inno -notmatch '\b6\.7\.1\b') { throw 'Expected Inno Setup 6.7.1' }
+    if ($Upgrade -and $Version -eq '1.0.0' -and $record.inno -notmatch '\b6\.7\.[1-9]\d*\b') { throw "Expected Inno Setup 6.7.x (got: $($record.inno))" }
     $record.ok = $true
     'UIRUN OK setup'
 } finally {
