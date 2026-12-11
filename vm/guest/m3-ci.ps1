@@ -49,7 +49,7 @@ function Get-M3CiSupportHashes($Support) {
 function Get-M3CiToken {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     $admin = ([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    $integ = ((& whoami.exe /groups) | Select-String 'Mandatory Label\\(\S+ \S+ Level)' | ForEach-Object { $_.Matches[0].Groups[1].Value }) -join ','
+    $integ = ((& (Join-Path $env:SystemRoot 'System32\whoami.exe') /groups) | Select-String 'Mandatory Label\\(\S+ \S+ Level)' | ForEach-Object { $_.Matches[0].Groups[1].Value }) -join ','
     [ordered]@{ user = $id.Name; admin = $admin; integrity = $integ }
 }
 
