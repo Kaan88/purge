@@ -2246,7 +2246,62 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
     Check 'm3-e2e empty plan: a bad app name is refused' $threw
     $m = @(Merge-E2eUninstallers @([pscustomobject]@{ pid = 10; name = 'unins000.exe'; il = 'high' }) @([pscustomobject]@{ pid = 10; name = 'unins000.exe'; il = 'unknown(5)' }, [pscustomobject]@{ pid = 11; name = '_iu14D2N.tmp'; il = 'high' }))
     Check 'm3-e2e watcher: the watcher''s record of a pid wins, the scan''s other pids are added' ($m.Count -eq 2 -and $m[0].il -ceq 'high' -and $m[1].pid -eq 11)
+    $m2 = @(Merge-E2eUninstallers @([pscustomobject]@{ pid = 12; name = 'msiexec.exe'; path = ''; il = 'exited'; user = '' }) @([pscustomobject]@{ pid = 12; name = 'msiexec.exe'; path = 'C:\Windows\System32\msiexec.exe'; il = 'high'; user = 'PC\tester' }))
+    Check 'm3-e2e watcher: an unresolved earlier record is upgraded when a later record resolves il/path' ($m2.Count -eq 1 -and $m2[0].il -ceq 'high' -and $m2[0].path -like '*msiexec.exe' -and $m2[0].user -ceq 'PC\tester')
     Check 'm3-e2e watcher: nothing seen is an empty list' (@(Merge-E2eUninstallers $null @()).Count -eq 0)
+    Check 'm3-e2e watcher match: interactive msiexec matches, session-0 msiexec service ignored' (
+        (Test-E2eUninstallerMatch 'msiexec.exe' 'C:\Windows\System32\msiexec.exe' '' 1) -and
+        -not (Test-E2eUninstallerMatch 'msiexec.exe' 'C:\Windows\System32\msiexec.exe' '' 0) -and
+        (Test-E2eUninstallerMatch 'custom.exe' 'C:\Program Files\App\custom.exe' 'C:\Program Files\App' 1) -and
+        -not (Test-E2eUninstallerMatch 'notepad.exe' 'C:\Windows\notepad.exe' 'C:\Program Files\App' 1)
+    )
+
+    # Live short-lived uninstaller test (120 ms lifetime, far shorter than the old ~840 ms CIM+300ms poll).
+    $shortDir = Join-Path $Work 'short-watch'
+    New-Item -ItemType Directory -Force -Path $shortDir | Out-Null
+    $shortCs = Join-Path $shortDir 'short.cs'
+    $shortExe = Join-Path $shortDir 'uninst.exe'
+    [IO.File]::WriteAllText($shortCs, 'class P { static void Main() { System.Threading.Thread.Sleep(120); } }', (New-Object Text.UTF8Encoding($false)))
+    $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+    $null = & $csc /nologo /target:exe "/out:$shortExe" $shortCs 2>&1
+    Check 'm3-e2e watcher live: compiled 120 ms dummy uninst.exe' (Test-Path -LiteralPath $shortExe -PathType Leaf)
+    if (Test-Path -LiteralPath $shortExe -PathType Leaf) {
+        $watchOut = Join-Path $shortDir 'uninstallers-watch.json'
+        $watchStop = Join-Path $shortDir 'watch.stop'
+        $runner = Join-Path $shortDir 'run-watch.ps1'
+        $sinceIso = (Get-Date).AddSeconds(-1).ToString('o')
+        $uiPath = (Join-Path $Guest 'm3-e2e-ui.ps1')
+        @(
+            ". '$uiPath'"
+            "`$null = Invoke-E2eUninstallerWatch -App 'short-test' -Since ([datetime]'$sinceIso') -Loc '$shortDir' -OutFile '$watchOut' -StopFile '$watchStop' -WaitSec 30 -PollMs 25 -EnableTrace `$true"
+        ) | Set-Content -LiteralPath $runner -Encoding ASCII
+        $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $wp = Start-Process -FilePath $psExe -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $runner) -PassThru -WindowStyle Hidden
+        try {
+            $readyAt = (Get-Date).AddSeconds(15)
+            while (-not (Test-Path -LiteralPath $watchOut -PathType Leaf) -and (Get-Date) -lt $readyAt) { Start-Sleep -Milliseconds 100 }
+            $spawnedPids = @()
+            for ($k = 0; $k -lt 3; $k++) {
+                $sp = Start-Process -FilePath $shortExe -PassThru -WindowStyle Hidden
+                $spawnedPids += $sp.Id
+                $null = $sp.WaitForExit(5000)
+                Start-Sleep -Milliseconds 80
+            }
+            Start-Sleep -Milliseconds 150
+            [IO.File]::WriteAllText($watchStop, 'stop')
+            $null = $wp.WaitForExit(15000)
+        } finally {
+            if (-not $wp.HasExited) { Stop-Process -Id $wp.Id -Force -ErrorAction SilentlyContinue }
+        }
+        $wDoc = if (Test-Path -LiteralPath $watchOut -PathType Leaf) { Get-Content -LiteralPath $watchOut -Raw -Encoding UTF8 | ConvertFrom-Json } else { $null }
+        $caught = @()
+        if ($wDoc -and $wDoc.procs) {
+            $caught = @($wDoc.procs | Where-Object { $spawnedPids -contains [int]$_.pid -and "$($_.name)" -ieq 'uninst.exe' -and (Test-E2eKnownIl "$($_.il)") -and "$($_.user)" })
+        }
+        Check 'm3-e2e watcher live: catches all 3 120 ms uninst.exe runs with resolved IL and user' (
+            $null -ne $wDoc -and $caught.Count -eq 3 -and $wDoc.stopped_by -ceq 'stop-file'
+        ) ("caught=$($caught.Count)/3 polls=$(if ($wDoc) { $wDoc.polls }) trace=$(if ($wDoc) { $wDoc.trace_active })")
+    }
 }
 
 # ------------------------------------------- rig.ps1 boot flake: Wait-Agent's stat error, Restore-Base retries once
@@ -2430,9 +2485,13 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
     $un = [regex]::Match($g, "(?s)\n    'ui-uninstall' \{.*?\n    \}").Value
     $cf = [regex]::Match($g, "(?s)\n    'ui-confirm' \{.*?\n    \}").Value
     $ws = [regex]::Match($g, "(?s)\n    'ui-wait-scan' \{.*?\n    \}").Value
+    $wu = [regex]::Match($g, "(?s)\n    'watch-uninstallers' \{.*?\n    \}").Value
     Check 'm3-e2e guest: the uninstaller watcher starts before Uninstall and before the confirm press; the scan stops and merges it' (
         $un -match '(?s)Start-E2eWatcher \$st\r?\n\s+\$rec\.invoked = Invoke-E2eElement \$w\.el' -and $cf -match '(?s)Start-E2eWatcher \$st\r?\n\s+\$rec\.invoked = Invoke-E2eElement \$btn' -and
         $ws -match 'Stop-E2eWatcher \$st' -and $ws -match 'Merge-E2eUninstallers' -and $g -match "(?s)'finish' \{.*Stop-E2eWatcher")
+    Check 'm3-e2e guest: watch-uninstallers uses real-time trace + 25 ms fast Win32 polling (not slow 300 ms CIM loop)' (
+        $wu -match 'Invoke-E2eUninstallerWatch' -and $wu -match '-PollMs\s+25' -and $wu -match '-EnableTrace\s+\$true' -and $wu -notmatch 'Start-Sleep\s+-Milliseconds\s+300'
+    )
     $sm = [regex]::Match($g, "(?s)\n    'msi-smoke' \{.*?\n    \}").Value
     Check 'm3-e2e guest: msi-smoke installs both packages with msiexec /i and wants exit 0 and the ARP entry' ($sm -match "foreach \(\`$v in '1603', '3010'\)" -and $sm -match "'/i `"'" -and $sm -match '\$r\.ok = \(\$r\.exit -eq 0 -and \$r\.arp\)' -and $sm -match 'M3E MSI-SMOKE')
     $cx = [regex]::Match($g, "(?s)\n    'capture-exec' \{.*?\n    \}")

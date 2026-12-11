@@ -110,15 +110,458 @@ function New-E2eEmptyExecDocs([string]$App, [uint64]$At) {
     [ordered]@{ session = $session; journal = $journal; report = (ConvertTo-Json $report -Depth 5) }
 }
 
+# Pure: whether a process name/path/session is an uninstaller we record for G7 / section 20 review.
+# Ignores session-0 msiexec.exe (the SYSTEM Windows Installer service, riglib.ps1:438).
+function Test-E2eUninstallerMatch([string]$Name, [string]$Path = '', [string]$Loc = '', [int]$SessionId = -1) {
+    if ("$Name" -ieq 'msiexec.exe' -and $SessionId -eq 0) { return $false }
+    $under = ($Loc -and $Path -and $Path.StartsWith($Loc.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase))
+    $named = ("$Name" -match '^(unins\d*|un_a|au_|uninstall|uninst|helper)\.exe$|^msiexec\.exe$|^_iu[0-9a-z]+\.tmp$')
+    ($under -or $named)
+}
+
+function Test-E2eKnownIl([string]$Il) {
+    $Il -in 'untrusted', 'low', 'medium', 'high', 'system'
+}
+
 # Pure: the uninstaller records of the background watcher ($Watch, its procs) and of ui-wait-scan's own polling ($List)
-# in one list, each pid once (the watcher's record first: it saw the process earlier).
+# in one list, each pid once (the watcher's record first: it saw the process earlier; if the earlier record lacked a
+# resolved integrity level or path and a later one has it, fill in the resolved fields).
 function Merge-E2eUninstallers($Watch, $List) {
     $out = New-Object System.Collections.ArrayList
+    $byPid = @{}
     foreach ($p in @(@($Watch) + @($List) | Where-Object { $_ })) {
-        if (@($out | Where-Object { "$($_.pid)" -eq "$($p.pid)" }).Count) { continue }
+        $k = "$($p.pid)"
+        if ($byPid.ContainsKey($k)) {
+            $cur = $byPid[$k]
+            if (-not (Test-E2eKnownIl "$($cur.il)") -and (Test-E2eKnownIl "$($p.il)")) {
+                $cur.il = $p.il
+                if (-not "$($cur.user)" -and "$($p.user)") { $cur.user = $p.user }
+            }
+            if (-not "$($cur.path)" -and "$($p.path)") { $cur.path = $p.path }
+            continue
+        }
+        $byPid[$k] = $p
         [void]$out.Add($p)
     }
     $out.ToArray()
+}
+
+# In-process Win32 uninstaller watcher: subscribes to kernel ETW Win32_ProcessStartTrace (zero polling gaps when
+# elevated) and pairs it with fast CreateToolhelp32Snapshot (~3 ms) polling + in-process token integrity lookup
+# (<0.2 ms, no m3sec.exe spawn latency). Loaded on demand so read-only host scorers pay no compilation cost.
+$script:E2eProcWatchLoaded = $false
+function Initialize-E2eProcWatch {
+    if ($script:E2eProcWatchLoaded -or ([type]'E2eProcWatch.Monitor' -as [type])) {
+        $script:E2eProcWatchLoaded = $true
+        return
+    }
+    $code = @'
+using System;
+using System.Collections.Generic;
+using System.Management;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace E2eProcWatch {
+    public sealed class ProcRecord {
+        public int pid;
+        public string name;
+        public string path;
+        public string start;
+        public string il;
+        public string user;
+        public int session;
+        public string source;
+    }
+
+    public sealed class Monitor : IDisposable {
+        private static readonly Regex NameRx = new Regex(
+            @"^(unins\d*|un_a|au_|uninstall|uninst|helper)\.exe$|^msiexec\.exe$|^_iu[0-9a-z]+\.tmp$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct PROCESSENTRY32W {
+            public uint dwSize;
+            public uint cntUsage;
+            public uint th32ProcessID;
+            public IntPtr th32DefaultHeapID;
+            public uint th32ModuleID;
+            public uint cntThreads;
+            public uint th32ParentProcessID;
+            public int pcPriClassBase;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szExeFile;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FILETIME {
+            public uint dwLowDateTime;
+            public uint dwHighDateTime;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool Process32FirstW(IntPtr snap, ref PROCESSENTRY32W pe);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool Process32NextW(IntPtr snap, ref PROCESSENTRY32W pe);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool QueryFullProcessImageNameW(IntPtr h, uint flags, StringBuilder buf, ref uint size);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetProcessTimes(IntPtr h, out FILETIME c, out FILETIME e, out FILETIME k, out FILETIME u);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool ProcessIdToSessionId(uint pid, out uint sessionId);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr h);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetTokenInformation(IntPtr token, int cls, IntPtr buf, int len, out int retLen);
+        [DllImport("advapi32.dll")]
+        private static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
+        [DllImport("advapi32.dll")]
+        private static extern IntPtr GetSidSubAuthority(IntPtr sid, uint index);
+
+        private readonly object _sync = new object();
+        private readonly DateTime _since;
+        private readonly string _locPrefix;
+        private readonly List<ProcRecord> _list = new List<ProcRecord>();
+        private readonly Dictionary<int, ProcRecord> _byPid = new Dictionary<int, ProcRecord>();
+        private ManagementEventWatcher _watcher;
+        public bool TraceActive { get; private set; }
+        public string TraceError { get; private set; }
+        public int TraceEvents { get; private set; }
+
+        public Monitor(DateTime since, string loc, bool enableTrace) {
+            _since = since;
+            string trimmed = string.IsNullOrEmpty(loc) ? "" : loc.TrimEnd('\\');
+            _locPrefix = trimmed.Length > 0 ? trimmed + "\\" : "";
+            TraceActive = false;
+            TraceError = "";
+            if (enableTrace) {
+                StartTrace();
+            }
+        }
+
+        private void StartTrace() {
+            try {
+                var scope = new ManagementScope(@"\\.\root\cimv2");
+                scope.Connect();
+                var query = new WqlEventQuery("SELECT ProcessID, ParentProcessID, ProcessName, SessionID, TIME_CREATED FROM Win32_ProcessStartTrace");
+                _watcher = new ManagementEventWatcher(scope, query);
+                _watcher.EventArrived += OnProcessStart;
+                _watcher.Start();
+                TraceActive = true;
+            } catch (Exception ex) {
+                TraceActive = false;
+                TraceError = ex.Message;
+                if (_watcher != null) {
+                    try { _watcher.Dispose(); } catch { }
+                    _watcher = null;
+                }
+            }
+        }
+
+        public static bool IsKnownIl(string il) {
+            return il == "untrusted" || il == "low" || il == "medium" || il == "high" || il == "system";
+        }
+
+        private bool Matches(string name, string path, int sessionId) {
+            if (string.Equals(name, "msiexec.exe", StringComparison.OrdinalIgnoreCase) && sessionId == 0) {
+                return false;
+            }
+            bool under = _locPrefix.Length > 0 && !string.IsNullOrEmpty(path) &&
+                path.StartsWith(_locPrefix, StringComparison.OrdinalIgnoreCase);
+            bool named = !string.IsNullOrEmpty(name) && NameRx.IsMatch(name);
+            return under || named;
+        }
+
+        private static string ReadIntegrity(IntPtr hProcess) {
+            IntPtr tok;
+            if (!OpenProcessToken(hProcess, 0x8, out tok)) {
+                return "unknown(open " + Marshal.GetLastWin32Error() + ")";
+            }
+            try {
+                int len;
+                GetTokenInformation(tok, 25, IntPtr.Zero, 0, out len);
+                if (len <= 0) { return "unknown(info " + Marshal.GetLastWin32Error() + ")"; }
+                IntPtr buf = Marshal.AllocHGlobal(len);
+                try {
+                    if (!GetTokenInformation(tok, 25, buf, len, out len)) {
+                        return "unknown(info " + Marshal.GetLastWin32Error() + ")";
+                    }
+                    IntPtr sid = Marshal.ReadIntPtr(buf);
+                    int n = Marshal.ReadByte(GetSidSubAuthorityCount(sid));
+                    int rid = Marshal.ReadInt32(GetSidSubAuthority(sid, (uint)(n - 1)));
+                    if (rid >= 0x4000) return "system";
+                    if (rid >= 0x3000) return "high";
+                    if (rid >= 0x2000) return "medium";
+                    if (rid >= 0x1000) return "low";
+                    return "untrusted";
+                } finally {
+                    Marshal.FreeHGlobal(buf);
+                }
+            } finally {
+                CloseHandle(tok);
+            }
+        }
+
+        private static string ReadUser(IntPtr hProcess) {
+            IntPtr tok;
+            if (!OpenProcessToken(hProcess, 0x8, out tok)) { return ""; }
+            try {
+                using (var id = new WindowsIdentity(tok)) {
+                    return id.Name ?? "";
+                }
+            } catch {
+                return "";
+            } finally {
+                CloseHandle(tok);
+            }
+        }
+
+        private static bool ProbeProcess(uint pid, out string path, out DateTime created, out int sessionId, out string il, out string user) {
+            path = "";
+            created = DateTime.MinValue;
+            sessionId = -1;
+            il = "";
+            user = "";
+            uint sid;
+            if (ProcessIdToSessionId(pid, out sid)) { sessionId = (int)sid; }
+            IntPtr h = OpenProcess(0x1000, false, pid);
+            if (h == IntPtr.Zero) {
+                il = "unknown(open process " + Marshal.GetLastWin32Error() + ")";
+                return false;
+            }
+            try {
+                var sb = new StringBuilder(1024);
+                uint sz = (uint)sb.Capacity;
+                if (QueryFullProcessImageNameW(h, 0, sb, ref sz)) {
+                    path = sb.ToString();
+                }
+                FILETIME c, e, k, u;
+                if (GetProcessTimes(h, out c, out e, out k, out u)) {
+                    long ft = ((long)c.dwHighDateTime << 32) | c.dwLowDateTime;
+                    if (ft > 0) { created = DateTime.FromFileTime(ft); }
+                }
+                il = ReadIntegrity(h);
+                user = ReadUser(h);
+                return true;
+            } finally {
+                CloseHandle(h);
+            }
+        }
+
+        private void AddOrUpgrade(ProcRecord rec) {
+            lock (_sync) {
+                ProcRecord cur;
+                if (_byPid.TryGetValue(rec.pid, out cur)) {
+                    if (!IsKnownIl(cur.il) && IsKnownIl(rec.il)) {
+                        cur.il = rec.il;
+                        if (string.IsNullOrEmpty(cur.user) && !string.IsNullOrEmpty(rec.user)) { cur.user = rec.user; }
+                    }
+                    if (string.IsNullOrEmpty(cur.path) && !string.IsNullOrEmpty(rec.path)) { cur.path = rec.path; }
+                    return;
+                }
+                _byPid[rec.pid] = rec;
+                _list.Add(rec);
+            }
+        }
+
+        private void OnProcessStart(object sender, EventArrivedEventArgs args) {
+            try {
+                var ev = args.NewEvent;
+                int pid = Convert.ToInt32(ev["ProcessID"]);
+                string name = Convert.ToString(ev["ProcessName"]) ?? "";
+                int evSession = -1;
+                try {
+                    object sObj = ev["SessionID"];
+                    if (sObj != null) { evSession = Convert.ToInt32(sObj); }
+                } catch { }
+                DateTime evTime = DateTime.Now;
+                try {
+                    object tObj = ev["TIME_CREATED"];
+                    if (tObj != null) {
+                        long ft = Convert.ToInt64(tObj);
+                        if (ft > 0) { evTime = DateTime.FromFileTime(ft); }
+                    }
+                } catch { }
+
+                lock (_sync) { TraceEvents++; }
+
+                // Skip quick non-matches when no install-location prefix is watched.
+                bool namedHit = !string.IsNullOrEmpty(name) && NameRx.IsMatch(name);
+                if (!namedHit && _locPrefix.Length == 0) { return; }
+
+                string path; DateTime created; int probeSession; string il; string user;
+                bool opened = ProbeProcess((uint)pid, out path, out created, out probeSession, out il, out user);
+                int sessionId = evSession >= 0 ? evSession : probeSession;
+                if (!Matches(name, path, sessionId)) { return; }
+                DateTime start = created != DateTime.MinValue ? created : evTime;
+                if (start < _since.AddSeconds(-2)) { return; }
+                AddOrUpgrade(new ProcRecord {
+                    pid = pid,
+                    name = name,
+                    path = path,
+                    start = start.ToString("o"),
+                    il = opened ? il : "exited",
+                    user = user,
+                    session = sessionId,
+                    source = "trace"
+                });
+            } catch { }
+        }
+
+        public void Poll() {
+            IntPtr snap = CreateToolhelp32Snapshot(0x00000002, 0);
+            if (snap == IntPtr.Zero || snap == new IntPtr(-1)) { return; }
+            try {
+                var pe = new PROCESSENTRY32W();
+                pe.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
+                if (!Process32FirstW(snap, ref pe)) { return; }
+                do {
+                    int pid = (int)pe.th32ProcessID;
+                    if (pid <= 4) { continue; }
+                    string name = pe.szExeFile ?? "";
+                    bool namedHit = NameRx.IsMatch(name);
+                    if (!namedHit && _locPrefix.Length == 0) { continue; }
+                    lock (_sync) {
+                        ProcRecord cur;
+                        if (_byPid.TryGetValue(pid, out cur) && IsKnownIl(cur.il) && !string.IsNullOrEmpty(cur.path)) {
+                            continue;
+                        }
+                    }
+                    string path; DateTime created; int sessionId; string il; string user;
+                    if (!ProbeProcess((uint)pid, out path, out created, out sessionId, out il, out user)) { continue; }
+                    if (created == DateTime.MinValue || created < _since) { continue; }
+                    if (!Matches(name, path, sessionId)) { continue; }
+                    AddOrUpgrade(new ProcRecord {
+                        pid = pid,
+                        name = name,
+                        path = path,
+                        start = created.ToString("o"),
+                        il = il,
+                        user = user,
+                        session = sessionId,
+                        source = "poll"
+                    });
+                } while (Process32NextW(snap, ref pe));
+            } finally {
+                CloseHandle(snap);
+            }
+        }
+
+        public ProcRecord[] Snapshot() {
+            lock (_sync) {
+                var copy = new ProcRecord[_list.Count];
+                for (int i = 0; i < _list.Count; i++) {
+                    var r = _list[i];
+                    copy[i] = new ProcRecord {
+                        pid = r.pid, name = r.name, path = r.path, start = r.start,
+                        il = r.il, user = r.user, session = r.session, source = r.source
+                    };
+                }
+                return copy;
+            }
+        }
+
+        public static ProcRecord[] PollOnce(DateTime since, string loc) {
+            using (var m = new Monitor(since, loc, false)) {
+                m.Poll();
+                return m.Snapshot();
+            }
+        }
+
+        public void Dispose() {
+            if (_watcher != null) {
+                try { _watcher.Stop(); } catch { }
+                try { _watcher.Dispose(); } catch { }
+                _watcher = null;
+            }
+        }
+    }
+}
+'@
+    Add-Type -TypeDefinition $code -ReferencedAssemblies 'System.Management' -ErrorAction Stop
+    $script:E2eProcWatchLoaded = $true
+}
+
+function New-E2eUninstallerMonitor([datetime]$Since, [string]$Loc = '', [bool]$EnableTrace = $true) {
+    Initialize-E2eProcWatch
+    New-Object E2eProcWatch.Monitor($Since, $Loc, $EnableTrace)
+}
+
+# Runs the detached uninstaller watch loop (real-time Win32_ProcessStartTrace + fast 25 ms Toolhelp32 poll),
+# rewriting $OutFile whenever a new process is caught or an integrity level resolves, until $StopFile or $WaitSec.
+function Invoke-E2eUninstallerWatch {
+    param(
+        [Parameter(Mandatory)][string]$App,
+        [Parameter(Mandatory)][datetime]$Since,
+        [string]$Loc = '',
+        [Parameter(Mandatory)][string]$OutFile,
+        [Parameter(Mandatory)][string]$StopFile,
+        [int]$WaitSec = 3600,
+        [int]$PollMs = 25,
+        [bool]$EnableTrace = $true
+    )
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $writeDoc = {
+        param($d)
+        $json = ConvertTo-Json -InputObject $d -Depth 6
+        [IO.File]::WriteAllText($OutFile, $json, $utf8)
+    }
+    $mon = New-E2eUninstallerMonitor -Since $Since -Loc $Loc -EnableTrace $EnableTrace
+    $doc = [ordered]@{
+        schema = 'purge.rig.m3e2e.watch/1'
+        app = $App
+        pid = $PID
+        since = $Since.ToString('o')
+        started = (Get-Date).ToString('o')
+        ended = $null
+        stopped_by = $null
+        trace_active = [bool]$mon.TraceActive
+        trace_error = "$($mon.TraceError)"
+        trace_events = 0
+        polls = 0
+        procs = @()
+    }
+    $lastSig = ''
+    $deadline = (Get-Date).AddSeconds($(if ($WaitSec -gt 0) { $WaitSec } else { 3600 }))
+    try {
+        & $writeDoc $doc
+        while ($true) {
+            if (Test-Path -LiteralPath $StopFile) { $doc.stopped_by = 'stop-file'; break }
+            if ((Get-Date) -ge $deadline) { $doc.stopped_by = 'timeout'; break }
+            try { $mon.Poll() } catch { }
+            $doc.polls++
+            $snap = @($mon.Snapshot() | ForEach-Object {
+                [ordered]@{ pid = $_.pid; name = $_.name; path = $_.path; start = $_.start; il = $_.il; user = $_.user; source = $_.source }
+            })
+            $sig = (@($snap | ForEach-Object { "$($_.pid)|$($_.il)|$($_.path)" }) -join ';')
+            if ($sig -cne $lastSig) {
+                $lastSig = $sig
+                $doc.procs = $snap
+                $doc.trace_events = $mon.TraceEvents
+                & $writeDoc $doc
+            }
+            Start-Sleep -Milliseconds $PollMs
+        }
+        try { $mon.Poll() } catch { }
+        $doc.procs = @($mon.Snapshot() | ForEach-Object {
+            [ordered]@{ pid = $_.pid; name = $_.name; path = $_.path; start = $_.start; il = $_.il; user = $_.user; source = $_.source }
+        })
+        $doc.trace_events = $mon.TraceEvents
+        $doc.ended = (Get-Date).ToString('o')
+        & $writeDoc $doc
+    } finally {
+        $mon.Dispose()
+    }
+    $doc
 }
 
 # Pure: the exit code a step detail or a bar names ("Finished, exit code 3010", "... exit code 1603. ..."), or $null.

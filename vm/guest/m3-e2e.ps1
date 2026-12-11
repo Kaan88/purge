@@ -418,15 +418,32 @@ function Invoke-E2eLaunch($A, $Main) {
 
 # The uninstallers the UI started: processes newer than $Since whose image lies under the install location, or whose
 # name says uninstaller (unins*.exe and the _iu*.tmp copy Inno runs from %TEMP%, NSIS's Un_A.exe / Au_.exe, Mozilla's
-# helper.exe, msiexec.exe, the fixture's uninst.exe); each is
-# recorded once with its integrity (m3sec procinfo).
+# helper.exe, msiexec.exe outside session 0, the fixture's uninst.exe); each is recorded once with its integrity.
 function Update-E2eUninstallers($List, [datetime]$Since, [string]$Loc) {
+    $fast = $null
+    try {
+        Initialize-E2eProcWatch
+        $fast = @([E2eProcWatch.Monitor]::PollOnce($Since, $Loc))
+    } catch { $fast = $null }
+    if ($null -ne $fast) {
+        foreach ($p in $fast) {
+            $cur = $List | Where-Object { $_.pid -eq $p.pid } | Select-Object -First 1
+            if ($cur) {
+                if (-not (Test-E2eKnownIl "$($cur.il)") -and (Test-E2eKnownIl "$($p.il)")) {
+                    $cur.il = $p.il
+                    if (-not "$($cur.user)" -and "$($p.user)") { $cur.user = $p.user }
+                }
+                if (-not "$($cur.path)" -and "$($p.path)") { $cur.path = $p.path }
+                continue
+            }
+            [void]$List.Add([ordered]@{ pid = $p.pid; name = $p.name; path = $p.path; start = "$($p.start)"; il = "$($p.il)"; user = "$($p.user)"; source = "$($p.source)" })
+        }
+        return
+    }
     foreach ($p in @(Get-ProcList | Where-Object { $_.start -ge $Since -and $_.path })) {
         $seen = @($List | Where-Object { $_.pid -eq $p.pid }).Count
         if ($seen) { continue }
-        $under = ($Loc -and $p.path.StartsWith($Loc.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase))
-        $named = ("$($p.name)" -match '^(unins\d*|un_a|au_|uninstall|uninst|helper)\.exe$|^msiexec\.exe$|^_iu[0-9a-z]+\.tmp$')
-        if (-not ($under -or $named)) { continue }
+        if (-not (Test-E2eUninstallerMatch "$($p.name)" "$($p.path)" $Loc ([int]$p.session))) { continue }
         $f = Join-Path $AD "proc-$($p.pid).json"
         $null = Invoke-Sec @('procinfo', "$($p.pid)", $f) 20
         $pi = Read-Json $f
@@ -1159,26 +1176,13 @@ switch ($Phase) {
     }
 
     'watch-uninstallers' {
-        # Detached (Start-E2eWatcher), never a host job: polls the uninstallers (Update-E2eUninstallers) until the stop
-        # file, or -WaitSec, and rewrites uninstallers-watch.json whenever its list grows (once more at the end).
-        # Reads state.json once, writes only its own file and the proc-<pid>.json records.
+        # Detached (Start-E2eWatcher), never a host job: subscribes to real-time Win32_ProcessStartTrace (zero poll
+        # gaps when elevated) plus fast 25 ms Toolhelp32 polling (Invoke-E2eUninstallerWatch in m3-e2e-ui.ps1) until
+        # the stop file or -WaitSec, rewriting uninstallers-watch.json whenever its list grows or resolves an IL.
         $since = $(if ($st.watch_since) { [datetime]$st.watch_since } else { (Get-Date).AddSeconds(-5) })
         $loc = "$($st.program.loc)"
-        $list = New-Object System.Collections.ArrayList
-        $doc = [ordered]@{ schema = 'purge.rig.m3e2e.watch/1'; app = $App; pid = $PID; since = $since.ToString('o'); started = (NowIso); ended = $null; stopped_by = $null; polls = 0; procs = @() }
-        $deadline = (Get-Date).AddSeconds($(if ($WaitSec) { $WaitSec } else { 3600 }))
-        $n = -1
-        while ($true) {
-            if (Test-Path -LiteralPath $E2eWatchStop) { $doc.stopped_by = 'stop-file'; break }
-            if ((Get-Date) -ge $deadline) { $doc.stopped_by = 'timeout'; break }
-            try { Update-E2eUninstallers $list $since $loc } catch { Log "!! watch: $($_.Exception.Message)" }
-            $doc.polls++
-            if ($list.Count -ne $n) { $n = $list.Count; $doc.procs = @($list); Write-JsonFile $doc $E2eWatchFile 6 }
-            Start-Sleep -Milliseconds 300
-        }
-        $doc.ended = NowIso; $doc.procs = @($list)
-        Write-JsonFile $doc $E2eWatchFile 6
-        Log "watch: $($list.Count) uninstaller(s) in $($doc.polls) polls, stopped by $($doc.stopped_by)"
+        $doc = Invoke-E2eUninstallerWatch -App $App -Since $since -Loc $loc -OutFile $E2eWatchFile -StopFile $E2eWatchStop -WaitSec $(if ($WaitSec) { $WaitSec } else { 3600 }) -PollMs 25 -EnableTrace $true
+        Log "watch: $(@($doc.procs).Count) uninstaller(s) in $($doc.polls) polls (trace=$($doc.trace_active) events=$($doc.trace_events)), stopped by $($doc.stopped_by)"
     }
 
     'msi-smoke' {
