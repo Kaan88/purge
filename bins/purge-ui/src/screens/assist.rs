@@ -303,6 +303,9 @@ fn prompt_field(
     label: &str,
     blink: Option<std::time::Duration>,
 ) {
+    if ui.measuring_body {
+        return;
+    }
     let pal = ui.pal;
     let focused = ui.focus.is_focused(edit.id);
     if !focused {
