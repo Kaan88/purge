@@ -87,6 +87,27 @@ $record = [ordered]@{ phase = $Phase; app = $App; time = (NowIso); ok = $false }
 
 function Read-M4Json([string]$File) { Get-Content -LiteralPath $File -Raw -Encoding UTF8 | ConvertFrom-Json }
 
+# AccessKit Role::ListItem nodes built via a11y::text (Role::Entry, e.g. Step_2 in StepperHost)
+# expose their text via ValuePattern.Current.Value while NameProperty is empty (app.rs:3495-3499;
+# accesskit_windows node.rs:404-413, 592-612). Check Name first, then ValuePattern, then HelpText.
+function Get-M4ElementText($El) {
+    if (-not $El) { return '' }
+    $n = Get-E2eName $El
+    if (-not [string]::IsNullOrWhiteSpace($n)) { return $n }
+    $vp = $null
+    try {
+        if ($El.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+            $v = "$($vp.Current.Value)"
+            if (-not [string]::IsNullOrWhiteSpace($v)) { return $v }
+        }
+    } catch { }
+    try {
+        $ht = "$($El.Current.HelpText)"
+        if (-not [string]::IsNullOrWhiteSpace($ht)) { return $ht }
+    } catch { }
+    return ''
+}
+
 function Invoke-M4Control([string]$Id, [int]$TimeoutSec = 25) {
     $w = Wait-E2eElement { Find-E2eById $win $Id } $TimeoutSec -Enabled
     if (-not $w -or -not (Invoke-E2eElement $w.el)) { throw "Could not invoke $Id" }
@@ -241,35 +262,45 @@ $windowsRefusal = 'This is a Windows folder or a folder Purge protects, so it ca
 
 if ($Phase -eq 'watch-step2') {
     $seenList = New-Object 'System.Collections.Generic.List[string]'
+    $errList = New-Object 'System.Collections.Generic.List[string]'
     $skippedText = ''
+    $polls = 0
     $deadline = (Get-Date).AddSeconds(240)
-    $doc = [ordered]@{ started = (NowIso); ended = $null; texts = @(); skipped_text = '' }
+    $doc = [ordered]@{ started = (NowIso); ended = $null; polls = 0; texts = @(); skipped_text = ''; errors = @() }
+    $cachedWin = $null
     while ((Get-Date) -lt $deadline) {
         if (Test-Path -LiteralPath $step2WatchStop) { break }
+        $polls++
         try {
-            $proc = Get-Process -Name 'Purge' -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($proc) {
-                $w = Get-E2eWindow $proc.Id 2
-                if ($w) {
-                    $s2 = Find-E2eById $w 'Step_2'
-                    if ($s2) {
-                        $t = Get-E2eName $s2
-                        if ($t -and -not $seenList.Contains($t)) {
-                            [void]$seenList.Add($t)
-                            if ($t -match 'Not run,\s*skipped') { $skippedText = $t }
-                            $doc.texts = @($seenList)
-                            $doc.skipped_text = $skippedText
-                            Write-JsonFile $doc $step2WatchFile
-                        }
+            if (-not $cachedWin) {
+                $proc = Get-Process -Name 'Purge' -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($proc) { $cachedWin = Get-E2eWindow $proc.Id 2 }
+            }
+            if ($cachedWin) {
+                $s2 = Find-E2eById $cachedWin 'Step_2'
+                if ($s2) {
+                    $t = Get-M4ElementText $s2
+                    if ($t -and -not $seenList.Contains($t)) {
+                        [void]$seenList.Add($t)
+                        if ($t -match 'Not run,\s*skipped') { $skippedText = $t }
+                        $doc.polls = $polls
+                        $doc.texts = @($seenList)
+                        $doc.skipped_text = $skippedText
+                        Write-JsonFile $doc $step2WatchFile
                     }
                 }
             }
-        } catch { }
-        Start-Sleep -Milliseconds 250
+        } catch {
+            $cachedWin = $null
+            if ($errList.Count -lt 5) { [void]$errList.Add($_.Exception.Message) }
+        }
+        Start-Sleep -Milliseconds 200
     }
     $doc.ended = NowIso
+    $doc.polls = $polls
     $doc.texts = @($seenList)
     $doc.skipped_text = $skippedText
+    $doc.errors = @($errList)
     Write-JsonFile $doc $step2WatchFile
     exit 0
 }
@@ -308,7 +339,7 @@ try {
                 $seen = Watch-E2eWindow $win {
                     $s2 = Find-E2eById $win 'Step_2'
                     if ($s2) {
-                        $t = Get-E2eName $s2
+                        $t = Get-M4ElementText $s2
                         if ($t -and $t -match 'Not run,\s*skipped') { $script:capturedStep2 = $t }
                     }
                     $texts = @(Get-E2eTexts $win)
@@ -340,19 +371,35 @@ try {
             if (-not $record.forced_banner -or -not $record.step2_skipped -or $ticks.Count -le 0 -or $ticked.Count -ne 0) {
                 throw "Expected Step_2 skipped and Forced scan with >0 rows and 0 ticks; subtitle='$subtitle' step2='$step2Text' total=$($ticks.Count) ticked=$($ticked.Count)"
             }
-            # Hand-tick exactly one file belonging to Notepad++; restore prior state on inspected rows.
+            # Hand-tick exactly one file-system item belonging to Notepad++ (prefer leaf file; else folder with a file).
             $choice = $null
+            $dirFallback = $null
             foreach ($r in @($ticks | Where-Object { $_.enabled })) {
                 Show-M4LeftoverRow $r
                 $p = Get-E2eName (Find-E2eById $win 'DPath')
-                if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) {
+                if (-not $p) { continue }
+                if (Test-Path -LiteralPath $p -PathType Leaf) {
                     $choice = $r
                     $record.selected_path = $p
+                    $record.hash_path = $p
                     $record.selected_sha256 = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash
                     break
                 }
+                if (-not $dirFallback -and (Test-Path -LiteralPath $p -PathType Container)) {
+                    $firstFile = Get-ChildItem -LiteralPath $p -Recurse -File -Force -ErrorAction SilentlyContinue |
+                        Sort-Object FullName | Select-Object -First 1
+                    if ($firstFile) {
+                        $dirFallback = [ordered]@{ row = $r; path = $p; hash_path = $firstFile.FullName; sha = (Get-FileHash -LiteralPath $firstFile.FullName -Algorithm SHA256).Hash }
+                    }
+                }
             }
-            if (-not $choice) { throw 'No movable file row found in forced scan of Notepad++' }
+            if (-not $choice -and $dirFallback) {
+                $choice = $dirFallback.row
+                $record.selected_path = $dirFallback.path
+                $record.hash_path = $dirFallback.hash_path
+                $record.selected_sha256 = $dirFallback.sha
+            }
+            if (-not $choice) { throw 'No movable file-system row found in forced scan of Notepad++' }
             foreach ($t in @(Read-M4Ticks)) {
                 if (($t.state -eq 'On') -ne ($t.id -eq $choice.id)) {
                     $null = Invoke-M4Control $t.id
@@ -410,17 +457,20 @@ try {
             $win = Get-M4PurgeWindow
             $sel = Read-M4Json (Join-Path $out 'forced-program-selected.json')
             $hist = Read-M4Json (Join-Path $out 'forced-program-history.json')
+            $hashPath = if ($sel.PSObject.Properties['hash_path'] -and $sel.hash_path) { "$($sel.hash_path)" } else { "$($sel.selected_path)" }
             $deadline = (Get-Date).AddSeconds(90)
-            while ((Get-Date) -lt $deadline -and -not (Test-Path -LiteralPath $sel.selected_path -PathType Leaf)) {
+            while ((Get-Date) -lt $deadline -and -not (Test-Path -LiteralPath $hashPath -PathType Leaf)) {
                 Start-Sleep -Milliseconds 500
             }
-            if (-not (Test-Path -LiteralPath $sel.selected_path -PathType Leaf)) {
-                throw "Restored file not found at $($sel.selected_path)"
+            if (-not (Test-Path -LiteralPath $hashPath -PathType Leaf)) {
+                throw "Restored file not found at $hashPath"
             }
-            $restoredSha = (Get-FileHash -LiteralPath $sel.selected_path -Algorithm SHA256).Hash
+            Start-Sleep -Seconds 2
+            $restoredSha = (Get-FileHash -LiteralPath $hashPath -Algorithm SHA256).Hash
             $journalDir = Join-Path $out 'journals'
             $null = Copy-M2Session $hist.session $journalDir 'forced-program-restored'
             $record.selected_path = $sel.selected_path
+            $record.hash_path = $hashPath
             $record.file_gone_after_move = [bool]$hist.file_gone_after_move
             $record.before_sha256 = $sel.selected_sha256
             $record.after_sha256 = $restoredSha
