@@ -3,6 +3,7 @@
 //! last frame put the things the pointer can take hold of. None of it is the application's data:
 //! that is `model`.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use mdshared_ui::dropdown::Dropdown;
@@ -490,11 +491,18 @@ pub struct View {
     pub left_scroll: SmoothScroll,
     pub left_area: Rect,
     pub left_content: f32,
+    /// Which scan owns the review list offset, including while a move is pending.
+    pub review_scan: Option<u64>,
     pub reveal_leftover: Option<purge_rpc::methods::CandidateRef>,
     /// A search result to reveal once the Programs list has its new layout.
     pub reveal_program: Option<purge_model::ProgramId>,
     /// A page's own scroll (Settings, History's detail), by page.
     pub page_scroll: SmoothScroll,
+    /// The list and body offsets of pages other than the one currently open.
+    page_scrolls: HashMap<Page, (SmoothScroll, SmoothScroll)>,
+    pub scroll_page: Option<Page>,
+    pub storage_session: Option<purge_model::exec::session::SessionId>,
+    pub history_reveal: Option<purge_model::exec::session::SessionId>,
     pub prefs_save_failed: bool,
     keep_error: Option<(KeepErrorContext, &'static str)>,
     pub page_area: Rect,
@@ -521,6 +529,7 @@ pub struct View {
     pub ev_scroll: SmoothScroll,
     pub ev_area: Rect,
     pub ev_content: f32,
+    pub evidence_item: Option<(u64, purge_rpc::methods::CandidateRef)>,
     /// The page and theme the last frame drew, to start the entrance when the page changes.
     pub shown: Option<(Page, ThemeChoice)>,
     /// The sidebar's width the last frame drew: while it moves, a page switch ends.
@@ -620,6 +629,7 @@ pub struct View {
     pub details_scroll: SmoothScroll,
     pub details_area: Rect,
     pub details_content: f32,
+    pub details_program: Option<ProgramId>,
     /// The list of the dialog open over Programs ("Selected programs", a list of programs to
     /// inspect): its offset, where it shows and how tall its rows are together.
     pub pdialog_scroll: SmoothScroll,
@@ -636,6 +646,20 @@ pub struct View {
 }
 
 impl View {
+    pub fn switch_scroll_page(&mut self, from: Page, to: Page) {
+        self.page_scrolls.insert(
+            from,
+            (
+                std::mem::take(&mut self.left_scroll),
+                std::mem::take(&mut self.page_scroll),
+            ),
+        );
+        if let Some((left, body)) = self.page_scrolls.remove(&to) {
+            self.left_scroll = left;
+            self.page_scroll = body;
+        }
+    }
+
     pub fn set_keep_error(&mut self, model: &Model, message: Option<&'static str>) {
         self.keep_error = message.map(|message| (KeepErrorContext::of(model), message));
     }
@@ -682,11 +706,16 @@ impl View {
             dds: Dropdowns::new(),
             commands_open: true,
             left_scroll: SmoothScroll::new(),
+            review_scan: None,
             left_area: Rect::default(),
             left_content: 0.0,
             reveal_leftover: None,
             reveal_program: None,
             page_scroll: SmoothScroll::new(),
+            page_scrolls: HashMap::new(),
+            scroll_page: None,
+            storage_session: None,
+            history_reveal: None,
             prefs_save_failed: false,
             keep_error: None,
             items_revealed: None,
@@ -695,6 +724,7 @@ impl View {
             run: RunStamps::new(),
             ask: None,
             ev_scroll: SmoothScroll::new(),
+            evidence_item: None,
             ev_area: Rect::default(),
             ev_content: 0.0,
             page_area: Rect::default(),
@@ -743,6 +773,7 @@ impl View {
             tiles: Vec::new(),
             tiles_labelled: Vec::new(),
             details_scroll: SmoothScroll::new(),
+            details_program: None,
             details_area: Rect::default(),
             details_content: 0.0,
             pdialog_scroll: SmoothScroll::new(),

@@ -747,6 +747,7 @@ pub struct History {
     pub page: HistoryModel,
     /// What the page asked for and `link` has not sent yet.
     pub out: Vec<HistoryCall>,
+    pub open_cleanup: Option<SessionId>,
     /// The clock of the last answer; read again from `now` at each answer.
     pub clock: LocalClock,
     now: fn() -> LocalClock,
@@ -759,6 +760,7 @@ impl History {
         History {
             page: HistoryModel::new(),
             out: Vec::new(),
+            open_cleanup: None,
             clock: now(),
             now,
             dismissed: Vec::new(),
