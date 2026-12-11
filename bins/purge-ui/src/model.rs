@@ -1184,6 +1184,7 @@ impl Model {
         if r.is_empty() {
             return false;
         }
+        self.flow.external_shown = false;
         self.flow.take(r);
         self.page = Page::Pipeline;
         true

@@ -25,7 +25,7 @@ pub(crate) mod assist;
 mod footprint;
 pub(crate) mod history;
 mod intake;
-mod leftovers;
+pub(crate) mod leftovers;
 // UI-PAGES2: the bars of the History and Quarantine models.
 mod model_bars;
 pub(crate) mod pipeline;
@@ -551,11 +551,29 @@ pub fn page_status(m: &Model, dest: Dest) -> String {
             s
         }
         Dest::Uninstall => {
-            let pv = m.flow.page.view(m.flow_env());
-            if pv.empty {
-                "Nothing is running".to_string()
+            if m.flow.showing_external() {
+                let mode = match m.flow.leftovers.scan().map(|s| s.mode) {
+                    Some(purge_model::ScanMode::Forced) => {
+                        purge_ui_model::leftovers::text::MODE_FORCED
+                    }
+                    Some(purge_model::ScanMode::Post) => purge_ui_model::leftovers::text::MODE_POST,
+                    Some(purge_model::ScanMode::External) | None => {
+                        purge_ui_model::leftovers::text::MODE_STORED
+                    }
+                };
+                let name = m.flow.leftovers.program_name();
+                if name.is_empty() {
+                    mode.to_string()
+                } else {
+                    format!("{name} \u{b7} {mode}")
+                }
             } else {
-                pv.subtitle
+                let pv = m.flow.page.view(m.flow_env());
+                if pv.empty {
+                    "Nothing is running".to_string()
+                } else {
+                    pv.subtitle
+                }
             }
         }
         // UI-PAGES2.

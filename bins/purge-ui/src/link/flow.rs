@@ -411,6 +411,11 @@ impl Link {
         let with = request.broker.is_some();
         match model.flow.leftovers.try_show(request) {
             Ok(shown) => {
+                model.flow.external_shown = from == Owner::Removed;
+                if from == Owner::Removed {
+                    model.flow.forced_shown = None;
+                    model.flow.watch_shown = None;
+                }
                 // M4 F7: each scan starts with the setting's weak matches; the page's own button
                 // changes them from there, and showing them ticks nothing.
                 model.flow.leftovers.set_show_weak(model.prefs.show_weak);
@@ -438,9 +443,14 @@ impl Link {
 
     /// The removed-program check's scan, with its session.
     pub(super) fn show_stored(&mut self, model: &mut Model, outcome: StoredScanOutcome) {
+        let program_name = if outcome.program_name.is_empty() {
+            outcome.scan.app_name.unwrap_or_default()
+        } else {
+            outcome.program_name
+        };
         let request = LeftoversRequest {
             program_id: outcome.program_id,
-            program_name: outcome.program_name,
+            program_name,
             session_id: None,
             scan_id: outcome.scan.scan_id,
             mode: outcome.scan.mode,
