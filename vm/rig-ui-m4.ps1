@@ -1,6 +1,7 @@
 <#
-  Package A host driver: M4/M6 UI run, second half (vm/RIG.md §21, docs/M4M6_VM_PLAN.md §2A, §5).
+  Package A host driver: M4/M6 UI run, second half (vm/RIG.md section 21, docs/M4M6_VM_PLAN.md sections 2A, 5).
   Dot-sources rig-m3.ps1 and rig-ui-run.ps1; all VM operations target Inbound-Win11-Test at purge-022-base.
+  ASCII only: Windows PowerShell 5.1 reads BOM-less scripts as ANSI.
 
   Usage:
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File vm\rig-ui-m4.ps1 `
@@ -34,8 +35,15 @@ function Assert-M4Disk {
         Assert-UiDisk
     } catch {
         $script:M4ReserveStop = $true
+        $script:RigDiskStop = $true
         throw
     }
+}
+
+function Get-M4CurrentSnapshot {
+    $r = Invoke-VBox @('showvminfo', $M3Vm, '--machinereadable')
+    if ($r.code -ne 0) { return $null }
+    (ConvertFrom-MachineReadable $r.out)['CurrentSnapshotName']
 }
 
 function Invoke-M4Guest([string]$Phase, [string]$Arguments = '', [string]$Shot = '', [int]$TimeoutSec = 180) {
@@ -46,14 +54,26 @@ function Invoke-M4Guest([string]$Phase, [string]$Arguments = '', [string]$Shot =
     if (-not $job.done -or $job.log -notmatch "(?m)^UIM4 OK $Phase\s*$") {
         throw "Guest phase $Phase failed; see $($job.log_file)"
     }
+    if ($job.log -match '(?m)^UIM4 CONTINUE\s*$') {
+        if (-not (Send-M3Keys 'space')) { throw "Could not send Continue key for $Phase" }
+    }
 }
 
+# Validate inputs and VMPWFILE before creating the evidence directory.
 $setupFile = Get-Item -LiteralPath $m4SetupArg
 if ($setupFile.PSIsContainer) { throw '-Setup must be an installer file' }
 $setupVersion = $setupFile.VersionInfo.ProductVersion.Trim()
 $setupSha = (Get-FileHash -LiteralPath $setupFile.FullName -Algorithm SHA256).Hash
 
-$uiEvidence = [IO.Path]::GetFullPath($m4EvidenceArg)
+if (-not $env:VMPWFILE -or -not (Test-Path -LiteralPath $env:VMPWFILE -PathType Leaf)) {
+    throw 'VMPWFILE must name the laptop guest password file'
+}
+if ([IO.File]::ReadAllText($env:VMPWFILE) -match '(?im)^\s*password\s*=') {
+    throw 'This driver requires a bare VirtualBox password file'
+}
+$script:PwFile = $env:VMPWFILE
+
+$uiEvidence = [IO.Path]::GetFullPath($m4EvidenceArg).TrimEnd('\')
 if (Test-Path -LiteralPath $uiEvidence) { throw "Evidence already exists: $uiEvidence" }
 $null = New-Item -ItemType Directory -Force -Path $uiEvidence
 $script:RigLogFile = Join-Path $uiEvidence 'host.log'
@@ -68,6 +88,7 @@ $uiSummary = [ordered]@{
     vm = $M3Vm
     snapshot = $UiSnapshot
     snapshot_restored = $false
+    vm_current_snapshot = $null
     setup_path = $setupFile.FullName
     setup_version = $setupVersion
     setup_sha256 = $setupSha
@@ -78,19 +99,16 @@ $uiSummary = [ordered]@{
     checks = [ordered]@{}
 }
 
-if (-not (Test-Path -LiteralPath $env:VMPWFILE -PathType Leaf)) { throw 'VMPWFILE must name the laptop guest password file' }
-if ([IO.File]::ReadAllText($env:VMPWFILE) -match '(?im)^\s*password\s*=') { throw 'This driver requires a bare VirtualBox password file' }
-$script:PwFile = $env:VMPWFILE
-
 $ownsVm = $false
 $script:M4ReserveStop = $false
-# Chain rig.ps1's existing poll hook (C:/E:/RAM env reserves) rather than replacing it.
+# Chain rig.ps1's existing poll hook (C:/E: env reserves) rather than replacing it.
 $prevPollCheck = $script:RigGuestPollCheck
 $script:RigGuestPollCheck = {
     try {
         if ($prevPollCheck) { & $prevPollCheck }
         $free = (Get-PSDrive E).Free
         if ($free -lt 5GB) {
+            $script:RigDiskStop = $true
             throw "E: reached the 5 GiB free-space floor ($free bytes remain)"
         }
     } catch {
@@ -160,26 +178,32 @@ try {
     Invoke-M4Guest 'forced-program-restore' '' '09-forced-program-restored'
     $uiSummary.checks.forced_program = $true
 
-    # Flow 2: Forced remove of a folder (refusals + portable folder).
-    Invoke-M4Guest 'forced-folder-refusals' '' '10-forced-folder-dialog'
+    # Flow 2: Forced remove of a folder (split for host UAC on broker refusals and portable scan).
+    Invoke-M4Guest 'forced-folder-submit-windows' '' '10a-forced-folder-win-submit'
+    $null = Invoke-M3E2eUac '10b-forced-folder-win-uac' 'npp' 'run'
+    Invoke-M4Guest 'forced-folder-check-windows' '' '10c-forced-folder-win-refusal'
+    $null = Invoke-M3E2eUac '10d-forced-folder-app-uac' 'npp' 'run'
+    Invoke-M4Guest 'forced-folder-check-app' '' '10e-forced-folder-app-refusal'
     $null = Invoke-M3E2eUac '11-forced-folder-uac' 'npp' 'run'
     Invoke-M4Guest 'forced-folder-scan' '' '12-forced-folder-leftovers' -TimeoutSec 300
     $uiSummary.checks.forced_folder = $true
 
-    # Flow 3: External (Record now -> outside vendor uninstall of 7-Zip -> Removed group -> external scan).
-    Invoke-M4Guest 'external-record' '' '13-external-record' -TimeoutSec 240
+    # Flow 3: External (split for host UAC on Record now; write assistant-settings.json before restart).
+    Invoke-M4Guest 'external-record-start'
+    $null = Invoke-M3E2eUac '13a-external-record-uac' '7zip' 'run'
+    Invoke-M4Guest 'external-record-wait' '' '13-external-record' -TimeoutSec 240
     Invoke-M4Guest 'external-vendor-uninstall'
+    Invoke-M4Guest 'assist-offline-setup'
     Invoke-M4Guest 'external-open' '' '14-external-removed-group'
     $null = Invoke-M3E2eUac '15-external-uac' '7zip' 'run'
     Invoke-M4Guest 'external-review' '' '16-external-leftovers' -TimeoutSec 300
     $uiSummary.checks.external = $true
 
-    # Flow 4: Assistant offline (loopback, no server).
-    Invoke-M4Guest 'assist-offline-setup'
+    # Flow 4: Assistant offline (loopback, no server; settings loaded when external-open restarted Purge).
     Invoke-M4Guest 'assist-offline-ask' '' '17-assist-offline'
     $uiSummary.checks.assist_offline = $true
 
-    # Flow 5: Assistant suggestion (one accepted, one refused, consent mark).
+    # Flow 5: Assistant suggestion (Task::Look, one accepted, one refused, consent mark, verified cancel).
     Invoke-M4Guest 'assist-suggest-setup'
     Invoke-M4Guest 'assist-suggest-ask' '' '18-assist-suggest'
     Invoke-M4Guest 'assist-suggest-tick'
@@ -188,6 +212,7 @@ try {
     Invoke-M4Guest 'assist-suggest-consent'
     if (-not (Send-M3Keys 'esc')) { throw 'Could not cancel assistant suggestion consent dialog with Esc' }
     Start-Sleep -Seconds 2
+    Invoke-M4Guest 'assist-suggest-cancelled' '' '21-assist-suggest-cancelled'
     Invoke-M4Guest 'close'
     $uiSummary.checks.assist_suggest = $true
 
@@ -195,7 +220,6 @@ try {
     $uiSummary.result = 'passed'
 } catch {
     $uiSummary.error = $_.Exception.Message
-    if ($uiSummary.error -match 'reserve|free-space floor|RAM') { $script:M4ReserveStop = $true }
     Write-RigLog $uiSummary.error
     if ($ownsVm -and (Get-VmState) -eq 'running') { Save-M3E2eShot 'failure' }
 } finally {
@@ -207,14 +231,15 @@ try {
                     try {
                         Save-UiGuestEvidence 'ui-m4 phases' 'ui-m4' -Required:($uiSummary.result -eq 'passed')
                         Save-UiGuestEvidence 'ui-run setup' 'ui-run' -Required:($uiSummary.result -eq 'passed')
-                        Save-UiGuestEvidence 'm3-e2e consent' 'm3-e2e'
+                        Save-UiGuestEvidence 'm3-e2e consent' 'm3-e2e' -Required:($uiSummary.result -eq 'passed')
                     } catch { $evidenceSaveFailed = $true; throw }
                 }
             } finally {
                 Stop-UiVm
+                $reserveStopped = ($script:M4ReserveStop -or $script:RigDiskStop -or $script:RigRamStop)
                 if ($evidenceSaveFailed) {
                     Write-RigLog "  kept the state of ${M3Vm}: required guest evidence was not saved (no restore of $UiSnapshot)"
-                } elseif ($script:M4ReserveStop) {
+                } elseif ($reserveStopped) {
                     Write-RigLog "  kept the state of ${M3Vm}: reserve/disk/RAM stop (no restore of $UiSnapshot)"
                 } elseif (-not $m4KeepFailedArg -or $uiSummary.result -eq 'passed') {
                     $r = Invoke-VBox @('snapshot', $M3Vm, 'restore', $UiSnapshot)
@@ -223,6 +248,7 @@ try {
                 }
                 Wait-UiPoweroff
                 $uiSummary.vm_final_state = Get-VmState
+                $uiSummary.vm_current_snapshot = Get-M4CurrentSnapshot
                 Assert-M4Disk
             }
         }
@@ -236,9 +262,14 @@ try {
         $uiSummary.ended = (Get-Date).ToString('o')
         $uiSummary.screenshots = $script:E2eShots
         $uiSummary | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $uiEvidence 'summary.json') -Encoding UTF8
-        Get-ChildItem -LiteralPath $uiEvidence -Recurse -File | Sort-Object FullName | ForEach-Object {
-            '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName).Hash, $_.FullName.Substring($uiEvidence.Length + 1)
-        } | Set-Content -LiteralPath (Join-Path $uiEvidence 'SHA256SUMS.txt') -Encoding UTF8
+        $sumsPath = Join-Path $uiEvidence 'SHA256SUMS.txt'
+        $hashes = @(Get-ChildItem -LiteralPath $uiEvidence -Recurse -File |
+            Where-Object { $_.FullName -ne $sumsPath } |
+            Sort-Object FullName |
+            ForEach-Object {
+                '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash, $_.FullName.Substring($uiEvidence.Length + 1)
+            })
+        [IO.File]::WriteAllLines($sumsPath, [string[]]$hashes)
     }
 }
 if ($uiSummary.result -ne 'passed') { exit 1 }
