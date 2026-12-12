@@ -28,7 +28,7 @@ use purge_win::taskdialog::{Outcome, Page};
 use serde_json::{Value, json};
 
 use crate::lifetime::{Exit, ExitReason};
-use crate::serve::{Ctx, Handler, Wiring, run};
+use crate::serve::{Ctx, Handler, Wiring, run_timed_with_consent_log};
 use crate::testkit::{
     Client, FakeClock, FakeHost, FakeParent, Gate, HELLO, MemNet, SECS, ScriptedConsent, expected,
     kind, request, test_limits,
@@ -366,6 +366,13 @@ struct Live {
 
 impl Live {
     fn start(source: Arc<Scripted>) -> Live {
+        Self::start_logged(source, |_| {})
+    }
+
+    fn start_logged(
+        source: Arc<Scripted>,
+        consent_log: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Live {
         let net = MemNet::default();
         let clock = Arc::new(FakeClock::default());
         let parent = Arc::new(FakeParent::default());
@@ -385,7 +392,8 @@ impl Live {
             settings: Settings::default(),
             limits: test_limits(),
         };
-        let join = thread::spawn(move || run(wiring));
+        let join =
+            thread::spawn(move || run_timed_with_consent_log(wiring, Arc::default(), consent_log));
         let client = net.connect(Ok(()));
         client.send_line(HELLO);
         let hello = client.reply();
@@ -1856,4 +1864,43 @@ fn a_backup_has_no_delete_now_dialog() {
     assert!(
         super::view::view_delete_now_user_data(&[super::PurgeUnit::Backup(&personal)]).is_err()
     );
+}
+
+#[test]
+fn a_user_data_view_error_logs_to_the_consent_log_and_fails_closed() {
+    let source = Arc::new(Scripted::new());
+    let mut empty_due = backup(1, true);
+    empty_due.files.clear();
+    let mut empty_early = backup(2, true);
+    empty_early.files.clear();
+    source.add_backup(empty_due);
+    source.add_not_due_backup(empty_early);
+
+    let logged = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&logged);
+    let live = Live::start_logged(source.clone(), move |line| {
+        sink.lock().unwrap().push(line.to_owned());
+    });
+    let ids = [1, 2].map(|n| live.wire(&expiry(n)));
+
+    let reply = live.purge(2, &ids);
+    assert_eq!(kind(&reply), "consent_declined", "{reply}");
+    assert!(!live.consent.wait_open(Duration::from_millis(150)));
+    assert_eq!(source.call_count(), 0);
+    assert_eq!(source.held_ids(), vec![expiry(1), expiry(2)]);
+
+    let lines = logged.lock().unwrap();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("consent view error (purge, 1 user-data unit(s))")),
+        "expected purge view error in consent log: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("consent view error (delete-backups-now, 1 user-data unit(s))")),
+        "expected delete-backups-now view error in consent log: {lines:?}"
+    );
+    live.finish();
 }

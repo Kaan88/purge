@@ -36,6 +36,7 @@
 //! `first_progress` and consent marks. Nothing here depends on a mark.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::io::{self, BufReader, Read};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -552,6 +553,17 @@ impl<H: Handler> Ctx<'_, H> {
 
     pub(crate) fn log_consent_decline(&self, code: ConfirmCode, reason: &str) {
         (self.shared.consent_log)(&format!("consent declined ({code}): {reason}"));
+    }
+
+    pub(crate) fn log_consent_view_error(
+        &self,
+        kind: &str,
+        units: usize,
+        error: &impl fmt::Display,
+    ) {
+        (self.shared.consent_log)(&format!(
+            "consent view error ({kind}, {units} user-data unit(s)): {error}"
+        ));
     }
 }
 

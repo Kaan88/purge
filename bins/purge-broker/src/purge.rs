@@ -490,10 +490,7 @@ impl Purger {
                     }
                 }
                 Err(e) => {
-                    eprintln!(
-                        "internal error: failed to build purge user-data consent view for {} unit(s): {e}",
-                        personal.len()
-                    );
+                    ctx.log_consent_view_error("purge", personal.len(), &e);
                 }
             }
         }
@@ -521,10 +518,7 @@ impl Purger {
                         }
                     }
                     Err(e) => {
-                        eprintln!(
-                            "internal error: failed to build delete-now user-data consent view for {} unit(s): {e}",
-                            now_personal.len()
-                        );
+                        ctx.log_consent_view_error("delete-now", now_personal.len(), &e);
                     }
                 }
             }
@@ -563,9 +557,10 @@ impl Purger {
                         }
                     }
                     Err(e) => {
-                        eprintln!(
-                            "internal error: failed to build delete-backups-now user-data consent view for {} unit(s): {e}",
-                            backups_personal.len()
+                        ctx.log_consent_view_error(
+                            "delete-backups-now",
+                            backups_personal.len(),
+                            &e,
                         );
                     }
                 }
