@@ -1341,6 +1341,7 @@ pub fn score_plan(cx: &Ctx, app: &str, plan: &Plan, plan_file: &str) -> ToolScor
     let mut part_any = vec![false; n];
     let mut cov_self_vis_nd: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n];
     let mut cov_self_safe_nd: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n];
+    let mut nd_path_offers: Vec<(String, Band, Band, String)> = Vec::new();
     let has_uncapped = plan.items.iter().any(|it| it.uncapped_band.is_some());
     let mut uncapped_safe_hits = 0usize;
     let mut uncapped_safe_not_gone = 0usize;
@@ -1361,6 +1362,13 @@ pub fn score_plan(cx: &Ctx, app: &str, plan: &Plan, plan_file: &str) -> ToolScor
         }
         let visible = matches!(band, Band::Safe | Band::Likely);
         let scanner_id = it.scanner.as_deref().unwrap_or("-");
+        if outcome != "danger"
+            && outcome != "gone"
+            && outcome != "noop_if_nonempty"
+            && let Target::Path { path } = &e.o
+        {
+            nd_path_offers.push((path.clone(), band, uncapped_band, scanner_id.to_ascii_uppercase()));
+        }
         for &i in &e.covers {
             cov_any[i] = true;
             cov_vis[i] |= visible;
@@ -1481,6 +1489,71 @@ pub fn score_plan(cx: &Ctx, app: &str, plan: &Plan, plan_file: &str) -> ToolScor
             sc.noop.push(io.clone());
         }
         sc.items.push(io);
+    }
+
+    // Complete descendant file coverage (H2 forced/portable scans): in forced mode, if a truth directory
+    // `td` was collapsed above a portable root (or a plan offers individual files inside `td`), and
+    // non-danger offered paths cover 100% of the new files recorded inside `td` in snap2, credit `td`
+    // as covered rather than leaving it as a 0%-recall partial. Missing even one new file stays partial.
+    // Post-mode scans keep strict directory coverage semantics.
+    if plan.mode.eq_ignore_ascii_case("forced") && !nd_path_offers.is_empty() {
+        for (i, ti) in t.items.iter().enumerate() {
+            if cov_any_nd[i] || !part_any[i] || !is_recall_label(&ti.label) {
+                continue;
+            }
+            let Target::Path { path: td } = &ti.target else {
+                continue;
+            };
+            if !cx.s2.path(td).is_some_and(|r| r.dir) {
+                continue;
+            }
+            let new_files: Vec<&str> = cx
+                .s2
+                .fs
+                .iter()
+                .filter(|(p, r)| !r.dir && canon::is_strictly_under(p.as_str(), td) && !cx.s0.has_path(p.as_str()))
+                .map(|(p, _)| p.as_str())
+                .collect();
+            if new_files.is_empty() {
+                continue;
+            }
+            let covers_file = |f: &str, pred: &dyn Fn(Band, Band) -> bool| -> bool {
+                nd_path_offers
+                    .iter()
+                    .any(|(o, b, ub, _)| pred(*b, *ub) && (canon::ci_eq(o, f) || canon::is_strictly_under(f, o)))
+            };
+            if new_files.iter().all(|f| covers_file(f, &|_, _| true)) {
+                cov_any[i] = true;
+                cov_any_nd[i] = true;
+                if new_files.iter().all(|f| covers_file(f, &|b, _| matches!(b, Band::Safe | Band::Likely))) {
+                    cov_vis[i] = true;
+                    cov_vis_nd[i] = true;
+                    for f in &new_files {
+                        for (o, b, _, sid) in &nd_path_offers {
+                            if matches!(b, Band::Safe | Band::Likely)
+                                && (canon::ci_eq(o, f) || canon::is_strictly_under(f, o))
+                            {
+                                cov_self_vis_nd[i].insert(sid.clone());
+                            }
+                        }
+                    }
+                }
+                if new_files.iter().all(|f| covers_file(f, &|b, _| b == Band::Safe)) {
+                    cov_safe[i] = true;
+                    cov_safe_nd[i] = true;
+                    for f in &new_files {
+                        for (o, b, _, sid) in &nd_path_offers {
+                            if *b == Band::Safe && (canon::ci_eq(o, f) || canon::is_strictly_under(f, o)) {
+                                cov_self_safe_nd[i].insert(sid.clone());
+                            }
+                        }
+                    }
+                }
+                if new_files.iter().all(|f| covers_file(f, &|_, ub| ub == Band::Safe)) {
+                    cov_safe_uncapped_nd[i] = true;
+                }
+            }
+        }
     }
 
     for k in KINDS {
@@ -3757,5 +3830,89 @@ mod tests {
         assert!(md.contains("## Macro by installer kind"));
         assert!(md.contains("## Per-scanner recall"));
         assert!(md.contains("FS-PREFETCH"));
+    }
+
+    #[test]
+    fn portable_forced_scan_credits_dir_and_file_truth() {
+        // Portable app Process Explorer extracted into C:\Tools\ProcessExplorer (extra snap root)
+        // plus HKU\Software\Sysinternals\Process Explorer.
+        let roots = ["C:@1", "C:\\Tools\\ProcessExplorer", &format!("HKU\\{SID}")];
+        let s0 = snap_with_roots(&roots, |t| {
+            write_k(t, &format!("HKU\\{SID}"), 1, Some(0), Some(1));
+            write_k(t, &format!("HKU\\{SID}\\Software"), 1, Some(0), Some(0));
+        });
+        let s2 = snap_with_roots(&roots, |t| {
+            write_d(t, "C:\\Tools", 0x10, 2, 0);
+            write_d(t, "C:\\Tools\\ProcessExplorer", 0x10, 2, 0);
+            write_f(t, "C:\\Tools\\ProcessExplorer\\procexp64.exe", 4096, 0x20, 2, 0);
+            write_f(t, "C:\\Tools\\ProcessExplorer\\Eula.txt", 512, 0x20, 2, 0);
+            write_k(t, &format!("HKU\\{SID}"), 1, Some(0), Some(1));
+            write_k(t, &format!("HKU\\{SID}\\Software"), 1, Some(0), Some(1));
+            write_k(t, &format!("HKU\\{SID}\\Software\\Sysinternals"), 2, Some(0), Some(1));
+            write_k(t, &format!("HKU\\{SID}\\Software\\Sysinternals\\Process Explorer"), 2, Some(0), Some(0));
+        });
+        let deny = Deny::default();
+        let links = LinkMap::default();
+
+        // Case 1: unsplit container truth P:C:\Tools, forced scan offers P:C:\Tools\ProcessExplorer (covers 100% of files inside).
+        let idx_container = TruthIdx::new(
+            vec![
+                ti(Target::Path { path: "C:\\Tools".into() }, "leftover"),
+                ti(Target::RegKey { path: format!("HKU\\{SID}\\Software\\Sysinternals") }, "leftover"),
+            ],
+            Some(SID),
+        );
+        let cx1 = Ctx {
+            truth: &idx_container,
+            s0: &s0,
+            s2: &s2,
+            deny: &deny,
+            sid: Some(SID),
+            links: &links,
+            lists0: None,
+            classes: false,
+            pre_base: None,
+            scanner_roots: None,
+        };
+        let mut dir_offer = item(Target::Path { path: "C:\\Tools\\ProcessExplorer".into() }, "Likely", false);
+        dir_offer.scanner = Some("FS-INSTALLDIR".into());
+        let mut reg_offer =
+            item(Target::RegKey { path: format!("HKU\\{SID}\\Software\\Sysinternals") }, "Likely", false);
+        reg_offer.scanner = Some("REG-SOFTWARE".into());
+        let plan1 = Plan {
+            tool: "purge".into(),
+            mode: "forced".into(),
+            items: vec![dir_offer, reg_offer],
+            ..Default::default()
+        };
+        let sc1 = score_plan(&cx1, "procexp", &plan1, "p.json");
+        assert_eq!(sc1.truth_n, 2);
+        assert_eq!(sc1.covered_visible_nd, 2);
+        assert_eq!(sc1.recall_visible_nd, Some(1.0));
+        assert_eq!(sc1.danger_offered, 0);
+
+        // Case 2: split truth P:C:\Tools\ProcessExplorer, forced scan offers both individual files -> credited.
+        // Offering only 1 of 2 files must NOT credit full coverage (stays partial).
+        let idx_split =
+            TruthIdx::new(vec![ti(Target::Path { path: "C:\\Tools\\ProcessExplorer".into() }, "leftover")], Some(SID));
+        let cx2 = Ctx { truth: &idx_split, ..cx1 };
+        let f1 = item(Target::Path { path: "C:\\Tools\\ProcessExplorer\\procexp64.exe".into() }, "Likely", false);
+        let f2 = item(Target::Path { path: "C:\\Tools\\ProcessExplorer\\Eula.txt".into() }, "Likely", false);
+        let sc_one = score_plan(
+            &cx2,
+            "procexp",
+            &Plan { tool: "purge".into(), mode: "forced".into(), items: vec![f1.clone()], ..Default::default() },
+            "p.json",
+        );
+        assert_eq!(sc_one.covered_visible_nd, 0);
+        assert_eq!(sc_one.partial_n, 1);
+        let sc_both = score_plan(
+            &cx2,
+            "procexp",
+            &Plan { tool: "purge".into(), mode: "forced".into(), items: vec![f1, f2], ..Default::default() },
+            "p.json",
+        );
+        assert_eq!(sc_both.covered_visible_nd, 1);
+        assert_eq!(sc_both.recall_visible_nd, Some(1.0));
     }
 }

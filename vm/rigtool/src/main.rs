@@ -34,7 +34,7 @@ use std::path::PathBuf;
 const USAGE: &str = "\
 rigtool - Purge VM rig tool (contract: vm\\RIG.md)
 
-  rigtool snap [--root SPEC]... [--no-values] [--threads N] -o FILE.tsv.gz
+  rigtool snap [--root SPEC]... [--extra-root SPEC]... [--no-values] [--threads N] -o FILE.tsv.gz
   rigtool diff A.tsv.gz B.tsv.gz [--json]
   rigtool truth --s0 F --s1 F --s2 F --lists0 F --lists2 F --run run.json
                 [--ambient ambient.json] [--labels labels.json...] [--deny deny.json] [--sid SID] -o truth.json
@@ -143,12 +143,22 @@ impl Args {
 fn cmd_snap(a: &Args) -> Result<()> {
     let out = a.req("-o")?;
     let specs = a.all("--root");
-    let (roots, excludes) = if specs.is_empty() {
+    let extras = a.all("--extra-root");
+    let sid = capture::current_user_sid();
+    let (mut roots, excludes) = if specs.is_empty() {
         capture::default_roots()
     } else {
-        let sid = capture::current_user_sid();
         (specs.iter().map(|s| snap::RootSpec::parse(s, sid.as_deref())).collect(), Vec::new())
     };
+    for ex in extras {
+        let parsed = snap::RootSpec::parse(&ex, sid.as_deref());
+        if !roots
+            .iter()
+            .any(|r| r.reg == parsed.reg && r.depth1 == parsed.depth1 && canon::ci_eq(&r.path, &parsed.path))
+        {
+            roots.push(parsed);
+        }
+    }
     let threads = match a.get("--threads") {
         Some(t) => t.parse().context("--threads")?,
         None => std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16),
@@ -180,7 +190,7 @@ fn run(argv: Vec<String>) -> Result<()> {
     };
     let rest = &argv[1..];
     match cmd.as_str() {
-        "snap" => cmd_snap(&Args::parse(rest, &["--no-values"], &[], &["--root", "-o", "--threads"])?),
+        "snap" => cmd_snap(&Args::parse(rest, &["--no-values"], &[], &["--root", "--extra-root", "-o", "--threads"])?),
         "diff" => {
             let a = Args::parse(rest, &["--json"], &[], &[])?;
             if a.pos.len() != 2 {

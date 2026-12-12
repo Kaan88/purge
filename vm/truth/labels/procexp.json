@@ -5,11 +5,17 @@
   ],
   "rules": [
     {
+      "label": "ambient",
+      "split": true,
+      "match": "^P:C:\\\\Tools$",
+      "why": "Container directory created to hold the portable app folder; split so C:\\Tools\\ProcessExplorer itself is the top-most truth item."
+    },
+    {
       "label": "leftover",
       "first": true,
       "match": "^P:C:\\\\Windows\\\\Prefetch\\\\(PROCEXP64)\\.EXE-[0-9A-F]{8}\\.pf$",
       "why": "Prefetch trace of Process Explorer's executable (FS-PREFETCH)."
     }
   ],
-  "note": "Sysinternals Process Explorer 17.22 (C1 corpus, Portable zip, scan --path). Starter rules; review after the first m4r0-procexp laptop run."
+  "note": "Sysinternals Process Explorer 17.22 (C1 corpus, Portable zip, scan --path). Captures C:\\Tools\\ProcessExplorer via --extra-root; splits C:\\Tools container. Review after the first m4r0-procexp laptop run."
 }

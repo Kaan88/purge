@@ -65,9 +65,10 @@ Set-RunLog (Join-Path $Dir 'run.log')
 Log "run-app $Id (run $Run, engine=$Engine, extra=$Extra) on $env:COMPUTERNAME as $env:USERDOMAIN\$env:USERNAME (sid $RigUserSid), 64-bit=$([Environment]::Is64BitProcess)"
 
 $S = [ordered]@{
-    schema = 'purge.rig.run/1'; id = $Id; run = $Run; kind = 'app'; tech = $null; url = $null; installer = $null
+    schema = 'purge.rig.run/1'; rig_version = 2; id = $Id; run = $Run; kind = 'app'; tech = $null; url = $null; installer = $null
     installer_sha256 = $null; installer_sig = $null; computer = $env:COMPUTERNAME; sid = $RigUserSid; user_sid = $RigUserSid
     os = $null; started = (NowIso); finished = $null
+    extra_snap_roots = @()
     main = $null
     install = [ordered]@{ cmd = $null; start = $null; end = $null; exit = $null; timed_out = $false; killed = @(); ran_as = $null }
     launch = [ordered]@{ done = $false; exe = $null; args = $null; start = $null; end = $null; found = $false; closed = @(); killed = @(); reason = $null }
@@ -85,12 +86,17 @@ function Save-Run { $S.finished = NowIso; try { Write-JsonFile $S $RunJson } cat
 # Variant fields (apps.ps1): read here so a failed setup phase still leaves them visible in run.json.
 $Def = $null
 try { $Def = Get-App $Id } catch { }
-$PreIds = @(); $PostIds = @(); $UpgradeFrom = $null; $PlantPre = $null; $PlantPost = $null
+$PreIds = @(); $PostIds = @(); $UpgradeFrom = $null; $PlantPre = $null; $PlantPost = $null; $ExtraSnapRoots = @()
 if ($Def) {
     $PreIds = @(@($Def.pre) | Where-Object { $_ })
     $PostIds = @(@($Def.post) | Where-Object { $_ })
     $UpgradeFrom = $Def.upgrade_from
     $PlantPre = $Def.plant_pre; $PlantPost = $Def.plant_post
+    if ($Def.portable_dir) {
+        $ExtraSnapRoots = @([Environment]::ExpandEnvironmentVariables("$($Def.portable_dir)"))
+        $S.extra_snap_roots = $ExtraSnapRoots
+        $script:RigExtraSnapRoots = $ExtraSnapRoots
+    }
 }
 # M1b traps (guest\m1b-traps.ps1): TrapB is installed before snap 0 like any pre-app, unless the app already has it.
 if ($M1b -and $M1b.traps) {
@@ -208,12 +214,13 @@ function Resolve-Installer($App, $Rec) {
         $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash
         if ($h -ne "$($App.sha256)".ToUpperInvariant()) { Log "!! $file sha256 $h != pinned $($App.sha256): deleting, downloading again"; Remove-Item -LiteralPath $file -Force }
     }
-    if (-not (Test-InstallerFile $file)) {
+    $pinSha = if ($m -and $m.sha256) { "$($m.sha256)" } elseif ($App.sha256) { "$($App.sha256)" } else { '' }
+    if (-not (Test-InstallerFile $file $pinSha)) {
         Log "installer $file missing or invalid; downloading"
         # (not $rec: PowerShell names are case-insensitive, that would overwrite $Rec)
         $urls = @(& $App.url)
         if ($m -and $m.url -and $urls -notcontains $m.url) { $urls = @($m.url) + $urls }
-        $fetched = Fetch $urls $App.file
+        $fetched = Fetch $urls $App.file -ExpectedSha256 $pinSha
         $Rec.url = $fetched.url
         $Rec.installer_source = 'download'
     }
