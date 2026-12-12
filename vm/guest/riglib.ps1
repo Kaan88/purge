@@ -144,16 +144,23 @@ function Split-CommandLine([string]$Cmd) {
 
 # ------------------------------------------------------------------------------------------- downloads
 
-# True when the file looks like an installer: PE ('MZ') or OLE compound file (MSI), at least 100 KB.
+# True when the file looks like an installer: PE ('MZ'), OLE compound file (MSI), or a SHA-256-pinned
+# ZIP archive ('PK\x03\x04', e.g. portable ProcessExplorer.zip), at least 100 KB.
 # (v1 lesson: a mirror served an HTML page instead of the VLC installer.)
-function Test-InstallerFile([string]$Path) {
+function Test-InstallerFile([string]$Path, [string]$ExpectedSha256 = '') {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
     $fi = Get-Item -LiteralPath $Path
     if ($fi.Length -lt 100KB) { return $false }
     $fs = [IO.File]::OpenRead($Path)
     try { $b = New-Object byte[] 8; [void]$fs.Read($b, 0, 8) } finally { $fs.Dispose() }
     if ($b[0] -eq 0x4D -and $b[1] -eq 0x5A) { return $true }
-    ($b[0] -eq 0xD0 -and $b[1] -eq 0xCF -and $b[2] -eq 0x11 -and $b[3] -eq 0xE0)
+    if ($b[0] -eq 0xD0 -and $b[1] -eq 0xCF -and $b[2] -eq 0x11 -and $b[3] -eq 0xE0) { return $true }
+    if ($b[0] -eq 0x50 -and $b[1] -eq 0x4B -and $b[2] -eq 0x03 -and $b[3] -eq 0x04) {
+        if (-not $ExpectedSha256) { return $false }
+        $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash
+        return ($h -eq $ExpectedSha256.Trim().ToUpperInvariant())
+    }
+    $false
 }
 
 function Get-FileInfoRecord([string]$Path, [string]$Url = $null) {
@@ -172,11 +179,11 @@ function Get-FileInfoRecord([string]$Path, [string]$Url = $null) {
 
 # Downloads the first candidate URL that yields a real installer into C:\cr\inst\<File> (kept if already
 # present and valid), then logs size and Authenticode status. Returns a record {file,url,size,sha256,sig,signer}.
-function Fetch($Url, [string]$File, [string]$Dir = $RigInst, [switch]$Force) {
+function Fetch($Url, [string]$File, [string]$Dir = $RigInst, [switch]$Force, [string]$ExpectedSha256 = '') {
     New-Item -ItemType Directory -Force $Dir | Out-Null
     $dst = Join-Path $Dir $File
     $src = $null
-    if ((-not $Force) -and (Test-InstallerFile $dst)) {
+    if ((-not $Force) -and (Test-InstallerFile $dst $ExpectedSha256)) {
         Log "have $File"
     } else {
         foreach ($u in @($Url)) {
@@ -186,7 +193,7 @@ function Fetch($Url, [string]$File, [string]$Dir = $RigInst, [switch]$Force) {
                 Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
                 Invoke-WebRequest -Uri $u -OutFile $tmp -UseBasicParsing -MaximumRedirection 10 -ErrorAction Stop `
                     -UserAgent 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) rig-download'
-                if (Test-InstallerFile $tmp) {
+                if (Test-InstallerFile $tmp $ExpectedSha256) {
                     Move-Item -LiteralPath $tmp -Destination $dst -Force
                     $src = $u
                     break
@@ -1273,13 +1280,20 @@ function Lists([string]$Run, [string]$Phase) {
 # ---------------------------------------------------------------------------------------------- snaps
 
 # Raw filesystem + registry capture (RIG.md §2) -> C:\cr\out\<run>\snap-<run>-<phase>.tsv.gz.
-function Snap([string]$Run, [string]$Phase) {
+# Optional $ExtraRoots (or $script:RigExtraSnapRoots) are appended to rigtool's default roots via --extra-root.
+function Snap([string]$Run, [string]$Phase, [string[]]$ExtraRoots = @()) {
     if (-not (Test-Path -LiteralPath $RigTool)) { throw "missing $RigTool (run Push-Tools on the host)" }
+    if (-not @($ExtraRoots).Count -and $script:RigExtraSnapRoots) { $ExtraRoots = @($script:RigExtraSnapRoots) }
     $dir = Join-Path $RigOut $Run
     New-Item -ItemType Directory -Force $dir | Out-Null
     $out = Join-Path $dir "snap-$Run-$Phase.tsv.gz"
     $t0 = Get-Date
-    $r = Invoke-Native -Exe $RigTool -Arguments ('snap -o "' + $out + '"') -TimeoutSec 3600
+    $snapArgs = 'snap'
+    foreach ($er in @($ExtraRoots | Where-Object { $_ })) {
+        $snapArgs += ' --extra-root "' + $er + '"'
+    }
+    $snapArgs += ' -o "' + $out + '"'
+    $r = Invoke-Native -Exe $RigTool -Arguments $snapArgs -TimeoutSec 3600
     foreach ($l in @("$($r.stdout)" -split "`r?`n") + @("$($r.stderr)" -split "`r?`n")) { if ($l.Trim()) { Log "  rigtool: $l" } }
     $ok = ($r.exit -eq 0 -and (Test-Path -LiteralPath $out))
     $size = 0

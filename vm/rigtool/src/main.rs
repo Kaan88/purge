@@ -34,7 +34,7 @@ use std::path::PathBuf;
 const USAGE: &str = "\
 rigtool - Purge VM rig tool (contract: vm\\RIG.md)
 
-  rigtool snap [--root SPEC]... [--no-values] [--threads N] -o FILE.tsv.gz
+  rigtool snap [--root SPEC]... [--extra-root SPEC]... [--no-values] [--threads N] -o FILE.tsv.gz
   rigtool diff A.tsv.gz B.tsv.gz [--json]
   rigtool truth --s0 F [--s1 F] [--s2 F] [--force] --lists0 F [--lists1 F] [--lists2 F] --run run.json
                 [--ambient ambient.json] [--labels labels.json...] [--deny deny.json] [--sid SID] -o truth.json
@@ -42,10 +42,11 @@ rigtool - Purge VM rig tool (contract: vm\\RIG.md)
   rigtool ambient --null DIR... -o ambient.json
   rigtool ambient --m2 --null DIR... -o m2-ambient.json   (M2: removed/changed records of null runs)
   rigtool ambient --m2 --added --null DIR... -o m1b-exec-ambient.json   (M1b exec: added records too)
-  rigtool score --set APPDIR... [--deny deny.json] [--sid SID] [--classes] --json out.json --md out.md
+  rigtool score --set APPDIR... [--deny deny.json] [--sid SID] [--classes] [--scanner-roots FILE] --json out.json --md out.md
   rigtool score --plan plan.json [--plan ...] --truth truth.json --s0 F --s2 F [--lists0 F]
-                [--deny deny.json] [--sid SID] [--classes] --json out.json --md out.md
+                [--deny deny.json] [--sid SID] [--classes] [--scanner-roots FILE] --json out.json --md out.md
                 (--classes: reporting classes blocking / unticked / preexisting_value_ref / old_empty_ext_key;
+                 --scanner-roots: purge.scanner-roots/1 JSON from `cargo xtask scanner-roots --json` for per-scanner recall;
                  --lists0: lists whose packages, tasks, services and firewall rules count as pre-existing;
                  --set reads <dir>/lists-*-0.json)
   rigtool convert (--clone FILE | --removed FILE --tool ut|bcu) --app ID -o plan.json
@@ -143,12 +144,22 @@ impl Args {
 fn cmd_snap(a: &Args) -> Result<()> {
     let out = a.req("-o")?;
     let specs = a.all("--root");
-    let (roots, excludes) = if specs.is_empty() {
+    let extras = a.all("--extra-root");
+    let sid = capture::current_user_sid();
+    let (mut roots, excludes) = if specs.is_empty() {
         capture::default_roots()
     } else {
-        let sid = capture::current_user_sid();
         (specs.iter().map(|s| snap::RootSpec::parse(s, sid.as_deref())).collect(), Vec::new())
     };
+    for ex in extras {
+        let parsed = snap::RootSpec::parse(&ex, sid.as_deref());
+        if !roots
+            .iter()
+            .any(|r| r.reg == parsed.reg && r.depth1 == parsed.depth1 && canon::ci_eq(&r.path, &parsed.path))
+        {
+            roots.push(parsed);
+        }
+    }
     let threads = match a.get("--threads") {
         Some(t) => t.parse().context("--threads")?,
         None => std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16),
@@ -180,7 +191,7 @@ fn run(argv: Vec<String>) -> Result<()> {
     };
     let rest = &argv[1..];
     match cmd.as_str() {
-        "snap" => cmd_snap(&Args::parse(rest, &["--no-values"], &[], &["--root", "-o", "--threads"])?),
+        "snap" => cmd_snap(&Args::parse(rest, &["--no-values"], &[], &["--root", "--extra-root", "-o", "--threads"])?),
         "diff" => {
             let a = Args::parse(rest, &["--json"], &[], &[])?;
             if a.pos.len() != 2 {
@@ -252,7 +263,18 @@ fn run(argv: Vec<String>) -> Result<()> {
                 rest,
                 &["--classes"],
                 &["--set"],
-                &["--plan", "--truth", "--s0", "--s2", "--deny", "--sid", "--json", "--md", "--lists0"],
+                &[
+                    "--plan",
+                    "--truth",
+                    "--s0",
+                    "--s2",
+                    "--deny",
+                    "--sid",
+                    "--json",
+                    "--md",
+                    "--lists0",
+                    "--scanner-roots",
+                ],
             )?;
             score::cmd_score(&score::ScoreArgs {
                 set: a.all("--set").into_iter().map(PathBuf::from).collect(),
@@ -266,6 +288,7 @@ fn run(argv: Vec<String>) -> Result<()> {
                 md: a.path("--md"),
                 lists0: a.path("--lists0"),
                 classes: a.has("--classes"),
+                scanner_roots: a.path("--scanner-roots"),
             })
         }
         "convert" => {

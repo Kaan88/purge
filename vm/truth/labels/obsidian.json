@@ -1,0 +1,20 @@
+{
+  "id": "obsidian",
+  "include": [
+    "_os.json"
+  ],
+  "rules": [
+    {
+      "label": "leftover",
+      "first": true,
+      "match": "^P:C:\\\\Windows\\\\Prefetch\\\\(OBSIDIAN)\\.EXE-[0-9A-F]{8}\\.pf$",
+      "why": "Prefetch trace of Obsidian's executable (FS-PREFETCH)."
+    },
+    {
+      "label": "user_data",
+      "match": "^P:C:\\\\Users\\\\[^\\\\]+\\\\AppData\\\\Roaming\\\\obsidian(\\\\.*)?$",
+      "why": "Obsidian vault list and user preferences: user data."
+    }
+  ],
+  "note": "Obsidian 1.15.1 (C1 corpus, electron-builder NSIS per-user). Starter rules; review after the first m4r0-obsidian laptop run."
+}

@@ -1817,6 +1817,17 @@ fn uninstall_in(
 // Scan
 // ---------------------------------------------------------------------------------------------------------
 
+/// The band and preselection a candidate would receive without the I5 M4 unvalidated-scanner cap
+/// (docs/M4M6_VM_PLAN.md §2 C1; compiled only with `rig-exec`, never in shipped builds).
+#[cfg(feature = "rig-exec")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UncappedDecision {
+    /// The band without the I5 M4 cap.
+    pub band: purge_model::Band,
+    /// Whether the item would be preselected without the I5 M4 cap.
+    pub preselected: bool,
+}
+
 /// The result of a scan: the raw scanner output and the emitted plan.
 #[derive(Debug, Clone)]
 pub struct Scanned {
@@ -1838,6 +1849,9 @@ pub struct Scanned {
     pub baseline_trust: BaselineTrust,
     /// Scan inputs retained for the broker only; the CLI does not keep the scanner indexes.
     pub context: Option<std::sync::Arc<ScanContext>>,
+    /// Per-target uncapped band and preselection without the I5 M4 cap (`rig-exec` builds only).
+    #[cfg(feature = "rig-exec")]
+    pub rig_uncapped: BTreeMap<String, UncappedDecision>,
 }
 
 /// Owned inputs of the original scanner and decision contexts. A directed scan borrows these
@@ -3265,6 +3279,8 @@ fn run_scan_threads<'scope, 'env>(
         candidates.retain(|c| !colliding.contains(&c.id));
     }
     let built = build(app_id, candidates.clone(), &decide);
+    #[cfg(feature = "rig-exec")]
+    let rig_uncapped = compute_rig_uncapped(&candidates, &decide);
     let residue = ctx.residue_doc(&built.scan.plan_hash, &candidates, ext.take_unknown());
     let m1b = decide.m1b;
     let context = settings.retain_scan_context.then(|| {
@@ -3295,7 +3311,81 @@ fn run_scan_threads<'scope, 'env>(
         warnings: warnings.into_iter().map(ScanWarning::classify).collect(),
         baseline_trust,
         context,
+        #[cfg(feature = "rig-exec")]
+        rig_uncapped,
     })
+}
+
+/// Whether `id` is an M4 unvalidated scanner or M4 location under the I5 cap (`X-TRACE` and
+/// `PROBE-AGENT` stay capped by design and are not lifted here).
+#[cfg(feature = "rig-exec")]
+fn is_m4_i5_unvalidated(id: &str) -> bool {
+    let trimmed = id.trim();
+    purge_policy::band::is_unvalidated_scanner(trimmed)
+        && !trimmed.eq_ignore_ascii_case(purge_policy::band::TRACE_SCANNER)
+        && !trimmed.eq_ignore_ascii_case(purge_scan::probe::SCANNER)
+}
+
+/// Case-folded JSON key of a canonical [`Target`], for matching sidecar items to uncapped decisions.
+#[cfg(feature = "rig-exec")]
+pub fn rig_target_key(target: &serde_json::Value) -> String {
+    fn fold(v: &serde_json::Value) -> serde_json::Value {
+        match v {
+            serde_json::Value::String(s) => serde_json::Value::String(s.to_ascii_lowercase()),
+            serde_json::Value::Array(a) => serde_json::Value::Array(a.iter().map(fold).collect()),
+            serde_json::Value::Object(m) => {
+                serde_json::Value::Object(m.iter().map(|(k, v)| (k.clone(), fold(v))).collect())
+            }
+            other => other.clone(),
+        }
+    }
+    fold(target).to_string()
+}
+
+/// Re-runs `purge_plan::decide::decide` on a clone of `candidates` with only the I5 M4 unvalidated
+/// scanner/location markers removed, leaving I6 (`KnowledgeRule`), T5 (`Traced`), `X-TRACE`,
+/// `PROBE-AGENT`, `Origin::Signature`, `Origin::ProbeAgent`, blockers, harm, category, mode rules
+/// and baseline trust intact.
+#[cfg(feature = "rig-exec")]
+pub fn compute_rig_uncapped(
+    candidates: &[Candidate],
+    decide: &DecideCtx<'_>,
+) -> BTreeMap<String, UncappedDecision> {
+    let stripped: Vec<Candidate> = candidates
+        .iter()
+        .cloned()
+        .map(|mut c| {
+            if c.origin != purge_model::Origin::ProbeAgent && is_m4_i5_unvalidated(&c.scanner) {
+                c.scanner = "_RIG_UNCAPPED".to_owned();
+            }
+            for e in &mut c.evidence {
+                if e.detail
+                    .get(purge_plan::decide::SCANNER_KEY)
+                    .is_some_and(is_m4_i5_unvalidated)
+                {
+                    e.detail.0.remove(purge_plan::decide::SCANNER_KEY);
+                }
+            }
+            c
+        })
+        .collect();
+    let decided = purge_plan::decide::decide(stripped, decide);
+    let mut out = BTreeMap::new();
+    for c in decided {
+        let Some(d) = c.decision else {
+            continue;
+        };
+        if let Ok(v) = serde_json::to_value(&c.target) {
+            out.insert(
+                rig_target_key(&v),
+                UncappedDecision {
+                    band: d.band,
+                    preselected: d.preselected && d.band == purge_model::Band::Safe,
+                },
+            );
+        }
+    }
+    out
 }
 
 /// Settles duplicate and protective observations before checking ids and saving raw candidates.

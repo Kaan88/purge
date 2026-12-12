@@ -85,9 +85,10 @@ Set-RunLog (Join-Path $Dir 'run.log')
 Log "run-app $Id (run $Run, engine=$Engine, flow=$Flow, no_uninstaller=$([bool]$NoUninstaller), extra=$Extra) on $env:COMPUTERNAME as $env:USERDOMAIN\$env:USERNAME (sid $RigUserSid), 64-bit=$([Environment]::Is64BitProcess)"
 
 $S = [ordered]@{
-    schema = 'purge.rig.run/1'; id = $Id; run = $Run; kind = 'app'; flow = $Flow; tech = $null; url = $null; installer = $null
+    schema = 'purge.rig.run/1'; rig_version = 2; id = $Id; run = $Run; kind = 'app'; flow = $Flow; tech = $null; url = $null; installer = $null
     installer_sha256 = $null; installer_sig = $null; computer = $env:COMPUTERNAME; sid = $RigUserSid; user_sid = $RigUserSid
     os = $null; started = (NowIso); finished = $null
+    extra_snap_roots = @()
     main = $null
     install = [ordered]@{ cmd = $null; start = $null; end = $null; exit = $null; timed_out = $false; killed = @(); ran_as = $null }
     launch = [ordered]@{ done = $false; exe = $null; args = $null; start = $null; end = $null; found = $false; closed = @(); killed = @(); reason = $null }
@@ -105,12 +106,17 @@ function Save-Run { $S.finished = NowIso; try { Write-JsonFile $S $RunJson } cat
 # Variant fields (apps.ps1): read here so a failed setup phase still leaves them visible in run.json.
 $Def = $null
 try { $Def = Get-App $Id } catch { }
-$PreIds = @(); $PostIds = @(); $UpgradeFrom = $null; $PlantPre = $null; $PlantPost = $null
+$PreIds = @(); $PostIds = @(); $UpgradeFrom = $null; $PlantPre = $null; $PlantPost = $null; $ExtraSnapRoots = @()
 if ($Def) {
     $PreIds = @(@($Def.pre) | Where-Object { $_ })
     $PostIds = @(@($Def.post) | Where-Object { $_ })
     $UpgradeFrom = $Def.upgrade_from
     $PlantPre = $Def.plant_pre; $PlantPost = $Def.plant_post
+    if ($Def.portable_dir) {
+        $ExtraSnapRoots = @([Environment]::ExpandEnvironmentVariables("$($Def.portable_dir)"))
+        $S.extra_snap_roots = $ExtraSnapRoots
+        $script:RigExtraSnapRoots = $ExtraSnapRoots
+    }
 }
 # M1b traps (guest\m1b-traps.ps1): TrapB is installed before snap 0 like any pre-app, unless the app already has it.
 if ($M1b -and $M1b.traps) {
@@ -233,12 +239,13 @@ function Resolve-Installer($App, $Rec) {
         $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash
         if ($h -ne "$($App.sha256)".ToUpperInvariant()) { Log "!! $file sha256 $h != pinned $($App.sha256): deleting, downloading again"; Remove-Item -LiteralPath $file -Force }
     }
-    if (-not (Test-InstallerFile $file)) {
+    $pinSha = if ($m -and $m.sha256) { "$($m.sha256)" } elseif ($App.sha256) { "$($App.sha256)" } else { '' }
+    if (-not (Test-InstallerFile $file $pinSha)) {
         Log "installer $file missing or invalid; downloading"
         # (not $rec: PowerShell names are case-insensitive, that would overwrite $Rec)
         $urls = @(& $App.url)
         if ($m -and $m.url -and $urls -notcontains $m.url) { $urls = @($m.url) + $urls }
-        $fetched = Fetch $urls $App.file
+        $fetched = Fetch $urls $App.file -ExpectedSha256 $pinSha
         $Rec.url = $fetched.url
         $Rec.installer_source = 'download'
     }
@@ -257,6 +264,23 @@ function Resolve-Installer($App, $Rec) {
 # exit, timed_out, killed, ran_as}. With install_il = 'medium' the installer runs at medium integrity through
 # the one-shot task PurgeRigInstall (deleted afterwards, also on failure); otherwise from this elevated job.
 function Install-App($App, [string]$Installer, $Rec, [string]$MsiLog) {
+    if ($App.install -eq 'zip') {
+        if (-not $App.portable_dir) { throw "portable app '$($App.id)' has install='zip' without portable_dir" }
+        $dest = [Environment]::ExpandEnvironmentVariables("$($App.portable_dir)")
+        $t = Get-Date
+        $Rec.start = $t.ToString('o')
+        $Rec.ran_as = 'elevated'
+        $Rec.cmd = "Expand-Archive -LiteralPath `"$Installer`" -DestinationPath `"$dest`" -Force"
+        Log "install (portable zip): $($Rec.cmd)"
+        New-Item -ItemType Directory -Force -Path $dest | Out-Null
+        Expand-Archive -LiteralPath $Installer -DestinationPath $dest -Force
+        $Rec.exit = 0
+        $Rec.end = (Get-Date).ToString('o')
+        $Rec.timed_out = $false
+        Log "portable extract done -> $dest; settle $InstallSettleSec s"
+        Start-Sleep -Seconds $InstallSettleSec
+        return
+    }
     if ($App.install -eq 'msi') {
         $exe = Join-Path $env:SystemRoot 'System32\msiexec.exe'
         $args_ = '/i "' + $Installer + '" /qn /norestart /L*v "' + $MsiLog + '"'
@@ -313,7 +337,7 @@ function New-LaunchRecord { [ordered]@{ done = $false; exe = $null; args = $null
 # (RIG.md §4 step 4); fills $Rec (New-LaunchRecord). Used for the main app, pre_launch and post apps.
 function Invoke-AppLaunch($App, $Main, $Rec) {
     if (-not $App.launch) { $Rec.reason = 'app defines no launch'; Log "no launch for $($App.id)"; return }
-    if (-not $Main) { $Rec.reason = 'no main entry'; throw 'no main entry, cannot resolve the launch exe' }
+    if (-not $Main -and -not $App.portable_dir) { $Rec.reason = 'no main entry'; throw 'no main entry, cannot resolve the launch exe' }
     $exe = Resolve-LaunchExe $App $Main
     if (-not $exe) { $Rec.reason = "exe '$($App.launch.exe)' not found"; throw $Rec.reason }
     $Rec.exe = $exe; $Rec.args = $App.launch.args
@@ -498,10 +522,16 @@ Phase 'detect' {
     $S.entries_created = $created
     Log "new ARP entries: $(@($created).Count)"
     foreach ($x in $created) { Log ("  [{0}] {1} {2} sys={3} msi={4}" -f $x.key, $x.name, $x.version, $x.sys, $x.msi) }
-    $m = Find-MainEntry $e.app $e.e0 $e.e1
-    if (-not $m) { throw "no ARP entry matches '$($e.app.match)'" }
-    $S.main = $m
-    Log "main entry: $($m.key) | $($m.name) $($m.version) | msi=$($m.msi)"
+    if ($e.app.portable_dir) {
+        $S.portable_dir = [Environment]::ExpandEnvironmentVariables("$($e.app.portable_dir)")
+        $S.main = $null
+        Log "portable app dir: $($S.portable_dir) (no ARP entry expected)"
+    } else {
+        $m = Find-MainEntry $e.app $e.e0 $e.e1
+        if (-not $m) { throw "no ARP entry matches '$($e.app.match)'" }
+        $S.main = $m
+        Log "main entry: $($m.key) | $($m.name) $($m.version) | msi=$($m.msi)"
+    }
 } $S
 Save-Run
 
@@ -532,10 +562,14 @@ Phase 'lists1' { Lists $Run 1 } $S
 if ($Engine) {
     Phase 'engine-inventory-1' {
         $null = Invoke-EngineStep -Step 'inventory-1' -Arguments 'inventory --json' -Calls $S.engine.calls -TimeoutSec $EngineMaxSec -StdoutFile $Inv1
-        if (-not $S.main) { throw 'no main entry: cannot resolve the program_id' }
-        $inv = [IO.File]::ReadAllText($Inv1) | ConvertFrom-Json
-        $S.engine.program_id = Find-InventoryProgramId $inv $S.main.key
-        Log "program_id of $($S.main.key): $($S.engine.program_id)"
+        if ($e.app.portable_dir) {
+            Log 'portable app: skipping program_id lookup'
+        } else {
+            if (-not $S.main) { throw 'no main entry: cannot resolve the program_id' }
+            $inv = [IO.File]::ReadAllText($Inv1) | ConvertFrom-Json
+            $S.engine.program_id = Find-InventoryProgramId $inv $S.main.key
+            Log "program_id of $($S.main.key): $($S.engine.program_id)"
+        }
     } $S
 }
 Phase 'snap1' { Snap $Run 1 } $S
@@ -584,14 +618,18 @@ if ($Engine) {
     } $S
     Save-Run
     Phase 'engine-harvest' {
-        if (-not $S.engine.program_id) { throw 'no program_id (engine-inventory-1 failed)' }
-        $a = 'harvest ' + (ConvertTo-EngineArg $S.engine.program_id) + ' -o ' + (ConvertTo-EngineArg $FpFile)
-        $null = Invoke-EngineStep -Step 'harvest' -Arguments $a -Calls $S.engine.calls -TimeoutSec $EngineMaxSec
+        if ($e.app.portable_dir) {
+            Log 'portable app: no harvest (will scan --path after snap 2)'
+        } else {
+            if (-not $S.engine.program_id) { throw 'no program_id (engine-inventory-1 failed)' }
+            $a = 'harvest ' + (ConvertTo-EngineArg $S.engine.program_id) + ' -o ' + (ConvertTo-EngineArg $FpFile)
+            $null = Invoke-EngineStep -Step 'harvest' -Arguments $a -Calls $S.engine.calls -TimeoutSec $EngineMaxSec
+        }
     } $S
     Save-Run
     # Extra check M-LIVE (negative control): a scan of the still-installed app. Pass (truth/m1a.sh): no item Safe,
     # none preselected, the install root absent or Blocked. The scan only reads and writes its -o file.
-    if ($Extra) {
+    if ($Extra -and -not $e.app.portable_dir) {
         Phase 'engine-scan-live' {
             if (-not (Test-Path -LiteralPath $FpFile)) { throw 'no fp.json (engine-harvest failed): nothing to scan' }
             $a = 'scan --fp ' + (ConvertTo-EngineArg $FpFile) + ' --mode external --app ' + $Id + ' -o ' + (ConvertTo-EngineArg $PlanLive)
@@ -609,6 +647,17 @@ if ($M1b -and $M1b.traps) { Phase 'm1b-traps-between' { Invoke-M1bTrapPhase 'bet
 
 # --------------------------------------------------------------------------------------------- uninstall
 Phase 'uninstall' {
+    if ($e.app.portable_dir) {
+        $S.uninstall.via = 'portable-noop'
+        $S.uninstall.t0 = (Get-Date).ToString('o')
+        $S.uninstall.t1 = (Get-Date).ToString('o')
+        $S.uninstall.exit = 0
+        $S.uninstall.timed_out = $false
+        $S.uninstall.entry_gone = $true
+        Log "portable app ($($S.portable_dir)): no vendor uninstaller; folder kept for scan --path; settle $UninstallSettleSec s"
+        Start-Sleep -Seconds $UninstallSettleSec
+        return
+    }
     if (-not $S.main) { throw 'no main entry, nothing to uninstall' }
     $main = $S.main
     $key = $main.key
@@ -766,15 +815,25 @@ if ($Engine) {
     $ScanMode = switch ($Flow) { 'ext' { 'external' } 'force' { 'forced' } default { 'post' } }
     $ScanExtraArg = $(if ($Flow -eq 'force' -and $NoUninstaller) { ' --no-uninstaller' } else { '' })
     Phase 'engine-scan' {
-        if (-not (Test-Path -LiteralPath $FpFile)) { throw 'no fp.json (engine-harvest failed): nothing to scan' }
-        $a = 'scan --fp ' + (ConvertTo-EngineArg $FpFile) + ' --mode ' + $ScanMode + $ScanExtraArg + ' --app ' + $Id + ' -o ' + (ConvertTo-EngineArg $PlanFile)
-        $null = Invoke-EngineStep -Step 'scan' -Arguments $a -Calls $S.engine.calls -TimeoutSec $EngineMaxSec
+        if ($e.app.portable_dir) {
+            if (-not $S.portable_dir) { throw 'no portable_dir (detect failed): nothing to scan' }
+            $a = 'scan --path ' + (ConvertTo-EngineArg $S.portable_dir) + ' --app ' + $Id + ' -o ' + (ConvertTo-EngineArg $PlanFile)
+            $null = Invoke-EngineStep -Step 'scan' -Arguments $a -Calls $S.engine.calls -TimeoutSec $EngineMaxSec
+        } else {
+            if (-not (Test-Path -LiteralPath $FpFile)) { throw 'no fp.json (engine-harvest failed): nothing to scan' }
+            $a = 'scan --fp ' + (ConvertTo-EngineArg $FpFile) + ' --mode ' + $ScanMode + $ScanExtraArg + ' --app ' + $Id + ' -o ' + (ConvertTo-EngineArg $PlanFile)
+            $null = Invoke-EngineStep -Step 'scan' -Arguments $a -Calls $S.engine.calls -TimeoutSec $EngineMaxSec
+        }
     } $S
     # Extra check M-DET: the same scan again; the plan hashes (scan sidecar) must be equal.
     if ($Extra) {
         Phase 'engine-scan-repeat' {
             if (-not (Test-Path -LiteralPath $PlanFile)) { throw 'no plan-purge.json (engine-scan failed): nothing to repeat' }
-            $a = 'scan --fp ' + (ConvertTo-EngineArg $FpFile) + ' --mode ' + $ScanMode + $ScanExtraArg + ' --app ' + $Id + ' -o ' + (ConvertTo-EngineArg $PlanB)
+            if ($e.app.portable_dir) {
+                $a = 'scan --path ' + (ConvertTo-EngineArg $S.portable_dir) + ' --app ' + $Id + ' -o ' + (ConvertTo-EngineArg $PlanB)
+            } else {
+                $a = 'scan --fp ' + (ConvertTo-EngineArg $FpFile) + ' --mode ' + $ScanMode + $ScanExtraArg + ' --app ' + $Id + ' -o ' + (ConvertTo-EngineArg $PlanB)
+            }
             $null = Invoke-EngineStep -Step 'scan-repeat' -Arguments $a -Calls $S.engine.calls -TimeoutSec $EngineMaxSec
             $ha = Get-PlanHash $PlanFile; $hb = Get-PlanHash $PlanB
             if ($ha -and $hb) { $S.extra.det_how = 'plan_hash' }

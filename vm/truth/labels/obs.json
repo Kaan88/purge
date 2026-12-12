@@ -1,0 +1,20 @@
+{
+  "id": "obs",
+  "include": [
+    "_os.json"
+  ],
+  "rules": [
+    {
+      "label": "leftover",
+      "first": true,
+      "match": "^P:C:\\\\Windows\\\\Prefetch\\\\(OBS64)\\.EXE-[0-9A-F]{8}\\.pf$",
+      "why": "Prefetch trace of OBS Studio's executable (FS-PREFETCH)."
+    },
+    {
+      "label": "user_data",
+      "match": "^P:C:\\\\Users\\\\[^\\\\]+\\\\AppData\\\\Roaming\\\\obs-studio(\\\\.*)?$",
+      "why": "OBS Studio scenes, profiles and settings: user data."
+    }
+  ],
+  "note": "OBS Studio 33.0.3 (C1 corpus, NSIS). Starter rules; review after the first m4r0-obs laptop run."
+}

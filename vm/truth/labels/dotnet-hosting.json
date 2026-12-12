@@ -1,0 +1,8 @@
+{
+  "id": "dotnet-hosting",
+  "include": [
+    "_os.json"
+  ],
+  "rules": [],
+  "note": ".NET 8.0.34 Hosting Bundle (C1 corpus, WiX Burn bundle). Starter rules; review after the first m4r0-dotnet-hosting laptop run."
+}

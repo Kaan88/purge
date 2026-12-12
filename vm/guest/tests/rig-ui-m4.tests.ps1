@@ -26,6 +26,7 @@ $targets = @(
     (Join-Path $Vm 'rig-task.ps1'),
     (Join-Path $Vm 'rig-ui-m4.ps1'),
     (Join-Path $Guest 'ui-m4.ps1'),
+    (Join-Path $Guest 'ui-run.ps1'),
     (Join-Path $Guest 'ui-run-provider.ps1'),
     (Join-Path $Vm 'truth\ui-m4-score.ps1'),
     $PSCommandPath
@@ -90,6 +91,16 @@ foreach ($f in $targets) {
         Check 'rig-task.ps1 -File binds -DriverArgLine/-ScorerArgLine and reaches SSH_CONNECTION guard' (
             $code -ne 0 -and $joined -match 'Register the laptop task from an SSH session'
         ) $joined
+
+        $ErrorActionPreference = 'Continue'
+        $outHi = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Vm 'rig-task.ps1') `
+            -RunName 'timeout-test' -Driver 'vm\rig-ui-m4.ps1' -TimeoutHours 11 2>&1
+        $codeHi = $LASTEXITCODE
+        $ErrorActionPreference = $prevEap
+        $joinedHi = ($outHi | ForEach-Object { "$_" }) -join ' '
+        Check 'rig-task.ps1 refuses -TimeoutHours > 10' (
+            $codeHi -ne 0 -and $joinedHi -match 'TimeoutHours'
+        ) $joinedHi
     } finally {
         $env:SSH_CONNECTION = $prevSsh
     }
@@ -280,6 +291,87 @@ try {
             $failSec = ((Get-Date) - $tFail).TotalSeconds
             Check 'Start-M4LoopbackProvider fails fast on provider crash with exit=1 and error text' (
                 $failSec -lt 10 -and $failErr -match 'exited=True' -and $failErr -match 'exit=1' -and $failErr -match 'synthetic bind error 11438'
+            ) "sec=$([math]::Round($failSec, 2)) err='$failErr'"
+        } finally {
+            foreach ($p in $startedPids) { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+# ------------------------------------------------------------------------ 8. section 20 ui-run.ps1 loopback provider startup helper
+& {
+    $uiRunPath = Join-Path $Guest 'ui-run.ps1'
+    $uiRunText = [IO.File]::ReadAllText($uiRunPath)
+    Check 'ui-run.ps1: provider phase uses Start-UiLoopbackProvider with 60s timeout instead of 20x500ms loop' (
+        $uiRunText.Contains("Start-UiLoopbackProvider -ProviderScript 'C:\cr\guest\ui-run-provider.ps1' -OutDir `$out -TimeoutSec 60") -and
+        -not $uiRunText.Contains('for ($i = 0; $i -lt 20 -and -not (Test-Path -LiteralPath $ready)')
+    )
+    $haveUiStart = $false
+    try {
+        . $uiRunPath
+        $haveUiStart = [bool](Get-Command Start-UiLoopbackProvider -CommandType Function -ErrorAction SilentlyContinue)
+    } catch {
+        $haveUiStart = $false
+    }
+    Check 'ui-run.ps1: dot-sources cleanly and defines Start-UiLoopbackProvider' $haveUiStart
+    if ($haveUiStart) {
+        $ErrorActionPreference = 'Stop'
+        $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ('uirun-prov-test-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+        $startedPids = New-Object 'System.Collections.Generic.List[int]'
+        try {
+            # (a) Slow starter (1.5 s delay before writing provider-ready, then stays alive) succeeds.
+            $slowStub = Join-Path $tmpDir 'slow-provider.ps1'
+            $slowOut = Join-Path $tmpDir 'out-slow'
+            @(
+                'param([string]$Out)'
+                'Start-Sleep -Milliseconds 1500'
+                '[IO.File]::WriteAllText((Join-Path $Out "provider-ready"), "$PID")'
+                'Start-Sleep -Seconds 30'
+            ) | Set-Content -LiteralPath $slowStub -Encoding ASCII
+            $res = Start-UiLoopbackProvider -ProviderScript $slowStub -OutDir $slowOut -TimeoutSec 15 -PollMs 150
+            [void]$startedPids.Add([int]$res.pid)
+            Check 'Start-UiLoopbackProvider waits for slow-starting provider and returns matching pid' (
+                [int]$res.pid -gt 0 -and "$($res.ready_pid)" -ceq "$($res.pid)" -and [int]$res.elapsed_ms -ge 1200
+            ) "pid=$($res.pid) ready_pid=$($res.ready_pid) elapsed_ms=$($res.elapsed_ms)"
+
+            # (b) Timeout kills orphaned hung provider and reports diagnostics.
+            $hangStub = Join-Path $tmpDir 'hang-provider.ps1'
+            $hangOut = Join-Path $tmpDir 'out-hang'
+            @(
+                'param([string]$Out)'
+                'Start-Sleep -Seconds 30'
+            ) | Set-Content -LiteralPath $hangStub -Encoding ASCII
+            $hangErr = ''
+            try {
+                $null = Start-UiLoopbackProvider -ProviderScript $hangStub -OutDir $hangOut -TimeoutSec 1 -PollMs 150
+            } catch {
+                $hangErr = $_.Exception.Message
+            }
+            $hangPid = if ($hangErr -match 'pid=(\d+)') { [int]$Matches[1] } else { 0 }
+            $hangAlive = if ($hangPid -gt 0) { [bool](Get-Process -Id $hangPid -ErrorAction SilentlyContinue) } else { $true }
+            Check 'Start-UiLoopbackProvider times out cleanly, kills hung process, and includes diagnostics' (
+                $hangErr -match 'within 1s' -and $hangErr -match 'exited=False' -and $hangErr -match 'exit=running' -and $hangPid -gt 0 -and -not $hangAlive
+            ) "err='$hangErr' alive=$hangAlive"
+
+            # (c) Crashing provider fails fast (<10 s) with exit=1 and error text.
+            $failStub = Join-Path $tmpDir 'fail-provider.ps1'
+            $failOut = Join-Path $tmpDir 'out-fail'
+            @(
+                'param([string]$Out)'
+                'throw "synthetic section20 bind error"'
+            ) | Set-Content -LiteralPath $failStub -Encoding ASCII
+            $tFail = Get-Date
+            $failErr = ''
+            try {
+                $null = Start-UiLoopbackProvider -ProviderScript $failStub -OutDir $failOut -TimeoutSec 15 -PollMs 150
+            } catch {
+                $failErr = $_.Exception.Message
+            }
+            $failSec = ((Get-Date) - $tFail).TotalSeconds
+            Check 'Start-UiLoopbackProvider fails fast on provider crash with exit=1 and error text' (
+                $failSec -lt 10 -and $failErr -match 'exited=True' -and $failErr -match 'exit=1' -and $failErr -match 'synthetic section20 bind error'
             ) "sec=$([math]::Round($failSec, 2)) err='$failErr'"
         } finally {
             foreach ($p in $startedPids) { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue }

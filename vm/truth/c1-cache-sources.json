@@ -1,0 +1,94 @@
+{
+  "obs-studio.exe": {
+    "id": "obs",
+    "url": "https://github.com/obsproject/obs-studio/releases/download/33.0.3/OBS-Studio-33.0.3-Windows-x64-Installer.exe",
+    "version": "33.0.3",
+    "size": 193809816,
+    "sha256": "700be33c01468c2a1e43820bbcc49ba914f570f0f82250022bb680fba43b2a67",
+    "signer": "OBS Project, LLC",
+    "floating": false,
+    "verified_date": "2026-12-12"
+  },
+  "chrome-enterprise64.msi": {
+    "id": "chrome",
+    "url": "https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi",
+    "version": "159.0.8154.59",
+    "size": 177098752,
+    "sha256": "c91b7ae1978271471c109e5e6b7ca76780b2e61d2e2da1620f4bb45b5a1aad1a",
+    "signer": "Google LLC",
+    "floating": true,
+    "verified_date": "2026-12-12"
+  },
+  "windowsdesktop-runtime-8.0.34-win-x64.exe": {
+    "id": "dotnet-desktop",
+    "url": "https://builds.dotnet.microsoft.com/dotnet/WindowsDesktop/8.0.34/windowsdesktop-runtime-8.0.34-win-x64.exe",
+    "version": "8.0.34",
+    "size": 58431296,
+    "sha256": "37aa8a02acc1973ddd7e3de993a02007ccef26b48fa35b09d087fa8ab4602795",
+    "signer": ".NET, Microsoft Corporation",
+    "floating": false,
+    "verified_date": "2026-12-12"
+  },
+  "dotnet-hosting-8.0.34-win.exe": {
+    "id": "dotnet-hosting",
+    "url": "https://builds.dotnet.microsoft.com/dotnet/aspnetcore/Runtime/8.0.34/dotnet-hosting-8.0.34-win.exe",
+    "version": "8.0.34",
+    "size": 111661840,
+    "sha256": "bf78032f14ed77f880573f536cb3e94c80a420f6a025b62c8c44bb6bf5799281",
+    "signer": "Microsoft Corporation",
+    "floating": false,
+    "verified_date": "2026-12-12"
+  },
+  "powertoys-setup-x64.exe": {
+    "id": "powertoys",
+    "url": "https://github.com/microsoft/PowerToys/releases/download/v0.102.3290/PowerToysSetup-0.102.3290.0-x64.exe",
+    "version": "0.102.3290.0",
+    "size": 304273568,
+    "sha256": "7ec1e8a10b32f663cb665eee0ecacebefad06e45ec332ad77846e67dd298ac28",
+    "signer": "Microsoft Corporation",
+    "floating": false,
+    "verified_date": "2026-12-12"
+  },
+  "obsidian-setup.exe": {
+    "id": "obsidian",
+    "url": "https://github.com/obsidianmd/obsidian-releases/releases/download/v1.15.1/Obsidian-1.15.1.exe",
+    "version": "1.15.1",
+    "size": 339406872,
+    "sha256": "218c7d30acc065355ce94719dd996d5e2a2347cde3811ea5dc29380583f02b58",
+    "signer": "Dynalist Inc",
+    "floating": false,
+    "verified_date": "2026-12-12"
+  },
+  "github-desktop-setup-x64.exe": {
+    "id": "github-desktop",
+    "url": "https://desktop.githubusercontent.com/releases/4.0.0-0f104a18/GitHubDesktopSetup-x64.exe",
+    "fallback_url": "https://central.github.com/deployments/desktop/desktop/latest/win32",
+    "version": "4.0.0",
+    "size": 289201952,
+    "sha256": "83b52decb7be64eac69e8ed641b320c1f26ad5b4958923411c8744e1f3b7886a",
+    "signer": "GitHub, Inc.",
+    "floating": false,
+    "verified_date": "2026-12-12"
+  },
+  "discord-setup.exe": {
+    "id": "discord",
+    "url": "https://stable.dl2.discordapp.net/distro/app/stable/win/x64/1.0.9273/DiscordSetup.exe",
+    "fallback_url": "https://discord.com/api/downloads/distributions/app/installers/latest?channel=stable&platform=win&arch=x64",
+    "version": "1.0.9273",
+    "size": 164735416,
+    "sha256": "c3cc0f95105efd8698425d7d92ced95d7ae0a1d9a55ce443d36fb9d776e1afe0",
+    "signer": "Discord Inc.",
+    "floating": false,
+    "verified_date": "2026-12-12"
+  },
+  "ProcessExplorer.zip": {
+    "id": "procexp",
+    "url": "https://download.sysinternals.com/files/ProcessExplorer.zip",
+    "version": "17.22",
+    "size": 4365729,
+    "sha256": "6de3a2e79344720eadb5751817d5eaa35b8fdd5541fbc25e08f21f69e3884a22",
+    "signer": "Microsoft Corporation",
+    "floating": true,
+    "verified_date": "2026-12-12"
+  }
+}

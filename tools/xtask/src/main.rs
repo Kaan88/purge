@@ -51,8 +51,8 @@ use std::process::{Command, ExitCode};
 use anyhow::{Context, Result, bail};
 
 const USAGE: &str = "usage: cargo xtask <ui-strings | check-deps | no-new-walks | baseline-sites | \
-                     scanner-coverage | consent-marks | replay | replay-all | replay-diff | bench-launch | gen-dto | \
-                     broker-timings | ci>";
+                     scanner-coverage | scanner-roots | consent-marks | replay | replay-all | replay-diff | \
+                     bench-launch | gen-dto | broker-timings | ci>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -62,6 +62,7 @@ fn main() -> ExitCode {
         Some("no-new-walks") => no_new_walks::run(&workspace_root()),
         Some("baseline-sites") => baseline_sites::run(&workspace_root()),
         Some("scanner-coverage") => scanner_coverage::run(),
+        Some("scanner-roots") => scanner_coverage::run_export(&args[1..]),
         Some("consent-marks") => consent_marks::run(&workspace_root(), &args[1..]),
         Some("replay") => replay::run_one(&workspace_root(), &args[1..]),
         Some("replay-all") => replay::run_all(&workspace_root(), &args[1..]),

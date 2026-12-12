@@ -1,10 +1,84 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('provider', 'review', 'assistant', 'select', 'cancel-default', 'cancelled',
+    [ValidateSet('', 'provider', 'review', 'assistant', 'select', 'cancel-default', 'cancelled',
         'quarantine', 'quarantine-items', 'history-open', 'history', 'restore-start', 'restored', 'close',
-        'seed-setting', 'seed-record', 'seed-check')][string]$Phase,
+        'seed-setting', 'seed-record', 'seed-check')][string]$Phase = '',
     [ValidateSet('7zip', 'npp', '7zip-seed')][string]$App = 'npp'
 )
 $ErrorActionPreference = 'Stop'
+
+# Starts ui-run-provider.ps1 in a detached hidden PowerShell 5.1 process and waits up to $TimeoutSec
+# (wall-clock, default 60 s) for a non-empty provider-ready file while the process stays alive.
+# Stops an orphaned process on timeout and surfaces exit code + stderr so failures are diagnosable.
+function Start-UiLoopbackProvider {
+    param(
+        [Parameter(Mandatory)][string]$ProviderScript,
+        [Parameter(Mandatory)][string]$OutDir,
+        [int]$TimeoutSec = 60,
+        [int]$PollMs = 250
+    )
+    $null = New-Item -ItemType Directory -Force -Path $OutDir
+    $ready = Join-Path $OutDir 'provider-ready'
+    if (Test-Path -LiteralPath $ready) { Remove-Item -LiteralPath $ready -Force }
+    $errLog = Join-Path ([IO.Path]::GetTempPath()) ('ui-provider-err-' + [guid]::NewGuid().ToString('N') + '.log')
+    $esc = { param([string]$s) $s.Replace("'", "''") }
+    $invoke = "& '$((& $esc $ProviderScript))' -Out '$((& $esc $OutDir))'"
+    $body = "`$ErrorActionPreference = 'Stop'; try { $invoke } catch { [IO.File]::WriteAllText('$((& $esc $errLog))', (`$_ | Out-String).Trim()); exit 1 }"
+    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($body))
+    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $started = Get-Date
+    $proc = Start-Process -FilePath $psExe -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $enc) -WindowStyle Hidden -PassThru
+    $readReady = {
+        if (-not (Test-Path -LiteralPath $ready -PathType Leaf)) { return $null }
+        try {
+            $txt = [IO.File]::ReadAllText($ready).Trim()
+            if ($txt) { return $txt }
+        } catch { }
+        $null
+    }
+    $deadline = $started.AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        $readyPid = & $readReady
+        if ($readyPid -and -not $proc.HasExited) {
+            Remove-Item -LiteralPath $errLog -Force -ErrorAction SilentlyContinue
+            return [pscustomobject]@{
+                pid = $proc.Id
+                ready_file = $ready
+                ready_pid = $readyPid
+                elapsed_ms = [int]((Get-Date) - $started).TotalMilliseconds
+            }
+        }
+        if ($proc.HasExited) { break }
+        Start-Sleep -Milliseconds $PollMs
+    }
+    $readyPid = & $readReady
+    if ($readyPid -and -not $proc.HasExited) {
+        Remove-Item -LiteralPath $errLog -Force -ErrorAction SilentlyContinue
+        return [pscustomobject]@{
+            pid = $proc.Id
+            ready_file = $ready
+            ready_pid = $readyPid
+            elapsed_ms = [int]((Get-Date) - $started).TotalMilliseconds
+        }
+    }
+    $exited = $proc.HasExited
+    $exitCode = if ($exited) { $proc.ExitCode } else { 'running' }
+    if (-not $exited) {
+        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        $null = $proc.WaitForExit(3000)
+    }
+    $stderrTxt = ''
+    if (Test-Path -LiteralPath $errLog -PathType Leaf) {
+        $raw = Get-Content -LiteralPath $errLog -Raw -ErrorAction SilentlyContinue
+        if ($null -ne $raw) { $stderrTxt = "$raw".Trim() }
+        Remove-Item -LiteralPath $errLog -Force -ErrorAction SilentlyContinue
+    }
+    $elapsedSec = [math]::Round(((Get-Date) - $started).TotalSeconds, 1)
+    throw ("Loopback fake provider did not start within {0}s (pid={1} exited={2} exit={3} elapsed={4}s err='{5}')" -f $TimeoutSec, $proc.Id, $exited, $exitCode, $elapsedSec, $stderrTxt)
+}
+
+if ($MyInvocation.InvocationName -eq '.') { return }
+if (-not $Phase) { throw '-Phase is required' }
+
 . C:\cr\guest\riglib.ps1
 . C:\cr\guest\m3-e2e-ui.ps1
 Initialize-E2eUia
@@ -117,7 +191,6 @@ function Wait-UiHistoryAction([string]$Next) {
 
 try {
     if ($Phase -eq 'provider') {
-        $ready = Join-Path $out 'provider-ready'
         $settings = Join-Path $env:LOCALAPPDATA 'Purge\assistant-settings.json'
         if (Test-Path -LiteralPath $settings) { throw 'Expected a fresh Assistant settings file' }
         $null = New-Item -ItemType Directory -Force (Split-Path -Parent $settings)
@@ -126,10 +199,10 @@ try {
                      endpoints = @(@{ id = 1; name = 'Purge VM rig fake provider'; kind = 'Ollama'; preset = $null
                                       address = $endpoint; model = 'purge-rig-fake'; has_key = $false }) }
         Write-JsonFile $config $settings
-        $proc = Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File C:\cr\guest\ui-run-provider.ps1 -Out $out" -WindowStyle Hidden -PassThru
-        for ($i = 0; $i -lt 20 -and -not (Test-Path -LiteralPath $ready) -and -not $proc.HasExited; $i++) { Start-Sleep -Milliseconds 500 }
-        if (-not (Test-Path -LiteralPath $ready)) { throw 'Loopback fake provider did not start' }
+        $prov = Start-UiLoopbackProvider -ProviderScript 'C:\cr\guest\ui-run-provider.ps1' -OutDir $out -TimeoutSec 60
         $record.endpoint = $endpoint
+        $record.provider_pid = $prov.pid
+        $record.provider_start_ms = $prov.elapsed_ms
     } elseif ($Phase -ne 'seed-check') {
         $state = Read-UiJson (Join-Path $m3out 'state.json')
         $win = Get-E2eWindow ([int]$state.ui_pid) 20

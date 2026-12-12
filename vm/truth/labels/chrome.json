@@ -1,0 +1,20 @@
+{
+  "id": "chrome",
+  "include": [
+    "_os.json"
+  ],
+  "rules": [
+    {
+      "label": "leftover",
+      "first": true,
+      "match": "^P:C:\\\\Windows\\\\Prefetch\\\\(CHROME)\\.EXE-[0-9A-F]{8}\\.pf$",
+      "why": "Prefetch trace of Google Chrome's executable (FS-PREFETCH)."
+    },
+    {
+      "label": "user_data",
+      "match": "^P:C:\\\\Users\\\\[^\\\\]+\\\\AppData\\\\Local\\\\Google\\\\Chrome\\\\User Data(\\\\.*)?$",
+      "why": "Google Chrome profiles, bookmarks and extensions: user data."
+    }
+  ],
+  "note": "Google Chrome Enterprise 64-bit MSI (C1 corpus, MSI). Starter rules; review after the first m4r0-chrome laptop run."
+}

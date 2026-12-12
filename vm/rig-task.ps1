@@ -32,7 +32,8 @@ param(
     [int] $RamReserveGiB = 6,
     [int] $MinEGiB = 8,
     [switch] $Require19GiB,
-    [int] $TimeoutHours = 10
+    [int] $TimeoutHours = 10,
+    [switch] $Detached
 )
 $ErrorActionPreference = 'Stop'
 
@@ -108,6 +109,107 @@ function Test-RigLauncherPath([string]$PathValue) {
     return (-not ($PathValue -match '[\r\n"%&|<>^!]' -or $PathValue.EndsWith('\')))
 }
 
+# Launches a launcher .cmd detached from Windows OpenSSH via Win32_Process.Create (never Start-Process,
+# whose children die when the OpenSSH session closes). Returns [pscustomobject]@{ pid; command_line }.
+function Start-RigDetachedProcess {
+    param([Parameter(Mandatory)][string]$LauncherPath)
+    if (-not (Test-RigLauncherPath $LauncherPath)) { throw "Unsupported launcher path: $LauncherPath" }
+    $cmdLine = 'cmd.exe /d /c ""{0}""' -f $LauncherPath
+    $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmdLine }
+    if ($res.ReturnValue -ne 0 -or [int]$res.ProcessId -le 0) {
+        throw ("Win32_Process.Create failed (return={0}) for: {1}" -f $res.ReturnValue, $cmdLine)
+    }
+    return [pscustomobject]@{
+        pid = [int]$res.ProcessId
+        command_line = $cmdLine
+    }
+}
+
+# Pure/host check: returns any currently live detached Purge runs recorded under $EvidenceRoot\.active-*.json.
+# Stale markers whose PID exited (or whose process start time differs by >5 s due to PID reuse) are removed.
+function Get-ActiveRigDetachedRuns {
+    param([Parameter(Mandatory)][string]$EvidenceRoot)
+    if (-not (Test-Path -LiteralPath $EvidenceRoot -PathType Container)) { return @() }
+    $active = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($f in @(Get-ChildItem -LiteralPath $EvidenceRoot -Filter '.active-*.json' -File -ErrorAction SilentlyContinue)) {
+        $alive = $false
+        $m = $null
+        try {
+            $m = [IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json
+            $procPid = [int]$m.pid
+            if ($procPid -gt 0) {
+                $p = Get-Process -Id $procPid -ErrorAction SilentlyContinue
+                if ($p -and -not $p.HasExited) {
+                    $alive = $true
+                    if ($m.start_time_utc) {
+                        try {
+                            $wantT = [DateTimeOffset]::Parse("$($m.start_time_utc)").UtcDateTime
+                            $gotT = $p.StartTime.ToUniversalTime()
+                            if ([Math]::Abs(($gotT - $wantT).TotalSeconds) -gt 5) { $alive = $false }
+                        } catch { }
+                    }
+                }
+            }
+        } catch {
+            $alive = $false
+        }
+        if ($alive -and $m) {
+            [void]$active.Add($m)
+        } else {
+            Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
+        }
+    }
+    return $active.ToArray()
+}
+
+# Launches a detached Win32_Process watchdog that enforces $TimeoutSec on $TargetPid (kills its full
+# process tree via taskkill /T /F on expiry, logs to $TimeoutLogPath) and always removes $MarkerPath.
+function Start-RigDetachedWatchdog {
+    param(
+        [Parameter(Mandatory)][int]$TargetPid,
+        [Parameter(Mandatory)][int]$TimeoutSec,
+        [Parameter(Mandatory)][string]$MarkerPath,
+        [Parameter(Mandatory)][string]$TimeoutLogPath,
+        [int]$PollMs = 2000
+    )
+    if ($TargetPid -le 0) { throw "Invalid TargetPid: $TargetPid" }
+    if ($TimeoutSec -lt 1) { throw "Invalid TimeoutSec: $TimeoutSec" }
+    $esc = { param([string]$s) $s.Replace("'", "''") }
+    $mEsc = & $esc $MarkerPath
+    $lEsc = & $esc $TimeoutLogPath
+    $body = @"
+`$ErrorActionPreference = 'SilentlyContinue'
+`$deadline = (Get-Date).AddSeconds($TimeoutSec)
+try {
+    while ((Get-Date) -lt `$deadline) {
+        `$p = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue
+        if (-not `$p -or `$p.HasExited) { break }
+        Start-Sleep -Milliseconds $PollMs
+    }
+    `$p = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue
+    if (`$p -and -not `$p.HasExited) {
+        `$msg = ('[{0}] DETACHED TIMEOUT after {1}s: terminating process tree pid={2}' -f (Get-Date).ToString('o'), $TimeoutSec, $TargetPid)
+        [IO.File]::AppendAllText('$lEsc', `$msg + [Environment]::NewLine)
+        & taskkill.exe /PID $TargetPid /T /F | Out-Null
+    }
+} finally {
+    Remove-Item -LiteralPath '$mEsc' -Force -ErrorAction SilentlyContinue
+}
+"@
+    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($body))
+    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $cmdLine = '"{0}" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand {1}' -f $psExe, $enc
+    $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmdLine }
+    if ($res.ReturnValue -ne 0 -or [int]$res.ProcessId -le 0) {
+        throw ("Win32_Process.Create watchdog failed (return={0})" -f $res.ReturnValue)
+    }
+    return [pscustomobject]@{
+        watchdog_pid = [int]$res.ProcessId
+        target_pid = $TargetPid
+        timeout_sec = $TimeoutSec
+    }
+}
+
 function Invoke-Preflight {
     $ok = $true
     $cFreeGiB = [math]::Round((Get-PSDrive C).Free / 1GB, 2)
@@ -173,8 +275,11 @@ function Invoke-Preflight {
 if ($MyInvocation.InvocationName -eq '.') { return }
 
 if ($Require19GiB -and $MinEGiB -lt 19) { $MinEGiB = 19 }
-if ($CReserveGiB -lt 1 -or $EReserveGiB -lt 1 -or $RamReserveGiB -lt 1 -or $TimeoutHours -lt 1) {
-    throw 'Reserves (CReserveGiB, EReserveGiB, RamReserveGiB) and TimeoutHours must be >= 1'
+if ($CReserveGiB -lt 1 -or $EReserveGiB -lt 1 -or $RamReserveGiB -lt 1) {
+    throw 'Reserves (CReserveGiB, EReserveGiB, RamReserveGiB) must be >= 1'
+}
+if ($TimeoutHours -lt 1 -or $TimeoutHours -gt 10) {
+    throw "TimeoutHours ($TimeoutHours) must be between 1 and 10"
 }
 if ($MinEGiB -lt $EReserveGiB) {
     throw "MinEGiB ($MinEGiB) must be >= EReserveGiB ($EReserveGiB)"
@@ -217,6 +322,11 @@ $scorerArgStr = if ($scorerPath) { (@($scorerArgList) | ForEach-Object { Format-
 if (Get-ScheduledTask -TaskName 'Purge*' -ErrorAction SilentlyContinue | Where-Object State -eq 'Running') {
     throw 'A Purge task is active'
 }
+$activeDetached = @(Get-ActiveRigDetachedRuns -EvidenceRoot $EvidenceRoot)
+if ($activeDetached.Count -gt 0) {
+    $names = ($activeDetached | ForEach-Object { "$($_.run)[pid=$($_.pid)]" }) -join ', '
+    throw "A detached Purge run is active: $names"
+}
 if (Get-Process VBoxHeadless, VirtualBoxVM -ErrorAction SilentlyContinue) {
     throw 'A VM is active'
 }
@@ -230,19 +340,23 @@ if ((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB -lt $RamRes
 $task = "PurgeM4M6-$RunName"
 $evidence = Join-Path $EvidenceRoot $RunName
 $launcher = Join-Path $EvidenceRoot "$RunName.cmd"
-foreach ($path in $evidence, "$evidence-console.log", "$evidence-score.log", "$evidence.exit", $launcher) {
+$detachedMarker = Join-Path $EvidenceRoot ".active-$RunName.json"
+foreach ($path in $evidence, "$evidence-console.log", "$evidence-score.log", "$evidence.exit", $launcher, $detachedMarker) {
     if (Test-Path -LiteralPath $path) { throw "Run path already exists: $path" }
 }
 if (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue) {
     throw "Task already exists: $task"
 }
 
-# Look up the principal before writing anything so no launcher is left behind when it is missing.
-$principalTasks = @(Get-ScheduledTask -TaskName $PrincipalTask -ErrorAction Stop)
-if ($principalTasks.Count -ne 1 -or -not $principalTasks[0].Principal) {
-    throw "Expected exactly one task with a principal for $PrincipalTask (found $($principalTasks.Count))"
+# Look up the principal before writing anything (ScheduledTask mode only) so no launcher is left behind when it is missing.
+$principal = $null
+if (-not $Detached) {
+    $principalTasks = @(Get-ScheduledTask -TaskName $PrincipalTask -ErrorAction Stop)
+    if ($principalTasks.Count -ne 1 -or -not $principalTasks[0].Principal) {
+        throw "Expected exactly one task with a principal for $PrincipalTask (found $($principalTasks.Count))"
+    }
+    $principal = $principalTasks[0].Principal
 }
-$principal = $principalTasks[0].Principal
 
 if (-not (Test-Path -LiteralPath $PasswordFile -PathType Leaf)) {
     throw "VirtualBox password file not found: $PasswordFile"
@@ -270,8 +384,55 @@ if ($scorerPath) {
 } else {
     [void]$lines.Add(('>"{0}.exit" echo driver=%DRIVER%' -f $evidence))
 }
+if ($Detached) {
+    [void]$lines.Add(('del /f /q "{0}" 2>nul' -f $detachedMarker))
+}
 
 $lines | Set-Content -LiteralPath $launcher -Encoding ASCII
+if ($Detached) {
+    $launched = $null
+    try {
+        $launched = Start-RigDetachedProcess -LauncherPath $launcher
+        $startUtc = ''
+        try {
+            $procObj = Get-Process -Id $launched.pid -ErrorAction SilentlyContinue
+            if ($procObj) { $startUtc = $procObj.StartTime.ToUniversalTime().ToString('o') }
+        } catch { }
+        $markerObj = [ordered]@{
+            run = $RunName
+            pid = $launched.pid
+            start_time_utc = $startUtc
+            timeout_hours = $TimeoutHours
+            launcher = $launcher
+            evidence = $evidence
+            started = (Get-Date).ToString('o')
+            watchdog_pid = 0
+        }
+        [IO.File]::WriteAllText($detachedMarker, ($markerObj | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false)))
+        $wd = Start-RigDetachedWatchdog -TargetPid $launched.pid -TimeoutSec ($TimeoutHours * 3600) `
+            -MarkerPath $detachedMarker -TimeoutLogPath "$evidence-timeout.log"
+        $markerObj.watchdog_pid = $wd.watchdog_pid
+        [IO.File]::WriteAllText($detachedMarker, ($markerObj | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false)))
+    } catch {
+        if ($launched -and $launched.pid -gt 0 -and (Get-Process -Id $launched.pid -ErrorAction SilentlyContinue)) {
+            $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+            try { & taskkill.exe /PID $launched.pid /T /F 2>$null | Out-Null } finally { $ErrorActionPreference = $prevEap }
+        }
+        Remove-Item -LiteralPath $detachedMarker -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $launcher -Force -ErrorAction SilentlyContinue
+        throw
+    }
+    [pscustomobject]@{
+        Mode = 'Detached(Win32_Process)'
+        RunName = $RunName
+        ProcessId = $launched.pid
+        WatchdogPid = $markerObj.watchdog_pid
+        TimeoutHours = $TimeoutHours
+        Marker = $detachedMarker
+        Launcher = $launcher
+    }
+    exit 0
+}
 try {
     $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument ('/d /c ""{0}""' -f $launcher)
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours $TimeoutHours)

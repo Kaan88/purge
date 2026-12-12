@@ -192,6 +192,79 @@ $Apps = @(
      install = '/quiet InstallAllUsers=1 PrependPath=1 Include_test=0'; match = '^Python 3\.13\.17 \(64-bit\)$'; un = '{Q}'
      launch = @{ exe = 'pythonw.exe'; args = '-m idlelib'; regdir = 'HKLM\SOFTWARE\Python\PythonCore\3.13\InstallPath'
                  dirs = @('%ProgramFiles%\Python313') } }
+
+  # ---- M4 C1 corpus additions (docs/M4M6_VM_PLAN.md section 2 C1, docs/ENGINE_PLAN.md section 10.4).
+  # Official vendor URLs only, each verified and pinned by SHA-256 (2026-12-12); tracked mirror in
+  # vm\truth\c1-cache-sources.json (synced into vm\cache\inst\cache-sources.json by rig-c1-campaign.ps1 -SyncCache).
+
+  # 5: OBS Studio 33.0.3 (NSIS, DirectShow/MF COM). GitHub release asset digest matches.
+  @{ id = 'obs'; tech = 'NSIS'; file = 'obs-studio.exe'; version = '33.0.3'
+     url = { 'https://github.com/obsproject/obs-studio/releases/download/33.0.3/OBS-Studio-33.0.3-Windows-x64-Installer.exe' }
+     sha256 = '700be33c01468c2a1e43820bbcc49ba914f570f0f82250022bb680fba43b2a67'
+     install = '/S'; match = '^OBS Studio$'; un = '{U} /S'
+     launch = @{ exe = 'obs64.exe'; args = ''; dirs = @('%ProgramFiles%\obs-studio\bin\64bit') } }
+
+  # 14: Google Chrome Enterprise 64-bit MSI (MSI, Chromium overlap, mega-vendor). Rolling official URL;
+  # pinned to the 159.0.8154.59 MSI cached before the campaign (refuse mid-campaign drift).
+  @{ id = 'chrome'; tech = 'MSI'; file = 'chrome-enterprise64.msi'; version = '159.0.8154.59'
+     url = { 'https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi' }
+     sha256 = 'c91b7ae1978271471c109e5e6b7ca76780b2e61d2e2da1620f4bb45b5a1aad1a'
+     install = 'msi'; match = '^Google Chrome$'; un = 'msi'
+     launch = @{ exe = 'chrome.exe'; args = '--no-first-run --no-default-browser-check'
+                 dirs = @('%ProgramFiles%\Google\Chrome\Application', '%ProgramFiles(x86)%\Google\Chrome\Application') } }
+
+  # 18a: .NET 8.0.34 Windows Desktop Runtime x64 (WiX Burn bundle, shared dotnet, refcounts).
+  # Official Microsoft builds.dotnet.microsoft.com release (SHA-512 verified against 8.0 releases.json).
+  @{ id = 'dotnet-desktop'; tech = 'WiX Burn bundle'; file = 'windowsdesktop-runtime-8.0.34-win-x64.exe'; version = '8.0.34'
+     url = { 'https://builds.dotnet.microsoft.com/dotnet/WindowsDesktop/8.0.34/windowsdesktop-runtime-8.0.34-win-x64.exe' }
+     sha256 = '37aa8a02acc1973ddd7e3de993a02007ccef26b48fa35b09d087fa8ab4602795'
+     install = '/install /quiet /norestart'; match = '^Microsoft Windows Desktop Runtime - 8\.0\.\d+ \(x64\)'
+     un = '{Q}'; launch = $null }
+
+  # 18b: .NET 8.0.34 Windows Server Hosting Bundle (WiX Burn bundle, shared dotnet, refcounts).
+  # Official Microsoft builds.dotnet.microsoft.com release (SHA-512 verified against 8.0 releases.json).
+  @{ id = 'dotnet-hosting'; tech = 'WiX Burn bundle'; file = 'dotnet-hosting-8.0.34-win.exe'; version = '8.0.34'
+     url = { 'https://builds.dotnet.microsoft.com/dotnet/aspnetcore/Runtime/8.0.34/dotnet-hosting-8.0.34-win.exe' }
+     sha256 = 'bf78032f14ed77f880573f536cb3e94c80a420f6a025b62c8c44bb6bf5799281'
+     install = '/install /quiet /norestart'; match = '^Microsoft \.NET 8\.0\.\d+ - Windows Server Hosting'
+     un = '{Q}'; launch = $null }
+
+  # 19: Microsoft PowerToys 0.102.3290.0 machine-wide (WiX Burn bundle + sparse packages, task, services).
+  @{ id = 'powertoys'; tech = 'WiX Burn bundle'; file = 'powertoys-setup-x64.exe'; version = '0.102.3290.0'
+     url = { 'https://github.com/microsoft/PowerToys/releases/download/v0.102.3290/PowerToysSetup-0.102.3290.0-x64.exe' }
+     sha256 = '7ec1e8a10b32f663cb665eee0ecacebefad06e45ec332ad77846e67dd298ac28'
+     install = '--silent --no_start_pt'; match = '^(Microsoft )?PowerToys'; un = '{Q}'
+     launch = @{ exe = 'PowerToys.exe'; args = ''; dirs = @('%ProgramFiles%\PowerToys') } }
+
+  # 22: Obsidian 1.15.1 (electron-builder NSIS, per-user: <name>-updater, appId GUID key).
+  @{ id = 'obsidian'; tech = 'electron-builder NSIS (per-user)'; file = 'obsidian-setup.exe'; version = '1.15.1'
+     url = { 'https://github.com/obsidianmd/obsidian-releases/releases/download/v1.15.1/Obsidian-1.15.1.exe' }
+     sha256 = '218c7d30acc065355ce94719dd996d5e2a2347cde3811ea5dc29380583f02b58'
+     install = '/S'; install_il = 'medium'; match = '^Obsidian\b'; un = '{U} /S'
+     launch = @{ exe = 'Obsidian.exe'; args = ''; dirs = @('%LOCALAPPDATA%\Programs\Obsidian', '%LOCALAPPDATA%\Obsidian') } }
+
+  # 21: GitHub Desktop 4.0.0 (Squirrel, per-user: protocol, AUMID). Versioned CDN URL pinned; official latest as fallback.
+  @{ id = 'github-desktop'; tech = 'Squirrel'; file = 'github-desktop-setup-x64.exe'; version = '4.0.0'
+     url = { 'https://desktop.githubusercontent.com/releases/4.0.0-0f104a18/GitHubDesktopSetup-x64.exe',
+             'https://central.github.com/deployments/desktop/desktop/latest/win32' }
+     sha256 = '83b52decb7be64eac69e8ed641b320c1f26ad5b4958923411c8744e1f3b7886a'
+     install = '-s'; install_il = 'medium'; match = '^GitHub Desktop'; un = '{U} -s'
+     launch = @{ exe = 'GitHubDesktop.exe'; args = ''; dirs = @('%LOCALAPPDATA%\GitHubDesktop') } }
+
+  # 20: Discord 1.0.9273 (Squirrel, per-user: Update.exe, packages\, --processStart shortcuts).
+  @{ id = 'discord'; tech = 'Squirrel'; file = 'discord-setup.exe'; version = '1.0.9273'
+     url = { 'https://stable.dl2.discordapp.net/distro/app/stable/win/x64/1.0.9273/DiscordSetup.exe',
+             'https://discord.com/api/downloads/distributions/app/installers/latest?channel=stable&platform=win&arch=x64' }
+     sha256 = 'c3cc0f95105efd8698425d7d92ced95d7ae0a1d9a55ce443d36fb9d776e1afe0'
+     install = '-s'; install_il = 'medium'; match = '^Discord$'; un = '{U} -s'
+     launch = @{ exe = 'Update.exe'; args = '--processStart Discord.exe'; dirs = @('%LOCALAPPDATA%\Discord') } }
+
+  # 25: Process Explorer 17.22 (Portable zip, scan --path, HKCU\Software\Sysinternals).
+  @{ id = 'procexp'; tech = 'Portable'; file = 'ProcessExplorer.zip'; version = '17.22'
+     url = { 'https://download.sysinternals.com/files/ProcessExplorer.zip' }
+     sha256 = '6de3a2e79344720eadb5751817d5eaa35b8fdd5541fbc25e08f21f69e3884a22'
+     install = 'zip'; portable_dir = 'C:\Tools\ProcessExplorer'; match = ''; un = 'portable'
+     launch = @{ exe = 'procexp64.exe'; args = '-accepteula'; dirs = @('C:\Tools\ProcessExplorer') } }
 )
 
 function Get-BaseApp([string]$Id) { $Apps | Where-Object { $_.id -eq $Id } | Select-Object -First 1 }
