@@ -100,6 +100,7 @@ $Apps = @(
      launch = @{ exe = 'firefox.exe'; args = ''; dirs = @('%ProgramFiles%\Mozilla Firefox') } }
 
   @{ id = 'vs'; tech = 'Visual Studio Installer'; file = 'vs_community.exe'
+     network_required = $true # The bootstrapper downloads the selected workloads during install.
      url = { 'https://aka.ms/vs/17/release/vs_community.exe' }
      install = '--quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.CoreEditor --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64'
      match = '^Visual Studio Community 2022'; un = '{U} --quiet --norestart --wait'; launch = $null }
@@ -322,14 +323,18 @@ $Apps += @(
     (Copy-AppDef (Get-BaseApp 'python313') @{ id = 'python313-with-312'; pre = @('python') })
 )
 
-# Pure: every installer or plant file a run of $Id needs (the app, its pre/post apps, upgrade_from, plant_files).
-function Get-AppFiles([string]$Id) {
+# Pure: the app and any pre, post or upgrade source apps installed during its run.
+function Get-AppRunInstallers([string]$Id) {
     $a = Get-App $Id
-    $files = New-Object System.Collections.Generic.List[string]
-    $files.Add($a.file)
-    foreach ($x in @(@($a.pre) + @($a.post) + @($a.upgrade_from) | Where-Object { $_ })) { $files.Add((Get-App $x).file) }
-    foreach ($f in @($a.plant_files | Where-Object { $_ })) { $files.Add($f) }
-    @($files | Select-Object -Unique)
+    $a
+    foreach ($x in @(@($a.pre) + @($a.post) + @($a.upgrade_from) | Where-Object { $_ })) { Get-App $x }
+}
+
+# Pure: every installer or plant file a run of $Id needs.
+function Get-AppFiles([string]$Id) {
+    $installers = @(Get-AppRunInstallers $Id)
+    @((@($installers | ForEach-Object { $_.file }) + @($installers[0].plant_files)) |
+        Where-Object { $_ } | Select-Object -Unique)
 }
 
 function Get-App([string]$Id) {

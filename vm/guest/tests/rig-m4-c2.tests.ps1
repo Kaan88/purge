@@ -389,8 +389,12 @@ function Invoke-M2Fidelity([string]`$Before, [string]`$After, [string]`$Journal,
     }
     $issPath = Join-Path $innoWork 'selftest.iss'
     Write-RigInnoScript $issText $issPath
+    $brokenCompiler = Join-Path $innoWork 'broken-iscc.exe'
+    [IO.File]::WriteAllText($brokenCompiler, 'not an executable')
+    Check 'M3: compiler probe rejects an unusable executable' (-not (Test-RigInnoCompiler $brokenCompiler))
     $iscc = Find-RigInnoCompiler
     if ($iscc) {
+        Check 'M3: compiler probe accepts a working ISCC.exe' (Test-RigInnoCompiler $iscc)
         $res = Invoke-RigInnoCompile -IssPath $issPath -OutDir $innoWork -Compiler $iscc
         $outExe = Join-Path $innoWork 'selftest-setup.exe'
         Check "ISCC.exe live compile succeeds ($iscc)" ($res.ok -and (Test-Path -LiteralPath $outExe -PathType Leaf) -and (Get-Item -LiteralPath $outExe).Length -gt 10000)
@@ -536,8 +540,8 @@ function Invoke-M2Fidelity([string]`$Before, [string]`$After, [string]`$Journal,
     # Resume merges passed items out of pending queue, preserves failed unless -RetryFailed, and retries interrupted (M3).
     $prior = [pscustomobject]@{
         items = @(
-            [pscustomobject]@{ id = 'traps:m4'; status = 'passed'; started = 't1'; ended = 't2'; seconds = 100; error = $null }
-            [pscustomobject]@{ id = 'exec-ext:npp'; status = 'failed'; started = 't3'; ended = 't4'; seconds = 50; error = 'boom' }
+            [pscustomobject]@{ id = 'traps:m4'; status = 'passed'; started = 't1'; ended = 't2'; seconds = 100; error = $null; network_mode = 'online' }
+            [pscustomobject]@{ id = 'exec-ext:npp'; status = 'failed'; started = 't3'; ended = 't4'; seconds = 50; error = 'boom'; network_mode = 'offline' }
             [pscustomobject]@{ id = 'exec-force:npp'; status = 'interrupted'; started = 't5'; ended = 't6'; seconds = 20; error = 'reserve' }
         )
     }
@@ -547,6 +551,15 @@ function Invoke-M2Fidelity([string]`$Before, [string]`$After, [string]`$Journal,
         $m1[0].status -ceq 'passed' -and $m1[1].status -ceq 'failed' -and $m1[2].status -ceq 'pending'
     )
     Check 'Merge-C2ResumeState retries failed with -RetryFailed while still skipping passed' ($m2[0].status -ceq 'passed' -and $m2[1].status -ceq 'pending')
+    Check 'M5: resume preserves the network mode of retained results' (
+        $m1[0].network_mode -ceq 'online' -and $m1[1].network_mode -ceq 'offline' -and -not $m2[1].network_mode
+    )
+    $byMode = if (Get-Command Group-C2ItemsByNetworkMode -ErrorAction SilentlyContinue) { Group-C2ItemsByNetworkMode $m1 }
+    Check 'M5: summary lists retained results by their own mode' (
+        ($byMode.online -join ',') -ceq 'traps:m4' -and ($byMode.offline -join ',') -ceq 'exec-ext:npp' -and
+        $byMode.unknown -contains 'exec-force:npp' -and
+        [IO.File]::ReadAllText((Join-Path $Vm 'rig-m4-c2.ps1')).Contains('items_by_network_mode = Group-C2ItemsByNetworkMode $workItems')
+    )
 
     # M1: -NoUninstaller on force/traps requires -ExecEngine (rig-exec build).
     $forceOnly = @(New-C2WorkPlan -Stage 'force' -Apps @('npp'))
@@ -557,18 +570,18 @@ function Invoke-M2Fidelity([string]`$Before, [string]`$After, [string]`$Journal,
         -CFreeGiB 20 -EFreeGiB 12 -RamFreeGiB 8 -HasPwFile $true -EnginePath '' -ExecEnginePath 'C:\rx.exe' -NoUninstaller
     Check 'M1: Test-C2StartConditions accepts -Stage force -NoUninstaller with -ExecEngine only' $withExecForNoUninst.ok ($withExecForNoUninst.errors -join '; ')
 
-    # M2, M4, M8 static checks on rig-m4-c2.ps1.
+    # Compiler staging is reserved for traps and uses the shared pinned-installer helper.
     $c2Text = [IO.File]::ReadAllText((Join-Path $Vm 'rig-m4-c2.ps1'))
-    Check 'M2/M4/M8: rig-m4-c2.ps1 imports inno-setup.ps1, tracks $activeSnap = $null, and does not pass Inno through Push-Tools -Installers' (
-        $c2Text.Contains('Get-RigInnoMetadata') -and
+    Check 'M3: C2 only stages Inno during traps, after restoring m2-base and pushing guest scripts' (
+        $c2Text -match '(?s)''traps'' \{\s+.*?Restore-Base -Snapshot ''m2-base''[^\r\n]*\r?\n.*?Push-Tools -Engine \$trapsEng\s+Push-RigInnoCompilerInstaller -Installer \$C2\.inno_inst -Offline:\$C2\.offline' -and
+        [regex]::Matches($c2Text, 'Push-RigInnoCompilerInstaller').Count -eq 1 -and
         $c2Text.Contains('$activeSnap = $null') -and
-        $c2Text.Contains('if ($activeSnap) { Stop-C2VmToSnapshot $activeSnap }') -and
-        (-not $c2Text.Contains('-Installers $extraInst'))
+        $c2Text.Contains('if ($activeSnap) { Stop-C2VmToSnapshot $activeSnap }')
     )
 
     # Start conditions: m2-base + 19 GiB on E: enforced!
     $okStart = Test-C2StartConditions -Items $plan -VmName 'Inbound-Win11-Test' -SnapshotsPresent @('rig-base', 'm2-base') -RunningVms @() `
-        -CFreeGiB 20 -EFreeGiB 19.5 -RamFreeGiB 8 -HasPwFile $true -EnginePath 'C:\e.exe' -ExecEnginePath 'C:\rx.exe' -InnoSha256 $C2PinnedInnoSha256
+        -CFreeGiB 20 -EFreeGiB 19.5 -RamFreeGiB 8 -HasPwFile $true -EnginePath 'C:\e.exe' -ExecEnginePath 'C:\rx.exe'
     Check 'Test-C2StartConditions passes with m2-base and 19.5 GiB on E:' ($okStart.ok -and $okStart.min_e_gib -eq 19)
 
     $lowE = Test-C2StartConditions -Items $plan -VmName 'Inbound-Win11-Test' -SnapshotsPresent @('rig-base', 'm2-base') -RunningVms @() `
@@ -582,10 +595,6 @@ function Invoke-M2Fidelity([string]`$Before, [string]`$After, [string]`$Journal,
     $wrongVm = Test-C2StartConditions -Items $plan -VmName 'Purge-CleanPro' -SnapshotsPresent @('rig-base', 'm2-base') -RunningVms @() `
         -CFreeGiB 20 -EFreeGiB 21 -RamFreeGiB 8 -HasPwFile $true -EnginePath 'C:\e.exe' -ExecEnginePath 'C:\rx.exe'
     Check 'Test-C2StartConditions refuses non-Inbound VM' (-not $wrongVm.ok)
-
-    $badInno = Test-C2StartConditions -Items $plan -VmName 'Inbound-Win11-Test' -SnapshotsPresent @('rig-base', 'm2-base') -RunningVms @() `
-        -CFreeGiB 20 -EFreeGiB 21 -RamFreeGiB 8 -HasPwFile $true -EnginePath 'C:\e.exe' -ExecEnginePath 'C:\rx.exe' -InnoSha256 ('0' * 64)
-    Check 'Test-C2StartConditions refuses mismatched Inno Setup SHA-256' ((-not $badInno.ok) -and (($badInno.errors -join '; ') -match 'sha256'))
 
     Check 'Test-C2BatchBudget pauses cleanly on time or item budget' (
         (Test-C2BatchBudget 541 540 1 0) -ceq 'time_budget' -and
@@ -629,8 +638,7 @@ function Invoke-M2Fidelity([string]`$Before, [string]`$After, [string]`$Journal,
             $copied.Count -ge 2 -and (@($copied | Where-Object { $_ -like '*m4ext-npp-campaign-*.log' }).Count -ge 1)
         ) ($copied -join ', ')
 
-        # Offline default for C2: Resolve-C2NetworkMode, Resolve-C2InnoSetupInstaller, Test-C2StartConditions offline traps,
-        # and Assert-C2OfflineBatchPreflight (baked apps pass, uncached C1 app or missing Inno installer refused before boot).
+        # Offline default and pre-boot checks for cached and baked apps.
         $nmDef = Resolve-C2NetworkMode
         $nmOn  = Resolve-C2NetworkMode -Online $true
         Check 'C2 offline default: Resolve-C2NetworkMode defaults offline and honours -Online opt-out' (
@@ -639,34 +647,32 @@ function Invoke-M2Fidelity([string]`$Before, [string]`$After, [string]`$Journal,
         )
         Expect-Throw 'C2 offline default: both -Offline and -Online refused' { Resolve-C2NetworkMode -Offline $true -Online $true -ExplicitOffline $true } 'not both'
 
-        $noInnoOffline = Test-C2StartConditions -Items $plan -VmName 'Inbound-Win11-Test' -SnapshotsPresent @('rig-base', 'm2-base') -RunningVms @() `
-            -CFreeGiB 20 -EFreeGiB 21 -RamFreeGiB 8 -HasPwFile $true -EnginePath 'C:\e.exe' -ExecEnginePath 'C:\rx.exe' -Offline $true -HasInnoInstaller $false
-        Check 'C2 offline default: Test-C2StartConditions refuses offline traps without cached Inno installer' (
-            (-not $noInnoOffline.ok) -and (($noInnoOffline.errors -join '; ') -match 'innosetup-6\.7\.4\.exe')
-        )
-
         $offCache = Join-Path $Work 'c2-offline-cache'
         New-Item -ItemType Directory -Force $offCache | Out-Null
-        $fakeInno = Join-Path $offCache 'innosetup-6.7.4.exe'
-        [IO.File]::WriteAllText($fakeInno, 'not-real-inno')
-        Check 'C2 offline default: Resolve-C2InnoSetupInstaller auto-discovers cached innosetup-6.7.4.exe' (
-            (Resolve-C2InnoSetupInstaller '' $offCache) -ceq $fakeInno
-        )
-        # Preflight refuses traps with missing Inno or wrong SHA-256, and refuses uncached non-baked C1 app (obs).
+        [IO.File]::WriteAllText((Join-Path $offCache 'innosetup-6.7.4.exe'), 'not-real-inno')
         $planBakedExt = @(New-C2WorkPlan -Stage 'ext' -Apps @('npp', '7zip'))
         $null = Assert-C2OfflineBatchPreflight -Items $planBakedExt -CacheDir $offCache
-        Check 'C2 offline preflight: baked apps (npp, 7zip) pass preflight without extra cache files' $true
+        Check 'M3: C2 ext preflight accepts baked apps with an invalid Inno cache entry' $true
         $planObs = @(New-C2WorkPlan -Stage 'ext' -Apps @('obs'))
         Expect-Throw 'C2 offline preflight: uncached C1 app (obs) refused with OFFLINE_PREFLIGHT_MISSING' {
             Assert-C2OfflineBatchPreflight -Items $planObs -CacheDir $offCache
         } 'OFFLINE_PREFLIGHT_MISSING'
+        $tb = Join-Path $offCache 'thunderbird.exe'
+        $manifest = Join-Path $offCache 'cache-sources.json'
+        $planTb = @(New-C2WorkPlan -Stage 'ext' -Apps @('firefox-tb'))
+        [IO.File]::WriteAllText($tb, 'MZ truncated')
+        [IO.File]::WriteAllText($manifest, (@{ 'thunderbird.exe' = @{ sha256 = '0' * 64 } } | ConvertTo-Json))
+        Expect-Throw 'M1: C2 preflight refuses a cached dependency whose SHA-256 differs from its manifest' {
+            Assert-C2OfflineBatchPreflight -Items $planTb -CacheDir $offCache
+        } 'thunderbird\.exe.*sha256'
+        $planVs = @(New-C2WorkPlan -Stage 'ext' -Apps @('vs'))
+        Expect-Throw 'M2: C2 preflight refuses the Visual Studio bootstrapper even on rig-base' {
+            Assert-C2OfflineBatchPreflight -Items $planVs -CacheDir $offCache
+        } 'vs_community\.exe.*requires network access'
         $planTraps = @(New-C2WorkPlan -Stage 'traps')
-        Expect-Throw 'C2 offline preflight: traps without cached Inno refused with OFFLINE_PREFLIGHT_MISSING' {
-            Assert-C2OfflineBatchPreflight -Items $planTraps -CacheDir $offCache -InnoInstallerPath ''
-        } 'OFFLINE_PREFLIGHT_MISSING'
-        Expect-Throw 'C2 offline preflight: traps with wrong Inno SHA-256 refused with OFFLINE_PREFLIGHT_MISSING' {
-            Assert-C2OfflineBatchPreflight -Items $planTraps -CacheDir $offCache -InnoInstallerPath $fakeInno
-        } 'OFFLINE_PREFLIGHT_MISSING'
+        $trapsAppGateErr = $null
+        try { Assert-C2OfflineBatchPreflight -Items $planTraps -CacheDir $offCache } catch { $trapsAppGateErr = $_.Exception.Message }
+        Check 'M3: C2 batch preflight leaves compiler validation to the restored traps guest' ($null -eq $trapsAppGateErr) "$trapsAppGateErr"
         $c2Src = [IO.File]::ReadAllText((Join-Path $Vm 'rig-m4-c2.ps1'))
         Check 'C2 offline default: rig-m4-c2.ps1 threads -Offline:$C2.offline and records network_mode' (
             $c2Src.Contains('[switch] $Offline = $true') -and

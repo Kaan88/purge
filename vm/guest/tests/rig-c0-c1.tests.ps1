@@ -473,12 +473,14 @@ foreach ($f in $targets) {
             Expect-Throw 'M2 Assert-C1OfflineBatchPreflight refuses batch before first boot naming all missing files' {
                 Assert-C1OfflineBatchPreflight -Pending $pfPending -CacheDir $pfCache -Snapshot 'rig-base'
             } -Match 'OFFLINE_PREFLIGHT_MISSING.*chrome-enterprise64\.msi.*python313\.exe.*thunderbird\.exe'
-            foreach ($f in 'chrome-enterprise64.msi', 'python313.exe', 'thunderbird.exe') {
-                [IO.File]::WriteAllText((Join-Path $pfCache $f), 'stub')
-            }
+            $tb = Join-Path $pfCache 'thunderbird.exe'
+            [IO.File]::WriteAllText($tb, ('MZ' + ('x' * 100KB)))
+            $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $tb).Hash
+            [IO.File]::WriteAllText((Join-Path $pfCache 'cache-sources.json'), (@{ 'thunderbird.exe' = @{ sha256 = $sha } } | ConvertTo-Json))
+            $pfWithBakedApps = @($pfPending | Where-Object { $_.id -notin 'chrome', 'python313' })
             $pfThrew = $false
-            try { Assert-C1OfflineBatchPreflight -Pending $pfPending -CacheDir $pfCache -Snapshot 'rig-base' } catch { $pfThrew = $true }
-            Check 'M2 Assert-C1OfflineBatchPreflight passes once all pending non-baked files are cached' (-not $pfThrew)
+            try { Assert-C1OfflineBatchPreflight -Pending $pfWithBakedApps -CacheDir $pfCache -Snapshot 'rig-base' } catch { $pfThrew = $_.Exception.Message }
+            Check 'M2 Assert-C1OfflineBatchPreflight passes with a verified cached dependency and baked apps' (-not $pfThrew) "$pfThrew"
         }
 
         Check 'LOW rig-c1-campaign.ps1 final snapshot restore uses 6-try retry loop with 3 s sleep' (

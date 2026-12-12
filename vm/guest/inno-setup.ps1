@@ -31,27 +31,48 @@ function Get-RigInnoMetadata {
     }
 }
 
-# Pure lookup of ISCC.exe (Inno Setup 6 compiler). Checks $InstallDir first (default rig-owned C:\cr\tools\inno6),
+# Looks up ISCC.exe (Inno Setup 6 compiler). Checks $InstallDir first (default rig-owned C:\cr\tools\inno6),
 # then standard Inno Setup 6 install paths, then PATH. Returns full path or $null.
-function Find-RigInnoCompiler([string]$InstallDir = 'C:\cr\tools\inno6') {
+function Find-RigInnoCompiler([string]$InstallDir = 'C:\cr\tools\inno6', [switch]$RequireUsable) {
     $candidates = New-Object System.Collections.ArrayList
     if ($InstallDir) { [void]$candidates.Add((Join-Path $InstallDir 'ISCC.exe')) }
     if (${env:ProgramFiles(x86)}) { [void]$candidates.Add((Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe')) }
     if ($env:ProgramFiles) { [void]$candidates.Add((Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')) }
     if ($env:LOCALAPPDATA) { [void]$candidates.Add((Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')) }
-    foreach ($p in $candidates) {
-        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return $p }
+    $commands = @(Get-Command ISCC.exe -CommandType Application -All -ErrorAction SilentlyContinue)
+    foreach ($cmd in $commands) { if ($cmd.Source) { [void]$candidates.Add($cmd.Source) } }
+    foreach ($p in ($candidates | Select-Object -Unique)) {
+        if ((Test-Path -LiteralPath $p -PathType Leaf) -and (-not $RequireUsable -or (Test-RigInnoCompiler $p))) {
+            return $p
+        }
     }
-    $cmd = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cmd -and $cmd.Source) { return $cmd.Source }
     $null
+}
+
+function Test-RigInnoCompiler([string]$Compiler) {
+    $iss = Join-Path ([IO.Path]::GetTempPath()) ("rig-inno-$([guid]::NewGuid().ToString('N')).iss")
+    try {
+        Write-RigInnoScript -Path $iss -IssText @'
+[Setup]
+AppName=Purge rig compiler probe
+AppVersion=1.0
+DefaultDirName={autopf}\Purge rig compiler probe
+Output=no
+'@
+        $null = Invoke-RigInnoCompile -IssPath $iss -Compiler $Compiler
+        $true
+    } catch {
+        $false
+    } finally {
+        Remove-Item -LiteralPath $iss -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # Ensures Inno Setup 6 (ISCC.exe) is installed in the guest under $InstallDir (default C:\cr\tools\inno6, rig-owned).
 # Verifies the official vendor installer SHA-256 against $RigInnoSha256 before running it.
 function Install-RigInnoCompiler([string]$InstallDir = 'C:\cr\tools\inno6', [string]$InstDir = 'C:\cr\inst') {
     Assert-RigInnoVm
-    $existing = Find-RigInnoCompiler $InstallDir
+    $existing = Find-RigInnoCompiler $InstallDir -RequireUsable
     if ($existing) { return $existing }
     New-Item -ItemType Directory -Force $InstDir | Out-Null
     $installer = Join-Path $InstDir $RigInnoFile

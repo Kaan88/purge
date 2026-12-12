@@ -64,10 +64,6 @@ $C2Vm = 'Inbound-Win11-Test'
 $C2DefaultApps = @('npp', '7zip', 'vscode', 'vscode-user', 'git', 'firefox', 'vlc', 'python', 'node', 'vcredist', 'powershell', 'temurin')
 # Apps with no per-app install folder (system runtime DLLs under C:\Windows\System32) are excluded from -Flow force (review L2).
 $C2ForceExclude = @('vcredist')
-# Single source of truth for the official Inno Setup 6.7.4 pin (review M8).
-. (Join-Path $PSScriptRoot 'guest\inno-setup.ps1')
-$C2PinnedInnoSha256 = (Get-RigInnoMetadata).sha256
-
 # ------------------------------------------------------------------------------------------ pure helpers
 
 function Split-C2List([string[]]$Items) {
@@ -89,16 +85,6 @@ function Resolve-C2NetworkMode {
         offline = $isOffline
         mode = $(if ($isOffline) { 'offline' } else { 'online' })
     }
-}
-
-# Pure: resolves the host-cached Inno Setup 6.7.4 installer from -InnoSetupInstaller or $CacheDir\innosetup-6.7.4.exe.
-function Resolve-C2InnoSetupInstaller([string]$ExplicitPath = '', [string]$CacheDir = '') {
-    if ($ExplicitPath) { return $ExplicitPath }
-    if ($CacheDir) {
-        $cand = Join-Path $CacheDir $RigInnoFile
-        if (Test-Path -LiteralPath $cand -PathType Leaf) { return $cand }
-    }
-    ''
 }
 
 # Pure: builds the ordered list of C2 work items for the requested stage.
@@ -168,12 +154,21 @@ function Merge-C2ResumeState([object[]]$Plan, $PriorState, [switch]$RetryFailed)
                 $copy.ended = $old.ended
                 $copy.seconds = $old.seconds
                 $copy.error = $old.error
+                $copy.network_mode = $old.network_mode
             }
             # 'interrupted' (reserve stop) or 'running' (killed mid-run) reset cleanly to 'pending' so -Resume retries them.
         }
         [void]$out.Add($copy)
     }
     @($out)
+}
+
+function Group-C2ItemsByNetworkMode([object[]]$Items) {
+    [ordered]@{
+        online = @($Items | Where-Object { $_.network_mode -eq 'online' } | ForEach-Object { $_.id })
+        offline = @($Items | Where-Object { $_.network_mode -eq 'offline' } | ForEach-Object { $_.id })
+        unknown = @($Items | Where-Object { $_.network_mode -notin 'online', 'offline' } | ForEach-Object { $_.id })
+    }
 }
 
 # Pure: checks all C2 start conditions; returns { ok, required_snapshots, min_e_gib, errors[] }.
@@ -192,10 +187,7 @@ function Test-C2StartConditions {
         [bool]$HasPwFile = $true,
         [string]$EnginePath = '',
         [string]$ExecEnginePath = '',
-        [string]$InnoSha256 = '',
-        [switch]$NoUninstaller,
-        [bool]$Offline = $true,
-        [bool]$HasInnoInstaller = $true
+        [switch]$NoUninstaller
     )
     $errs = New-Object 'System.Collections.Generic.List[string]'
     if ($VmName -cne $C2Vm) { [void]$errs.Add("VM must be $C2Vm (got '$VmName')") }
@@ -220,14 +212,6 @@ function Test-C2StartConditions {
     $needExecEng = @($pending | Where-Object { ($_.kind -in 'exec-ext', 'exec-force', 'crash') -or ($NoUninstaller -and ($_.kind -in 'force', 'traps')) }).Count -gt 0
     if ($needScanEng -and -not $EnginePath) { [void]$errs.Add('missing -Engine for release scan work items') }
     if ($needExecEng -and -not $ExecEnginePath) { [void]$errs.Add('missing -ExecEngine (rig-exec build) for exec/crash/-NoUninstaller work items') }
-    $needTraps = @($pending | Where-Object { $_.kind -eq 'traps' }).Count -gt 0
-    if ($Offline -and $needTraps -and -not $HasInnoInstaller) {
-        [void]$errs.Add("offline traps stage requires cached $RigInnoFile (-InnoSetupInstaller or host cache)")
-    }
-    if ($InnoSha256 -and $InnoSha256.ToLowerInvariant() -ne $C2PinnedInnoSha256) {
-        [void]$errs.Add("Inno Setup installer sha256 $InnoSha256 != pinned $C2PinnedInnoSha256")
-    }
-
     [pscustomobject][ordered]@{
         ok = ($errs.Count -eq 0)
         required_snapshots = $needSnaps
@@ -262,34 +246,22 @@ function Copy-C2CampaignLogs([string]$RunsDir, [string]$EvDir, [datetime]$Since,
 }
 
 # Whole-batch offline preflight (matching rig-c1-campaign.ps1): checks every pending item's installers (via
-# Assert-OfflineRunFiles) and cached Inno Setup 6.7.4 (for traps) BEFORE the first boot.
+# Assert-OfflineRunFiles) before the first boot. Traps check the compiler inside their restored guest.
 function Assert-C2OfflineBatchPreflight {
     param(
         [Parameter(Mandatory)][object[]]$Items,
-        [Parameter(Mandatory)][string]$CacheDir,
-        [string]$InnoInstallerPath = ''
+        [Parameter(Mandatory)][string]$CacheDir
     )
     $problems = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($it in @($Items | Where-Object { $_ -and $_.status -eq 'pending' })) {
-        if ($it.kind -eq 'traps') {
-            if (-not $InnoInstallerPath -or -not (Test-Path -LiteralPath $InnoInstallerPath -PathType Leaf)) {
-                [void]$problems.Add("traps: missing cached $RigInnoFile (pass -InnoSetupInstaller or place in $CacheDir)")
-            } else {
-                $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $InnoInstallerPath).Hash.ToLowerInvariant()
-                if ($got -ne $C2PinnedInnoSha256) {
-                    [void]$problems.Add("traps: $RigInnoFile sha256 $got != pinned $C2PinnedInnoSha256")
-                }
-            }
-        } elseif ($it.app) {
-            try {
-                $null = Assert-OfflineRunFiles -Id "$($it.app)" -CacheDir $CacheDir -Snapshot "$($it.snapshot)"
-            } catch {
-                [void]$problems.Add(("{0}: {1}" -f $it.id, $_.Exception.Message))
-            }
+    foreach ($it in @($Items | Where-Object { $_ -and $_.status -eq 'pending' -and $_.kind -ne 'traps' -and $_.app })) {
+        try {
+            $null = Assert-OfflineRunFiles -Id "$($it.app)" -CacheDir $CacheDir -Snapshot "$($it.snapshot)"
+        } catch {
+            [void]$problems.Add(("{0}: {1}" -f $it.id, $_.Exception.Message))
         }
     }
     if ($problems.Count -gt 0) {
-        throw ("OFFLINE_PREFLIGHT_MISSING: C2 offline batch refused before first boot ({0} item(s) missing cached/baked files): {1}" -f $problems.Count, ($problems -join '; '))
+        throw "OFFLINE_PREFLIGHT_MISSING: C2 offline batch refused before first boot. $($problems -join '; ')"
     }
 }
 
@@ -378,7 +350,7 @@ if ($C2.resume -and (Test-Path -LiteralPath $C2.state -PathType Leaf)) {
 }
 $workItems = @(Merge-C2ResumeState $rawPlan $prior -RetryFailed:$C2.retry_failed)
 
-# Resolve engines & Inno installer hash before touching VM
+# Resolve engines before touching the VM.
 $scanEng = ''
 if ($C2.engine) { $scanEng = (Get-EnginePush -Engine $C2.engine).engine }
 elseif ((Get-EnginePush).engine) { $scanEng = (Get-EnginePush).engine }
@@ -386,13 +358,6 @@ elseif ((Get-EnginePush).engine) { $scanEng = (Get-EnginePush).engine }
 $execEng = ''
 if (@($workItems | Where-Object { $_.status -eq 'pending' -and (($_.kind -in 'exec-ext', 'exec-force', 'crash') -or ($C2.no_uninst -and ($_.kind -in 'force', 'traps'))) }).Count -gt 0) {
     $execEng = Get-M2Engine -Engine $C2.exec_engine
-}
-
-$C2.inno_inst = Resolve-C2InnoSetupInstaller -ExplicitPath $C2.inno_inst -CacheDir $script:CacheDir
-$innoSha = ''
-if ($C2.inno_inst) {
-    if (-not (Test-Path -LiteralPath $C2.inno_inst -PathType Leaf)) { throw "Inno Setup installer not found: $($C2.inno_inst)" }
-    $innoSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $C2.inno_inst).Hash.ToLowerInvariant()
 }
 
 # Check VBox state + snapshots + disk/RAM start conditions
@@ -406,14 +371,13 @@ $hasPw = [bool]($env:VMPWFILE -and (Test-Path -LiteralPath $env:VMPWFILE -PathTy
 
 $gate = Test-C2StartConditions -Items $workItems -VmName $C2Vm -SnapshotsPresent $snapsPresent -RunningVms $runningVms `
     -CFreeGiB $cFree -EFreeGiB $eFree -RamFreeGiB $ramFree -MinCGiB $C2.min_c -MinEGiB $C2.min_e -MinRamGiB $C2.min_ram `
-    -HasPwFile $hasPw -EnginePath $scanEng -ExecEnginePath $execEng -InnoSha256 $innoSha -NoUninstaller:$C2.no_uninst `
-    -Offline $C2.offline -HasInnoInstaller ([bool]$C2.inno_inst)
+    -HasPwFile $hasPw -EnginePath $scanEng -ExecEnginePath $execEng -NoUninstaller:$C2.no_uninst
 if (-not $gate.ok) {
     Write-Host "REFUSED: C2 start conditions not met:`n  $($gate.errors -join "`n  ")"
     exit 2
 }
 if ($C2.offline) {
-    Assert-C2OfflineBatchPreflight -Items $workItems -CacheDir $script:CacheDir -InnoInstallerPath $C2.inno_inst
+    Assert-C2OfflineBatchPreflight -Items $workItems -CacheDir $script:CacheDir
 }
 
 if (Test-Path -LiteralPath $C2.evidence) { throw "Evidence directory already exists: $($C2.evidence)" }
@@ -443,10 +407,10 @@ try {
         $t0 = Get-Date
         $it.started = $t0.ToString('o')
         $it.status = 'running'
+        $it.network_mode = $C2.network_mode
         Save-C2State $workItems 'running'
         Write-RigLog "=== C2 item $($it.id) (run=$($it.run), snapshot=$($it.snapshot)) ==="
         try {
-            $it.network_mode = $C2.network_mode
             switch ($it.kind) {
                 'ext' {
                     $res = @(Invoke-Campaign -Ids @($it.app) -Nulls 0 -Snapshot 'rig-base' -RunPrefix 'm4ext-' -Engine $scanEng -Flow 'ext' -No3D -Offline:$C2.offline)
@@ -492,14 +456,10 @@ try {
                 'traps' {
                     $null = Move-RunToOld -Run $it.run
                     Restore-Base -Snapshot 'm2-base' -No3D -Offline:$C2.offline -DiagDir (Join-Path $C2.evidence 'boot-diag')
-                    # -NoUninstaller requires rig-exec (review M1); push Inno directly without -Installers (review M4).
+                    # -NoUninstaller requires the rig-exec engine.
                     $trapsEng = if ($C2.no_uninst) { $execEng } else { $scanEng }
                     Push-Tools -Engine $trapsEng
-                    if ($C2.inno_inst) {
-                        $null = Invoke-Guest @('mkdir', '--parents', 'C:\cr\inst')
-                        $rCopy = Invoke-Guest @('copyto', $C2.inno_inst, 'C:\cr\inst\innosetup-6.7.4.exe')
-                        if ($rCopy.code -ne 0) { throw "copy inno installer failed: $($rCopy.out -join ' ')" }
-                    }
+                    Push-RigInnoCompilerInstaller -Installer $C2.inno_inst -Offline:$C2.offline
                     $trCmd = "& 'C:\cr\guest\m4-traps.ps1' -OutDir 'C:\cr\out\$($it.run)'$(if ($C2.no_uninst) { ' -UseNoUninstaller' })"
                     $j = Invoke-GuestJob -Text $trCmd -Name $it.run -TimeoutSec 7200 -LogCopy (Join-Path $C2.evidence 'traps.log')
                     $null = Pull-Run -Run $it.run
@@ -553,6 +513,7 @@ try {
         state_file = $C2.state
         snapshot_restored = $restored
         last_snapshot = $activeSnap
+        items_by_network_mode = Group-C2ItemsByNetworkMode $workItems
         items = @($workItems)
     }
     [IO.File]::WriteAllText((Join-Path $C2.evidence 'summary.json'), (ConvertTo-Json -InputObject $summary -Depth 8), (New-Object System.Text.UTF8Encoding($false)))

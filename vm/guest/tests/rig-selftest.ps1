@@ -2439,6 +2439,119 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
         $iStartLive -ge 0 -and $iLinkOff -gt $iStartLive -and $script:LastNetworkMode -ceq 'offline'
     ) ($script:vboxCalls -join ' | ')
 
+    & {
+        $script:vboxCalls.Clear()
+        function Invoke-VBox([string[]]$A) {
+            [void]$script:vboxCalls.Add(($A -join ' '))
+            if ($A[2] -eq 'setlinkstate1') { return [pscustomobject]@{ code = 1; out = @('VM is powered off') } }
+            [pscustomobject]@{ code = 0; out = @() }
+        }
+        $cycleErr = $null
+        try { Invoke-HardPowerCycle -Offline } catch { $cycleErr = $_.Exception.Message }
+        Check 'H1: offline hard power cycle cuts the cable while powered off and starts again' (
+            -not $cycleErr -and ($script:vboxCalls -join '|') -ceq (
+                'controlvm Inbound-Win11-Test poweroff|modifyvm Inbound-Win11-Test --cableconnected1 off|startvm Inbound-Win11-Test --type headless'
+            )
+        ) "$cycleErr; $($script:vboxCalls -join ' | ')"
+    }
+    & {
+        $script:RunsDir = Join-Path $Work 'standalone-offline-runs'
+        $script:linkInfo = 'cableconnected1="on"'
+        $script:offlineJobs = 0
+        function Invoke-VBox([string[]]$A) {
+            if ($A[0] -ne 'showvminfo') { throw "unexpected VBox command: $A" }
+            [pscustomobject]@{ code = 0; out = @('VMState="running"', $script:linkInfo) }
+        }
+        function Move-RunToOld { param([string]$Run) }
+        function Invoke-GuestJob {
+            param([string]$Text, [string]$Name, [int]$TimeoutSec, [string]$LogCopy)
+            $script:offlineJobs++
+            [pscustomobject]@{ name = $Name; done = $true; seconds = 1 }
+        }
+        function Pull-Run { param([string]$Run) }
+        $connectedErr = $null; $unknownErr = $null
+        try { $null = Invoke-Run -NullRun 1 -Offline } catch { $connectedErr = $_.Exception.Message }
+        $script:linkInfo = ''
+        try { $null = Invoke-Run -NullRun 1 -Offline } catch { $unknownErr = $_.Exception.Message }
+        $script:linkInfo = 'cableconnected1="off"'
+        $runOff = Invoke-Run -NullRun 1 -Offline
+        Check 'M4: standalone offline runs require a verified disconnected NIC before any guest job' (
+            $connectedErr -match 'cableconnected1=on' -and $unknownErr -match 'cableconnected1' -and
+            $script:offlineJobs -eq 1 -and $runOff.done
+        ) "$connectedErr; $unknownErr; guest jobs=$script:offlineJobs"
+    }
+    $rigAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $Vm 'rig.ps1'), [ref]$null, [ref]$null)
+    $dispatch = $rigAst.Find({
+        param($node)
+        $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Invoke-M2Mode' -and
+            $node.Extent.Text -match '-Snapshot \$m2Snap\b'
+    }, $true)
+    Check 'M4: rig.ps1 M2 CLI dispatch forwards -Offline' ($dispatch.Extent.Text -match '-Offline:\$Offline\b')
+    & {
+        $script:RunsDir = Join-Path $Work 'm2-offline-runs'
+        function Get-M2Engine { param([string]$Engine) $Engine }
+        function Get-PwFile { 'fake' }
+        function Remove-PwTemp { }
+        function Invoke-SnapshotJob {
+            param([switch]$Offline, [switch]$HardPowerOff)
+            [pscustomobject]@{ ok = $true; offline = [bool]$Offline; hard = [bool]$HardPowerOff }
+        }
+        $crash = $null; $crashErr = $null
+        try { $crash = Invoke-M2Mode -Mode m2-crash -Engine 'fake' -HardPowerOff -Offline } catch { $crashErr = $_.Exception.Message }
+        Check 'M4: M2 crash forwards -Offline to the snapshot job' ($crash.offline -and $crash.hard) "$crashErr"
+    }
+    & {
+        . (Join-Path $Guest 'inno-setup.ps1')
+        $script:CacheDir = Join-Path $Work 'inno-cache'
+        New-Item -ItemType Directory -Path $script:CacheDir | Out-Null
+        $installer = Join-Path $script:CacheDir $RigInnoFile
+        [IO.File]::WriteAllText($installer, 'invalid installer')
+        $script:innoState = 'present'
+        $script:innoProbes = 0
+        $script:innoHashes = 0
+        $script:innoCopies = @()
+        $script:innoHash = '0' * 64
+        function Invoke-GuestJob {
+            param([string]$Text, [string]$Name, [int]$TimeoutSec)
+            if ($Text -notmatch 'Find-RigInnoCompiler -RequireUsable') { throw "unexpected probe: $Text" }
+            $script:innoProbes++
+            [pscustomobject]@{ done = $true; log = "RIG-INNO-COMPILER $script:innoState" }
+        }
+        function Get-FileHash {
+            param([string]$LiteralPath, [string]$Algorithm, $ErrorAction)
+            $script:innoHashes++
+            [pscustomobject]@{ Hash = $script:innoHash }
+        }
+        function Invoke-Guest([string[]]$Sub) {
+            if ($Sub[0] -eq 'copyto') { $script:innoCopies += $Sub[1] }
+            [pscustomobject]@{ code = 0; out = @() }
+        }
+        $compilerErr = $null
+        try { Push-RigInnoCompilerInstaller -Offline } catch { $compilerErr = $_.Exception.Message }
+        Check 'M3: an existing usable guest compiler skips installer validation and copy' (
+            -not $compilerErr -and $script:innoProbes -eq 1 -and $script:innoHashes -eq 0 -and $script:innoCopies.Count -eq 0
+        ) "$compilerErr"
+        $script:innoState = 'missing'
+        $badInno = $null; $missingInno = $null
+        try { Push-RigInnoCompilerInstaller -Offline } catch { $badInno = $_.Exception.Message }
+        try { Push-RigInnoCompilerInstaller -Offline -Installer (Join-Path $script:CacheDir 'missing.exe') } catch { $missingInno = $_.Exception.Message }
+        Check 'M3: offline compiler work without a usable ISCC refuses corrupt and missing installers' (
+            $badInno -match 'sha256.*pinned' -and $missingInno -match 'no usable ISCC\.exe' -and
+            $script:innoHashes -eq 1 -and $script:innoCopies.Count -eq 0
+        ) "$badInno; $missingInno"
+        $script:innoHash = $RigInnoSha256
+        Push-RigInnoCompilerInstaller -Offline
+        Check 'M3: offline compiler work copies the validated cache entry' (
+            $script:innoHashes -eq 2 -and $script:innoCopies.Count -eq 1 -and $script:innoCopies[0] -eq $installer
+        )
+        $script:innoHash = '0' * 64
+        Push-RigInnoCompilerInstaller -Installer $installer
+        Push-RigInnoCompilerInstaller -Installer (Join-Path $script:CacheDir 'missing.exe')
+        Check 'M3: online compiler work skips the host probe and hash and allows guest download' (
+            $script:innoProbes -eq 4 -and $script:innoHashes -eq 2 -and $script:innoCopies.Count -eq 2
+        )
+    }
+
     # M1: Invoke-Campaign -NoRestore sets link state explicitly both ways and records the applied mode
     $script:RunsDir = Join-Path $Work 'm1-norestore-runs'
     $script:CacheDir = Join-Path $Work 'm1-norestore-cache'
@@ -2526,7 +2639,10 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
     Check 'M3 Assert-OfflineRunFiles refuses offline python313 when not in host cache (not treated as baked)' ($m3Py -match 'OFFLINE_MISSING_FILE.*python313\.exe') "$m3Py"
     $m3Tb = $null; try { $null = Assert-OfflineRunFiles -Id 'firefox-tb' -CacheDir $m3Cache -Snapshot 'rig-base' } catch { $m3Tb = $_.Exception.Message }
     Check 'M3 Assert-OfflineRunFiles refuses firefox-tb when pre-app thunderbird.exe is missing from cache' ($m3Tb -match 'OFFLINE_MISSING_FILE.*thunderbird\.exe') "$m3Tb"
-    [IO.File]::WriteAllText((Join-Path $m3Cache 'thunderbird.exe'), 'fake-tb')
+    $tb = Join-Path $m3Cache 'thunderbird.exe'
+    [IO.File]::WriteAllText($tb, ('MZ' + ('x' * 100KB)))
+    $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $tb).Hash
+    [IO.File]::WriteAllText((Join-Path $m3Cache 'cache-sources.json'), (@{ 'thunderbird.exe' = @{ sha256 = $sha } } | ConvertTo-Json))
     $okTb = (Assert-OfflineRunFiles -Id 'firefox-tb' -CacheDir $m3Cache -Snapshot 'rig-base')
     Check 'M3 Assert-OfflineRunFiles accepts firefox-tb once thunderbird.exe is cached (firefox.exe baked)' (($okTb -join ',') -eq 'firefox.exe,thunderbird.exe')
     $m3Unk = $null; try { $null = Assert-OfflineRunFiles -Id 'firefox' -CacheDir $m3Cache -Snapshot 'custom-snap' } catch { $m3Unk = $_.Exception.Message }

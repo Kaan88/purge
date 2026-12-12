@@ -210,14 +210,12 @@ Check 'm6-r2-cases.json covers all hostile targets from plan' ($missingH.Count -
 
     $plan = @(Get-M6RunPlan 'all' @() $cases)
     Check 'rig-m6 Get-M6RunPlan all produces 3 R2 apps + 1 R3 canary = 4 boots' ($plan.Count -eq 4 -and $plan[3].kind -ceq 'r3')
-    $okS = Test-M6StartConditions -VmName 'Inbound-Win11-Test' -SnapshotsPresent @('rig-base') -RunningVms @() -CFreeGiB 20 -EFreeGiB 12 -RamFreeGiB 8 -InnoSha256 $M6PinnedInnoSha256
+    $okS = Test-M6StartConditions -VmName 'Inbound-Win11-Test' -SnapshotsPresent @('rig-base') -RunningVms @() -CFreeGiB 20 -EFreeGiB 12 -RamFreeGiB 8
     Check 'rig-m6 Test-M6StartConditions passes on valid Inbound rig-base state' $okS.ok
     $badVm = Test-M6StartConditions -VmName 'Purge-CleanPro' -SnapshotsPresent @('rig-base') -RunningVms @() -CFreeGiB 20 -EFreeGiB 12 -RamFreeGiB 8
     Check 'rig-m6 Test-M6StartConditions refuses non-Inbound VM' (-not $badVm.ok)
     $badSnap = Test-M6StartConditions -VmName 'Inbound-Win11-Test' -SnapshotsPresent @('m2-base') -RunningVms @() -CFreeGiB 20 -EFreeGiB 12 -RamFreeGiB 8
     Check 'rig-m6 Test-M6StartConditions refuses missing rig-base snapshot' (-not $badSnap.ok)
-    $badInno = Test-M6StartConditions -VmName 'Inbound-Win11-Test' -SnapshotsPresent @('rig-base') -RunningVms @() -CFreeGiB 20 -EFreeGiB 12 -RamFreeGiB 8 -InnoSha256 ('0' * 64)
-    Check 'rig-m6 Test-M6StartConditions refuses wrong Inno Setup SHA-256' (-not $badInno.ok)
     # H3 + R3 M2: purge-mcp.exe resolves from the same place as engine/broker (no unhashed target\release fallback,
     # no Join-Path '' throw when -Bins is omitted), is required in SHA256SUMS, and missing mcp exits 2 via Test-M6StartConditions.
     $noMcp = Test-M6StartConditions -VmName 'Inbound-Win11-Test' -SnapshotsPresent @('rig-base') -RunningVms @() -CFreeGiB 20 -EFreeGiB 12 -RamFreeGiB 8 -HasMcp $false
@@ -250,16 +248,14 @@ Check 'm6-r2-cases.json covers all hostile targets from plan' ($missingH.Count -
     $rigM6Text = [IO.File]::ReadAllText((Join-Path $Vm 'rig-m6.ps1'))
     $idxGate = $rigM6Text.IndexOf('if (-not $gate.ok)')
     $idxSums = $rigM6Text.IndexOf('$binSums = if ($M6.bins) { Test-M6BinSums')
-    Check 'H3/M8/L4/R3-M2: rig-m6.ps1 stages purge-mcp.exe, checks StartConditions before BinSums, imports inno-setup.ps1, handles busy states & retries restore' (
+    Check 'H3/L4/R3-M2: rig-m6.ps1 stages purge-mcp.exe, checks StartConditions before BinSums, handles busy states & retries restore' (
         $rigM6Text.Contains('Copy-Item -LiteralPath $mcpPath -Destination $stage') -and
         $idxGate -gt 0 -and $idxSums -gt $idxGate -and
-        $rigM6Text.Contains('Get-RigInnoMetadata') -and
         $rigM6Text.Contains("'starting', 'stopping', 'saving', 'restoring'") -and
         $rigM6Text.Contains('for ($i = 1; $i -le 6 -and -not $restored; $i++)')
     )
 
-    # Offline default for M6 (Package E): Resolve-M6NetworkMode, Resolve-M6InnoSetupInstaller, Test-M6StartConditions,
-    # and Assert-M6OfflineBatchPreflight (R2 baked apps pass; R3 requires cached Inno with matching SHA-256).
+    # Offline default and installer cache preflight.
     $m6Def = Resolve-M6NetworkMode
     $m6On  = Resolve-M6NetworkMode -Online $true
     Check 'M6 offline default: Resolve-M6NetworkMode defaults offline and honours -Online opt-out' (
@@ -268,16 +264,12 @@ Check 'm6-r2-cases.json covers all hostile targets from plan' ($missingH.Count -
     )
     Expect-Throw 'M6 offline default: both -Offline and -Online refused' { Resolve-M6NetworkMode -Offline $true -Online $true -ExplicitOffline $true } 'not both'
 
-    $noInnoR3 = Test-M6StartConditions -VmName 'Inbound-Win11-Test' -SnapshotsPresent @('rig-base') -RunningVms @() -CFreeGiB 20 -EFreeGiB 12 -RamFreeGiB 8 -Offline $true -NeedsInno $true -HasInnoInstaller $false
-    Check 'M6 offline default: Test-M6StartConditions refuses offline R3 without cached Inno installer' (
-        (-not $noInnoR3.ok) -and (($noInnoR3.errors -join '; ') -match 'innosetup-6\.7\.4\.exe')
-    )
     $m6Cache = Join-Path $Work 'm6-offline-cache'
     New-Item -ItemType Directory -Force $m6Cache | Out-Null
-    $m6FakeInno = Join-Path $m6Cache 'innosetup-6.7.4.exe'
-    [IO.File]::WriteAllText($m6FakeInno, 'wrong-bytes')
-    Check 'M6 offline default: Resolve-M6InnoSetupInstaller auto-discovers cached innosetup-6.7.4.exe' (
-        (Resolve-M6InnoSetupInstaller '' $m6Cache) -ceq $m6FakeInno
+    [IO.File]::WriteAllText((Join-Path $m6Cache 'innosetup-6.7.4.exe'), 'wrong-bytes')
+    Check 'M3: M6 stages Inno only for R3 after restoring the guest and pushing its scripts' (
+        $rigM6Text -match 'Push-M6GuestBundle \$needApps\s+if \(\$item\.kind -eq ''r3''\) \{ Push-RigInnoCompilerInstaller -Installer \$M6\.inno_inst -Offline:\$M6\.offline \}' -and
+        [regex]::Matches($rigM6Text, 'Push-RigInnoCompilerInstaller').Count -eq 1
     )
     & {
         . (Join-Path $Vm 'rig.ps1')
@@ -287,17 +279,29 @@ Check 'm6-r2-cases.json covers all hostile targets from plan' ($missingH.Count -
             Assert-M6OfflineBatchPreflight -Plan $planR2 -CacheDir $m6Cache -Snapshot 'rig-base'
         } 'OFFLINE_PREFLIGHT_MISSING'
         # Once cache-sources.json + thunderbird.exe are cached, R2 preflight passes (7zip/npp/git are baked in rig-base).
-        [IO.File]::WriteAllText((Join-Path $m6Cache 'cache-sources.json'), '{}')
-        [IO.File]::WriteAllText((Join-Path $m6Cache 'thunderbird.exe'), 'tb')
+        $tb = Join-Path $m6Cache 'thunderbird.exe'
+        $manifest = Join-Path $m6Cache 'cache-sources.json'
+        [IO.File]::WriteAllText($tb, 'MZ truncated')
+        $tbHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $tb).Hash
+        [IO.File]::WriteAllText($manifest, (@{ 'thunderbird.exe' = @{ sha256 = $tbHash } } | ConvertTo-Json))
+        Expect-Throw 'M1: M6 preflight refuses even a hash-matching installer if it is too small' {
+            Assert-M6OfflineBatchPreflight -Plan $planR2 -CacheDir $m6Cache
+        } 'thunderbird\.exe.*format'
+        [IO.File]::WriteAllText($tb, ('x' * 100KB))
+        $tbHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $tb).Hash
+        [IO.File]::WriteAllText($manifest, (@{ 'thunderbird.exe' = @{ sha256 = $tbHash } } | ConvertTo-Json))
+        Expect-Throw 'M1: M6 preflight refuses a hash-matching installer with an invalid header' {
+            Assert-M6OfflineBatchPreflight -Plan $planR2 -CacheDir $m6Cache
+        } 'thunderbird\.exe.*format'
+        [IO.File]::WriteAllText($tb, ('MZ' + ('x' * 100KB)))
+        $tbHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $tb).Hash
+        [IO.File]::WriteAllText($manifest, (@{ 'thunderbird.exe' = @{ sha256 = $tbHash } } | ConvertTo-Json))
         $null = Assert-M6OfflineBatchPreflight -Plan $planR2 -CacheDir $m6Cache -Snapshot 'rig-base'
-        Check 'M6 offline preflight: R2 passes once thunderbird.exe is cached (7zip/npp/git baked)' $true
+        Check 'M3: R2 preflight passes with valid app installers and an invalid Inno cache entry' $true
         $planAll = @(Get-M6RunPlan 'all' @() $cases)
-        Expect-Throw 'M6 offline preflight: R3 without cached Inno refused with OFFLINE_PREFLIGHT_MISSING' {
-            Assert-M6OfflineBatchPreflight -Plan $planAll -CacheDir $m6Cache -Snapshot 'rig-base' -InnoInstallerPath ''
-        } 'OFFLINE_PREFLIGHT_MISSING'
-        Expect-Throw 'M6 offline preflight: R3 with wrong Inno SHA-256 refused with OFFLINE_PREFLIGHT_MISSING' {
-            Assert-M6OfflineBatchPreflight -Plan $planAll -CacheDir $m6Cache -Snapshot 'rig-base' -InnoInstallerPath $m6FakeInno
-        } 'OFFLINE_PREFLIGHT_MISSING'
+        $r3AppGateErr = $null
+        try { Assert-M6OfflineBatchPreflight -Plan $planAll -CacheDir $m6Cache } catch { $r3AppGateErr = $_.Exception.Message }
+        Check 'M3: M6 batch preflight leaves compiler validation to the restored R3 guest' ($null -eq $r3AppGateErr) "$r3AppGateErr"
         $planUncached = @(Get-M6RunPlan 'r2' @('obs') $cases)
         Expect-Throw 'M6 offline preflight: uncached R2 app (obs) refused with OFFLINE_PREFLIGHT_MISSING' {
             Assert-M6OfflineBatchPreflight -Plan $planUncached -CacheDir $m6Cache -Snapshot 'rig-base'

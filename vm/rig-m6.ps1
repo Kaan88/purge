@@ -8,7 +8,7 @@
     .\vm\rig-m6.ps1 -Mode r3  -Bins C:\purge-build\bins\m6 -Evidence C:\purge-build\m4m6\m6-r3-01
 
   -Bins must hold release purge-engine.exe, purge-broker.exe, kb\, and SHA256SUMS (or pass -Engine / -Broker).
-  -InnoSetupInstaller (optional): cached official innosetup-6.7.4.exe (pinned SHA-256 verified before push).
+  -InnoSetupInstaller (optional): cached official innosetup-6.7.4.exe for the R3 compiler.
 
   Evidence layout under -Evidence (place on C:):
     summary.json, host.log, SHA256SUMS.txt, jobs\*.log, *.png,
@@ -40,9 +40,6 @@ $ErrorActionPreference = 'Stop'
 
 $M6Vm = 'Inbound-Win11-Test'
 $M6Snapshot = 'rig-base'
-# Single source of truth for the official Inno Setup 6.7.4 pin (review M8).
-. (Join-Path $PSScriptRoot 'guest\inno-setup.ps1')
-$M6PinnedInnoSha256 = (Get-RigInnoMetadata).sha256
 $M6GuestFiles = @('riglib.ps1', 'apps.ps1', 'inno-setup.ps1', 'm3sec.cs', 'm5rig.cs', 'm6-eval.ps1', 'm6-r3-provider.ps1')
 
 # ------------------------------------------------------------------------------------------ pure helpers
@@ -62,16 +59,6 @@ function Resolve-M6NetworkMode {
         offline = $isOffline
         mode = $(if ($isOffline) { 'offline' } else { 'online' })
     }
-}
-
-# Pure: resolves host-cached Inno Setup 6.7.4 installer from -InnoSetupInstaller or $CacheDir\innosetup-6.7.4.exe.
-function Resolve-M6InnoSetupInstaller([string]$ExplicitPath = '', [string]$CacheDir = '') {
-    if ($ExplicitPath) { return $ExplicitPath }
-    if ($CacheDir) {
-        $cand = Join-Path $CacheDir $RigInnoFile
-        if (Test-Path -LiteralPath $cand -PathType Leaf) { return $cand }
-    }
-    ''
 }
 
 function Get-M6RunPlan([string]$Mode, [string[]]$Apps, $CasesDoc) {
@@ -104,11 +91,7 @@ function Test-M6StartConditions {
         [bool]$HasEngine = $true,
         [bool]$HasBroker = $true,
         [bool]$HasMcp = $true,
-        [bool]$HasKb = $true,
-        [string]$InnoSha256 = '',
-        [bool]$Offline = $true,
-        [bool]$NeedsInno = $false,
-        [bool]$HasInnoInstaller = $true
+        [bool]$HasKb = $true
     )
     $errs = New-Object 'System.Collections.Generic.List[string]'
     if ($VmName -cne $M6Vm) { [void]$errs.Add("VM must be $M6Vm (got '$VmName')") }
@@ -123,12 +106,6 @@ function Test-M6StartConditions {
     if (-not $HasBroker) { [void]$errs.Add('missing purge-broker.exe') }
     if (-not $HasMcp) { [void]$errs.Add('missing purge-mcp.exe (install.ps1 needs it beside the engine)') }
     if (-not $HasKb) { [void]$errs.Add('missing kb directory') }
-    if ($Offline -and $NeedsInno -and -not $HasInnoInstaller) {
-        [void]$errs.Add("offline r3 run requires cached $RigInnoFile (-InnoSetupInstaller or host cache)")
-    }
-    if ($InnoSha256 -and $InnoSha256.ToLowerInvariant() -ne $M6PinnedInnoSha256) {
-        [void]$errs.Add("Inno Setup installer sha256 $InnoSha256 != pinned $M6PinnedInnoSha256")
-    }
     [pscustomobject][ordered]@{ ok = ($errs.Count -eq 0); errors = @($errs) }
 }
 
@@ -172,13 +149,12 @@ function Test-M6BinSums([string]$Dir, [string[]]$RequiredFiles = @('purge-engine
 }
 
 # Whole-batch offline preflight (matching rig-c1-campaign.ps1 & rig-m4-c2.ps1): checks every R2/R3 app installer
-# (including pre-installed thunderbird) via Assert-OfflineRunFiles and cached Inno Setup 6.7.4 (for R3) BEFORE boot #1.
+# (including pre-installed thunderbird) via Assert-OfflineRunFiles before boot #1. R3 checks its compiler after restore.
 function Assert-M6OfflineBatchPreflight {
     param(
         [Parameter(Mandatory)][object[]]$Plan,
         [Parameter(Mandatory)][string]$CacheDir,
-        [string]$Snapshot = $M6Snapshot,
-        [string]$InnoInstallerPath = ''
+        [string]$Snapshot = $M6Snapshot
     )
     $problems = New-Object 'System.Collections.Generic.List[string]'
     $checkedApps = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
@@ -188,25 +164,15 @@ function Assert-M6OfflineBatchPreflight {
         foreach ($aid in $appIds) {
             if ($checkedApps.Add($aid)) {
                 try {
-                    $null = Assert-OfflineRunFiles -Id $aid -CacheDir $CacheDir -Snapshot $Snapshot
+                    $null = Assert-OfflineRunFiles -Id $aid -CacheDir $CacheDir -Snapshot $Snapshot -NativeInstallersOnly
                 } catch {
                     [void]$problems.Add(("{0}: {1}" -f $aid, $_.Exception.Message))
                 }
             }
         }
-        if ($it.kind -eq 'r3') {
-            if (-not $InnoInstallerPath -or -not (Test-Path -LiteralPath $InnoInstallerPath -PathType Leaf)) {
-                [void]$problems.Add("r3: missing cached $RigInnoFile (pass -InnoSetupInstaller or place in $CacheDir)")
-            } else {
-                $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $InnoInstallerPath).Hash.ToLowerInvariant()
-                if ($got -ne $M6PinnedInnoSha256) {
-                    [void]$problems.Add("r3: $RigInnoFile sha256 $got != pinned $M6PinnedInnoSha256")
-                }
-            }
-        }
     }
     if ($problems.Count -gt 0) {
-        throw ("OFFLINE_PREFLIGHT_MISSING: M6 offline batch refused before first boot ({0} item(s) missing cached/baked files): {1}" -f $problems.Count, ($problems -join '; '))
+        throw "OFFLINE_PREFLIGHT_MISSING: M6 offline batch refused before first boot. $($problems -join '; ')"
     }
 }
 
@@ -240,15 +206,7 @@ $brkPath = $binPaths.broker
 $mcpPath = $binPaths.mcp
 $kbPath = $binPaths.kb
 
-$M6.inno_inst = Resolve-M6InnoSetupInstaller -ExplicitPath $M6.inno_inst -CacheDir $script:CacheDir
-$innoSha = ''
-if ($M6.inno_inst) {
-    if (-not (Test-Path -LiteralPath $M6.inno_inst -PathType Leaf)) { throw "Inno Setup installer not found: $($M6.inno_inst)" }
-    $innoSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $M6.inno_inst).Hash.ToLowerInvariant()
-}
-
 $plan = @(Get-M6RunPlan $M6.mode $M6.apps $casesDoc)
-$needsInno = @($plan | Where-Object { $_.kind -eq 'r3' }).Count -gt 0
 
 $snapsOut = (Invoke-VBox @('snapshot', $M6Vm, 'list', '--machinereadable')).out
 $snapsPresent = @($snapsOut | ForEach-Object { if ("$_" -match '^SnapshotName(?:-\d+)*="([^"]+)"$') { $Matches[1] } })
@@ -261,14 +219,13 @@ $gate = Test-M6StartConditions -VmName $M6Vm -SnapshotsPresent $snapsPresent -Ru
     -HasEngine (Test-Path -LiteralPath $engPath -PathType Leaf) `
     -HasBroker (Test-Path -LiteralPath $brkPath -PathType Leaf) `
     -HasMcp (Test-Path -LiteralPath $mcpPath -PathType Leaf) `
-    -HasKb (Test-Path -LiteralPath $kbPath -PathType Container) `
-    -InnoSha256 $innoSha -Offline $M6.offline -NeedsInno $needsInno -HasInnoInstaller ([bool]$M6.inno_inst)
+    -HasKb (Test-Path -LiteralPath $kbPath -PathType Container)
 if (-not $gate.ok) {
     Write-Host "REFUSED: M6 start conditions not met:`n  $($gate.errors -join "`n  ")"
     exit 2
 }
 if ($M6.offline) {
-    Assert-M6OfflineBatchPreflight -Plan $plan -CacheDir $script:CacheDir -Snapshot $M6Snapshot -InnoInstallerPath $M6.inno_inst
+    Assert-M6OfflineBatchPreflight -Plan $plan -CacheDir $script:CacheDir -Snapshot $M6Snapshot
 }
 # Check SHA256SUMS (covering engine, broker, and mcp) after start-conditions confirm the binaries exist (review R3 M2).
 $binSums = if ($M6.bins) { Test-M6BinSums $M6.bins } else { @{} }
@@ -315,10 +272,6 @@ function Push-M6GuestBundle([string[]]$AppIds) {
         $r = Invoke-Guest (@('copyto', '--target-directory', 'C:\cr\inst\') + @($man) + @($cached))
         if ($r.code -ne 0) { throw "copy cached installers failed: $($r.out -join ' ')" }
     }
-    if ($M6.inno_inst) {
-        $r = Invoke-Guest @('copyto', $M6.inno_inst, 'C:\cr\inst\innosetup-6.7.4.exe')
-        if ($r.code -ne 0) { throw "copy inno installer failed: $($r.out -join ' ')" }
-    }
 }
 
 function Invoke-M6GuestPhase([string]$Phase, [string]$Tag, [string]$ShotTag, [int]$WaitSec = 1200) {
@@ -361,6 +314,7 @@ try {
             $rec.network_mode = if ($script:LastNetworkMode) { $script:LastNetworkMode } else { $M6.network_mode }
             $needApps = if ($item.kind -eq 'r2') { @('thunderbird', $item.app) } else { @('thunderbird') }
             Push-M6GuestBundle $needApps
+            if ($item.kind -eq 'r3') { Push-RigInnoCompilerInstaller -Installer $M6.inno_inst -Offline:$M6.offline }
             $s = Invoke-M6GuestPhase 'setup' '' $item.tag 900
             if (-not $s.ok) { throw 'setup phase failed' }
             if ($item.kind -eq 'r2') {

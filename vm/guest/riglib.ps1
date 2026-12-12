@@ -8,6 +8,30 @@
 # Every function that returns data writes its diagnostics with Log (host stream + run.log), never to the
 # pipeline, so callers can assign results directly.
 
+param([switch]$InstallerValidationOnly)
+
+# True when the file looks like an installer: PE ('MZ'), OLE compound file (MSI), or a SHA-256-pinned
+# ZIP archive ('PK\x03\x04', e.g. portable ProcessExplorer.zip), at least 100 KB.
+# (v1 lesson: a mirror served an HTML page instead of the VLC installer.)
+function Test-InstallerFile([string]$Path, [string]$ExpectedSha256 = '') {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    $fi = Get-Item -LiteralPath $Path
+    if ($fi.Length -lt 100KB) { return $false }
+    $fs = [IO.File]::OpenRead($Path)
+    try { $b = New-Object byte[] 8; [void]$fs.Read($b, 0, 8) } finally { $fs.Dispose() }
+    if ($b[0] -eq 0x4D -and $b[1] -eq 0x5A) { return $true }
+    if ($b[0] -eq 0xD0 -and $b[1] -eq 0xCF -and $b[2] -eq 0x11 -and $b[3] -eq 0xE0) { return $true }
+    if ($b[0] -eq 0x50 -and $b[1] -eq 0x4B -and $b[2] -eq 0x03 -and $b[3] -eq 0x04) {
+        if (-not $ExpectedSha256) { return $false }
+        $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash
+        return ($h -eq $ExpectedSha256.Trim().ToUpperInvariant())
+    }
+    $false
+}
+
+# The host preflight uses the same format check without loading the guest runtime.
+if ($InstallerValidationOnly) { return }
+
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest is ~10x slower with the progress bar
 
@@ -143,25 +167,6 @@ function Split-CommandLine([string]$Cmd) {
 }
 
 # ------------------------------------------------------------------------------------------- downloads
-
-# True when the file looks like an installer: PE ('MZ'), OLE compound file (MSI), or a SHA-256-pinned
-# ZIP archive ('PK\x03\x04', e.g. portable ProcessExplorer.zip), at least 100 KB.
-# (v1 lesson: a mirror served an HTML page instead of the VLC installer.)
-function Test-InstallerFile([string]$Path, [string]$ExpectedSha256 = '') {
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
-    $fi = Get-Item -LiteralPath $Path
-    if ($fi.Length -lt 100KB) { return $false }
-    $fs = [IO.File]::OpenRead($Path)
-    try { $b = New-Object byte[] 8; [void]$fs.Read($b, 0, 8) } finally { $fs.Dispose() }
-    if ($b[0] -eq 0x4D -and $b[1] -eq 0x5A) { return $true }
-    if ($b[0] -eq 0xD0 -and $b[1] -eq 0xCF -and $b[2] -eq 0x11 -and $b[3] -eq 0xE0) { return $true }
-    if ($b[0] -eq 0x50 -and $b[1] -eq 0x4B -and $b[2] -eq 0x03 -and $b[3] -eq 0x04) {
-        if (-not $ExpectedSha256) { return $false }
-        $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash
-        return ($h -eq $ExpectedSha256.Trim().ToUpperInvariant())
-    }
-    $false
-}
 
 function Get-FileInfoRecord([string]$Path, [string]$Url = $null) {
     $sig = Get-AuthenticodeSignature -LiteralPath $Path

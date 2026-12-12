@@ -297,14 +297,26 @@ function Wait-VmState([string[]]$States, [int]$TimeoutSec = 120) {
 # e2e-20261123-173417, vscode-user). When Wait-Agent fails, the boot's diagnostics go to -DiagDir (default
 # vm\runs\boot-diag): a screenshot, `guestproperty enumerate` and a copy of VBox.log, then the whole restore and boot
 # run once more (-BootTries, default 2). A second failure saves them again and throws, naming the folder.
-# Sets the primary network adapter (nic1) link state on a running VM via controlvm setlinkstate1.
+# Sets the primary network adapter (nic1) link state in the VM's current power state.
 # Returns the applied network mode ('offline' or 'online').
 function Set-VmNicLinkState {
-    param([Parameter(Mandatory)][ValidateSet('on', 'off')][string]$State)
-    $r = Invoke-VBox @('controlvm', $script:VmName, 'setlinkstate1', $State)
-    if ($r.code -ne 0) { throw "controlvm $($script:VmName) setlinkstate1 $State failed: $($r.out -join ' ')" }
-    Write-RigLog "  network cable (nic1): $State (runtime setlinkstate1)"
+    param([Parameter(Mandatory)][ValidateSet('on', 'off')][string]$State, [switch]$PoweredOff)
+    $cmd = if ($PoweredOff) { @('modifyvm', $script:VmName, '--cableconnected1', $State) }
+           else { @('controlvm', $script:VmName, 'setlinkstate1', $State) }
+    $r = Invoke-VBox $cmd
+    if ($r.code -ne 0) { throw "$($cmd -join ' ') failed: $($r.out -join ' ')" }
+    Write-RigLog "  network cable (nic1): $State ($($cmd[0]) $($cmd[2]))"
     if ($State -eq 'off') { 'offline' } else { 'online' }
+}
+
+function Assert-VmOffline {
+    $r = Invoke-VBox @('showvminfo', $script:VmName, '--machinereadable')
+    if ($r.code -ne 0) { throw "Cannot verify -Offline on $($script:VmName): showvminfo failed: $($r.out -join ' ')" }
+    $link = (ConvertFrom-MachineReadable $r.out)['cableconnected1']
+    if ($link -ne 'off') {
+        if (-not $link) { $link = 'unknown' }
+        throw "Cannot run -Offline on $($script:VmName) with cableconnected1=$link. Disconnect nic1 before running."
+    }
 }
 
 # Refuses to take a snapshot while nic1 is disconnected (cableconnected1=off), so offline runs can never
@@ -414,10 +426,7 @@ function Restore-BaseOnce {
     }
     $appliedMode = 'online'
     if ($Offline -and -not $live) {
-        $r = Invoke-VBox @('modifyvm', $script:VmName, '--cableconnected1', 'off')
-        if ($r.code -ne 0) { throw "modifyvm --cableconnected1 off failed: $($r.out -join ' ')" }
-        Write-RigLog '  network cable (nic1): off (until the next restore)'
-        $appliedMode = 'offline'
+        $appliedMode = Set-VmNicLinkState -State 'off' -PoweredOff
     }
     Write-RigLog "  restored ($(if ($live) { 'live snapshot' } else { 'offline snapshot' })); starting headless"
     $r = Invoke-VBox @('startvm', $script:VmName, '--type', 'headless')
@@ -503,6 +512,39 @@ function Invoke-GuestJob {
     [pscustomobject]@{ name = $job; done = $done; seconds = $secs; log = $log; log_file = $LogCopy }
 }
 
+# Called only for compiler work, once the restored guest and its current scripts are available.
+function Push-RigInnoCompilerInstaller {
+    param([string]$Installer = '', [switch]$Offline)
+    . (Join-Path $script:RigDir (HostPath 'guest\inno-setup.ps1'))
+    $meta = Get-RigInnoMetadata
+    if ($Offline) {
+        $probe = Invoke-GuestJob -Name 'inno-compiler-probe' -TimeoutSec 120 -Text @'
+$ErrorActionPreference = 'Stop'
+. 'C:\cr\guest\inno-setup.ps1'
+if (Find-RigInnoCompiler -RequireUsable) { 'RIG-INNO-COMPILER present' }
+else { 'RIG-INNO-COMPILER missing' }
+'@
+        if (-not $probe.done -or $probe.log -notmatch '(?m)^RIG-INNO-COMPILER (present|missing)\r?$') {
+            throw 'Could not verify the Inno Setup compiler in the restored guest'
+        }
+        if ($Matches[1] -eq 'present') { return }
+    }
+    if (-not $Installer) { $Installer = Join-Path $script:CacheDir $meta.file }
+    if (-not (Test-Path -LiteralPath $Installer -PathType Leaf)) {
+        if ($Offline) {
+            throw "Offline compiler work requires $($meta.file) because the restored guest has no usable ISCC.exe. Pass -InnoSetupInstaller or cache it at '$script:CacheDir'."
+        }
+        return
+    }
+    if ($Offline) {
+        $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $Installer -ErrorAction Stop).Hash
+        if ($sha -ne $meta.sha256) { throw "Inno Setup installer '$Installer' sha256 $sha does not match pinned $($meta.sha256)" }
+    }
+    $null = Invoke-Guest @('mkdir', '--parents', 'C:\cr\inst')
+    $r = Invoke-Guest @('copyto', $Installer, "C:\cr\inst\$($meta.file)")
+    if ($r.code -ne 0) { throw "copy Inno Setup installer failed: $($r.out -join ' ')" }
+}
+
 # Pure: what Push-Tools sends for the engine. -Engine given: that file, which must exist. Not given: the
 # repo's target\release\purge-engine.exe when it is built, else nothing. The baselines kb\baselines\*.tsv.gz
 # go with the engine (purge-engine looks for them in <exe dir>\kb\baselines). Returns {engine, baselines}.
@@ -529,38 +571,77 @@ function Get-CachedRunFiles {
     @($names | ForEach-Object { Join-Path $CacheDir $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
 }
 
-# Pure: the 10 M0 installers baked into rig-base (and its child snapshots) C:\cr\inst by setup-base.ps1.
+# M0 installers usable offline in rig-base (and its child snapshots) C:\cr\inst.
 # vlc uses vlc-3.0.21-win64.exe (host cache), and python313.exe must come from host cache (RIG.md section 12).
 $script:RigSnapshotBakedFiles = @(
     'npp.exe', '7zip.msi', 'vscode.exe', 'git.exe', 'vlc.exe',
-    'python.exe', 'node.msi', 'vc_redist.exe', 'firefox.exe', 'vs_community.exe'
+    'python.exe', 'node.msi', 'vc_redist.exe', 'firefox.exe'
 )
 $script:RigBakedSnapshots = @('rig-base', 'rig-base-off', 'dirty-base', 'm2-base', 'm3-uac-on', 'purge-022-base')
 
-# Pure: for an offline run of $Id, asserts before boot that every file Get-AppFiles needs is either present in
-# the host cache ($CacheDir + cache-sources.json) or known to be baked into $Snapshot. Throws on any missing file.
+function Assert-OfflineAppInstallers([string]$Id, [object[]]$Installers) {
+    foreach ($app in $Installers) {
+        if ($app.network_required) {
+            throw "OFFLINE_NETWORK_REQUIRED: Offline run of '$Id' cannot install '$($app.id)': $($app.file) requires network access during installation. Run online."
+        }
+    }
+}
+
+# Before boot, validate host cache files that would be pushed and check snapshot coverage for the rest.
 function Assert-OfflineRunFiles {
     param(
         [Parameter(Mandatory)][string] $Id,
         [string] $CacheDir = $script:CacheDir,
         [string] $Snapshot = 'rig-base',
-        [string[]] $BakedFiles = $null
+        [string[]] $BakedFiles = $null,
+        [switch] $NativeInstallersOnly
     )
-    $need = @(& { . (Join-Path $script:RigDir (HostPath 'guest\apps.ps1')); Get-AppFiles $Id })
-    if (-not $need.Count) { return @() }
-    $hasManifest = Test-Path -LiteralPath (Join-Path $CacheDir 'cache-sources.json') -PathType Leaf
+    . (Join-Path $script:RigDir (HostPath 'guest\apps.ps1'))
+    . (Join-Path $script:RigDir (HostPath 'guest\riglib.ps1')) -InstallerValidationOnly
+    $installers = @(Get-AppRunInstallers $Id)
+    Assert-OfflineAppInstallers -Id $Id -Installers $installers
+    $need = @(Get-AppFiles $Id)
+    $manifestPath = Join-Path $CacheDir 'cache-sources.json'
+    $hasManifest = Test-Path -LiteralPath $manifestPath -PathType Leaf
+    $manifest = $null
     $baked = @()
     if ($null -ne $BakedFiles) {
-        $baked = @($BakedFiles | ForEach-Object { "$_".ToLowerInvariant() })
+        $baked = $BakedFiles
     } elseif ($script:RigBakedSnapshots -contains $Snapshot) {
-        $baked = @($script:RigSnapshotBakedFiles | ForEach-Object { $_.ToLowerInvariant() })
+        $baked = $script:RigSnapshotBakedFiles
     }
     $missing = New-Object 'System.Collections.Generic.List[string]'
     foreach ($f in $need) {
-        $inCache = $hasManifest -and (Test-Path -LiteralPath (Join-Path $CacheDir $f) -PathType Leaf)
-        $inBaked = ($baked -contains $f.ToLowerInvariant())
-        if (-not $inCache -and -not $inBaked) {
-            [void]$missing.Add($f)
+        $file = Join-Path $CacheDir $f
+        if (-not ($hasManifest -and (Test-Path -LiteralPath $file -PathType Leaf))) {
+            if ($baked -notcontains $f) { [void]$missing.Add($f) }
+            continue
+        }
+        if ($null -eq $manifest) {
+            $manifest = @{}
+            try {
+                $json = [IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json -ErrorAction Stop
+                foreach ($entry in $json.PSObject.Properties) { $manifest[$entry.Name] = $entry.Value }
+            } catch { throw "OFFLINE_INVALID_FILE: '$f' cannot be verified against '$manifestPath' ($($_.Exception.Message))" }
+        }
+        $expected = $manifest[$f].sha256
+        if ($expected -notmatch '^[a-f0-9]{64}$') {
+            throw "OFFLINE_INVALID_FILE: '$f' has no valid sha256 in $manifestPath"
+        }
+        $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256 -ErrorAction Stop).Hash
+        if ($actual -ne $expected) {
+            throw "OFFLINE_INVALID_FILE: '$f' sha256 $actual does not match cache manifest $expected"
+        }
+        $appInstallers = @($installers | Where-Object { $_.file -eq $f })
+        foreach ($app in $appInstallers) {
+            if ($app.sha256 -and $app.sha256 -ne $actual) {
+                throw "OFFLINE_INVALID_FILE: '$f' sha256 $actual does not match pinned $($app.sha256) for '$($app.id)'"
+            }
+        }
+        # M6 calls Test-InstallerFile without a pin, which accepts PE/MSI installers only.
+        $formatPin = if (-not $NativeInstallersOnly) { $expected } else { '' }
+        if ($appInstallers.Count -and -not (Test-InstallerFile $file $formatPin)) {
+            throw "OFFLINE_INVALID_FILE: '$f' does not have an accepted installer format or is smaller than 100 KB"
         }
     }
     if ($missing.Count -gt 0) {
@@ -860,7 +941,12 @@ function Invoke-Run {
         [switch]$Offline,
         [int]$TimeoutSec = 0
     )
+    if ($Offline) { Assert-VmOffline }
     if ($PSCmdlet.ParameterSetName -eq 'app') {
+        if ($Offline) {
+            . (Join-Path $script:RigDir (HostPath 'guest\apps.ps1'))
+            Assert-OfflineAppInstallers -Id $Id -Installers @(Get-AppRunInstallers $Id)
+        }
         if ($NoUninstaller) {
             if (-not $Engine -or $Flow -ne 'force') { throw '-NoUninstaller requires -Engine and -Flow force' }
             if (-not $script:LastPushedEngine) { throw '-Flow force -NoUninstaller requires Push-Tools with a rig-exec purge-engine.exe' }
@@ -1274,7 +1360,7 @@ function Invoke-HardPowerCycle {
     $r = Invoke-VBox @('controlvm', $script:VmName, 'poweroff')
     if ($r.code -ne 0) { throw "controlvm poweroff failed: $($r.out -join ' ')" }
     $null = Wait-VmState @('poweroff', 'aborted') 120
-    if ($Offline) { $null = Set-VmNicLinkState -State 'off' }
+    if ($Offline) { $null = Set-VmNicLinkState -State 'off' -PoweredOff }
     $r = Invoke-VBox @('startvm', $script:VmName, '--type', 'headless')
     if ($r.code -ne 0) { throw "startvm failed: $($r.out -join ' ')" }
     $null = Wait-VmState @('running') 120
@@ -1406,19 +1492,27 @@ function Get-M2ModeOpts {
 function Invoke-M2Mode {
     param([Parameter(Mandatory)][string]$Mode, [string]$Snapshot = 'm2-base', [string]$Engine = '', [string]$RunPrefix = '', [switch]$HardPowerOff,
           [string[]]$FaultPoints = @(), [string[]]$Apps = @(), [int]$BatchSize = -1, [Alias('Null')][switch]$NullRun, [string[]]$AppBands = @(),
-          [string]$ExecutionEngine = $env:RIG_VM_EXECUTION_ENGINE, [switch]$No3D = ($env:RIG_VM_NO_3D -eq '1'))
+          [string]$ExecutionEngine = $env:RIG_VM_EXECUTION_ENGINE, [switch]$No3D = ($env:RIG_VM_NO_3D -eq '1'), [switch]$Offline)
     Assert-RigVm
     $run = Get-M2RunName -Mode $Mode -RunPrefix $RunPrefix
     $eng = Get-M2Engine -Engine $Engine
     if ($HardPowerOff -and $Mode -ne 'm2-crash') { throw '-HardPowerOff is for -Mode m2-crash only' }
     $mo = Get-M2ModeOpts -Mode $Mode -Snapshot $Snapshot -HardPowerOff:$HardPowerOff -FaultPoints $FaultPoints -BatchSize $BatchSize -NullRun:$NullRun
     $appIds = @()
+    $installers = @()
     $bands = @($AppBands | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     if ($Mode -eq 'm2-fidelity' -and -not $NullRun) {
         $appIds = @($Apps | Where-Object { $_ })
         if (-not $appIds.Count) { $appIds = @('npp', 'firefox') }
         if ($appIds -contains 'none') { $appIds = @() }
         foreach ($a in $appIds) { $null = Get-RunName -Id $a -RunPrefix "$run-" -Engine }
+        if ($Offline) {
+            $installers = @(foreach ($a in $appIds) {
+                $null = Assert-OfflineRunFiles -Id $a -Snapshot $Snapshot
+                Get-CachedRunFiles -Id $a
+            })
+            $installers = @($installers | Select-Object -Unique)
+        }
     }
     New-Item -ItemType Directory -Force $script:RunsDir | Out-Null
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
@@ -1432,7 +1526,7 @@ function Invoke-M2Mode {
             foreach ($a in $appIds) {
                 $ar = [ordered]@{ app = $a; app_run = "$run-$a"; ok = $false; error = $null }
                 try {
-                    $x = Invoke-Run -Id $a -RunPrefix "$run-" -Engine
+                    $x = Invoke-Run -Id $a -RunPrefix "$run-" -Engine -Offline:($Rec.network_mode -eq 'offline')
                     $ar.app_run = $x.run
                     $ok = (Test-RunResult -Run $x.run -NotBefore ([datetime]$Rec.start))
                     if (-not $ok.ok) { throw "app run $($x.run): $($ok.error)" }
@@ -1449,7 +1543,7 @@ function Invoke-M2Mode {
     try {
         $null = Get-PwFile
         $rec = Invoke-SnapshotJob -Run $run -Mode $Mode -Opts $mo.opts -Snapshot $Snapshot -Engine $eng -HardPowerOff:$HardPowerOff -TimeoutSec $mo.timeout -After $after `
-                                  -ExecutionEngine $ExecutionEngine -No3D:$No3D
+                                  -ExecutionEngine $ExecutionEngine -No3D:$No3D -Offline:$Offline -Installers $installers
         if ($rec.ok -and @($rec.after | Where-Object { $_ -and -not $_.ok }).Count) { $rec.ok = $false; $rec.error = 'an app round trip failed' }
         [IO.File]::WriteAllText((Join-Path $script:RunsDir "m2-$run-$stamp.json"), (ConvertTo-Json -InputObject $rec -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
     } finally {
@@ -2071,7 +2165,7 @@ if ($MyInvocation.InvocationName -ne '.' -and $Mode -ne 'campaign') {
     $m2Snap = $(if ($PSBoundParameters.ContainsKey('Snapshot')) { $Snapshot } else { 'm2-base' })
     if ($Mode -eq 'm2-elevated') { $null = Invoke-M2ElevatedTests -Snapshot $m2Snap -RunPrefix $RunPrefix; return }
     $null = Invoke-M2Mode -Mode $Mode -Snapshot $m2Snap -Engine $Engine -RunPrefix $RunPrefix -HardPowerOff:$M2HardPowerOff -FaultPoints $M2FaultPoints `
-                          -Apps $M2Apps -BatchSize $M2BatchSize -Null:$M2Null -AppBands $M2AppBands -ExecutionEngine $ExecutionEngine -No3D:$No3D
+                          -Apps $M2Apps -BatchSize $M2BatchSize -Null:$M2Null -AppBands $M2AppBands -ExecutionEngine $ExecutionEngine -No3D:$No3D -Offline:$Offline
 } elseif ($MyInvocation.InvocationName -ne '.' -and ($Ids.Count -gt 0 -or $Nulls -gt 0)) {
     Invoke-Campaign -Ids $Ids -Nulls $Nulls -Snapshot $Snapshot -RunPrefix $RunPrefix -Engine $Engine -NullWaitSec $NullWaitSec -NullOrder $NullOrder `
                     -ExtraChecks:$ExtraChecks -NoBaselines:$NoBaselines -ExecutionEngine $ExecutionEngine -No3D:$No3D -Offline:$Offline `
