@@ -353,7 +353,7 @@ try {
         try {
             $prevEap = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
-            & $cargoExe xtask replay-diff --runs $runsPath -o $standaloneDiffPath *> $standaloneLog
+            & $cargoExe xtask replay-diff --m4 --runs $runsPath -o $standaloneDiffPath *> $standaloneLog
             $summary.standalone_diff_exit = $LASTEXITCODE
             $ErrorActionPreference = $prevEap
         } finally {
@@ -379,6 +379,7 @@ try {
     $prevMs = $env:M1B_REPLAY_SCORE
     $prevStage = $env:M1B_REPLAY_STAGE
     $prevReuse = $env:M1B_REPLAY_REUSE
+    $prevM4 = $env:M1B_REPLAY_M4
     try {
         $env:PURGE_RUNS_DIR = ConvertTo-C0BashPath $runsPath
         $env:RIGTOOL = ConvertTo-C0BashPath $rigtoolPath
@@ -386,6 +387,7 @@ try {
         $env:M1B_REPLAY_SCORE = ConvertTo-C0BashPath $m1bScorePath
         $env:M1B_REPLAY_STAGE = ConvertTo-C0BashPath $m1bStagePath
         $env:M1B_REPLAY_REUSE = '1'
+        $env:M1B_REPLAY_M4 = '1'
         Push-Location $script:C0VmDir
         try {
             $prevEap = $ErrorActionPreference
@@ -403,6 +405,7 @@ try {
         $env:M1B_REPLAY_SCORE = $prevMs
         $env:M1B_REPLAY_STAGE = $prevStage
         $env:M1B_REPLAY_REUSE = $prevReuse
+        $env:M1B_REPLAY_M4 = $prevM4
     }
     Write-Host "[C0] m1b.sh replay exited $($summary.m1b_replay_exit)"
     # Remove large staging copies of snap files before hashing evidence.

@@ -54,7 +54,7 @@ pub const DIFF_RUNS: &[&str] = &["vscode", "git", "firefox", "npp", "7zip"];
 pub const JUSTIFIED_PROMOTIONS: &[(&str, &str, &str)] = &[];
 
 const USAGE: &str = "usage: cargo xtask replay-diff [--runs <vm/runs>] [-o <diff.json>] \
-                     [--save-plans <dir>] | --write-reference <dir with <id>.scan.json>";
+                     [--save-plans <dir>] [--m4] | --write-reference <dir with <id>.scan.json>";
 
 /// The committed reference, relative to the workspace root.
 pub const REFERENCE: &str = "vm/truth/m1a6-replay.json";
@@ -62,11 +62,21 @@ pub const REFERENCE: &str = "vm/truth/m1a6-replay.json";
 pub const DIFF: &str = "vm/truth/m1b-replay-diff.json";
 
 /// The reason of an added Likely, unticked row from an unvalidated M4 scanner or M4 location
-/// (`UNVALIDATED_SCANNERS` / `UNVALIDATED_LOCATIONS`).
+/// (`UNVALIDATED_SCANNERS` minus `X-TRACE`/`PROBE-AGENT`, plus `UNVALIDATED_LOCATIONS`). Emitted
+/// only with `--m4` (C0); the default M1b path keeps the strict 5-reason K16 contract.
 pub const UNVALIDATED_M4_SCANNER: &str = "unvalidated_m4_scanner";
 
-/// The reasons a row may carry.
-pub const REASONS: [&str; 6] = [
+/// The 5 reasons of the M1b K16 contract (`vm/truth/m1b.sh` `REPLAY_REASONS`).
+pub const REASONS: [&str; 5] = [
+    "new_scanner",
+    "msi_blocker_added",
+    "msi_root_added",
+    "policy_m1b",
+    PROMOTION_JUSTIFIED,
+];
+
+/// The 6 reasons declared under `--m4` (C0 offline replay with the M4 catalog).
+pub const M4_REASONS: [&str; 6] = [
     "new_scanner",
     "msi_blocker_added",
     "msi_root_added",
@@ -167,7 +177,7 @@ struct Justified {
 struct DiffDoc<'a> {
     schema: &'static str,
     reference: &'a str,
-    reasons: [&'static str; 6],
+    reasons: &'static [&'static str],
     /// Every promotion [`JUSTIFIED_PROMOTIONS`] names, with its cause (whether or not a row matched it).
     justified_promotions: Vec<Justified>,
     apps: BTreeMap<String, (usize, usize)>,
@@ -329,10 +339,18 @@ fn target_path(target: &Value) -> Option<&str> {
         .flatten()
 }
 
-/// Whether `after` comes solely from an unvalidated scanner (`UNVALIDATED_SCANNERS`) or from M4
-/// locations (`UNVALIDATED_LOCATIONS`: `REG-PRIVACY/M4`, `REG-DIAG/M4`, `COM-SHELLEX/M4`).
+/// Whether `scanner` is an M4 unvalidated scanner (excludes M5 `X-TRACE` and M6 `PROBE-AGENT`).
+fn is_m4_unvalidated_scanner(scanner: &str) -> bool {
+    let trimmed = scanner.trim();
+    purge_policy::band::is_unvalidated_scanner(trimmed)
+        && !trimmed.eq_ignore_ascii_case(purge_policy::band::TRACE_SCANNER)
+        && !trimmed.eq_ignore_ascii_case(purge_scan::probe::SCANNER)
+}
+
+/// Whether `after` comes solely from an unvalidated M4 scanner (excluding `X-TRACE`/`PROBE-AGENT`)
+/// or from M4 locations (`UNVALIDATED_LOCATIONS`: `REG-PRIVACY/M4`, `REG-DIAG/M4`, `COM-SHELLEX/M4`).
 fn is_unvalidated_m4_item(after: &Item) -> bool {
-    purge_policy::band::is_unvalidated_scanner(&after.scanner)
+    is_m4_unvalidated_scanner(&after.scanner)
         || (!after.positive_evidence_scanners.is_empty()
             && after.positive_evidence_scanners.iter().all(|s| {
                 s.as_deref().is_some_and(|id| {
@@ -343,13 +361,25 @@ fn is_unvalidated_m4_item(after: &Item) -> bool {
             }))
 }
 
-/// The reason of one differing row (see the module documentation); `None` when no allowed reason
-/// explains it.
+/// The reason of one differing row under the strict M1b 5-reason contract; `None` when unexplained.
+#[cfg(test)]
 pub fn reason(
     before: Option<&Item>,
     after: Option<&Item>,
     msi_roots: &[String],
     m1b: &[&str],
+) -> Option<&'static str> {
+    reason_with_m4(before, after, msi_roots, m1b, false)
+}
+
+/// The reason of one differing row; when `allow_m4` is true (`--m4` / C0), newly added Likely unticked
+/// rows from unvalidated M4 scanners or M4 locations carry `unvalidated_m4_scanner`.
+pub fn reason_with_m4(
+    before: Option<&Item>,
+    after: Option<&Item>,
+    msi_roots: &[String],
+    m1b: &[&str],
+    allow_m4: bool,
 ) -> Option<&'static str> {
     let after = after?;
     // No reason explains a promotion: a new scanner, an added blocker or a new MSI root never makes an
@@ -357,10 +387,10 @@ pub fn reason(
     if before.is_some_and(|b| is_promotion(b, after)) {
         return None;
     }
-    // Unvalidated M4 scanners and M4 locations of M1b scanners: accepted only as newly added, Likely,
-    // unticked rows; never fall through to M1b `new_scanner` if modified, Safe, Weak, or ticked.
+    // Unvalidated M4 scanners and M4 locations of M1b scanners: never fall through to M1b
+    // `new_scanner`. Accepted only under `--m4` as newly added, Likely, unticked rows.
     if is_unvalidated_m4_item(after) {
-        return (before.is_none() && after.band == "Likely" && !after.preselected)
+        return (allow_m4 && before.is_none() && after.band == "Likely" && !after.preselected)
             .then_some(UNVALIDATED_M4_SCANNER);
     }
     let added = |names: &[&str]| {
@@ -395,8 +425,20 @@ pub fn reason(
     None
 }
 
-/// The rows of one run.
+/// The rows of one run (strict M1b 5-reason contract).
+#[cfg(test)]
 pub fn diff_rows(app: &str, before: &[Item], after: &[Item], msi_roots: &[String]) -> Vec<Row> {
+    diff_rows_with_m4(app, before, after, msi_roots, false)
+}
+
+/// The rows of one run, optionally allowing `unvalidated_m4_scanner` (`--m4`).
+pub fn diff_rows_with_m4(
+    app: &str,
+    before: &[Item],
+    after: &[Item],
+    msi_roots: &[String],
+    allow_m4: bool,
+) -> Vec<Row> {
     let b = by_target(before);
     let a = by_target(after);
     let keys: BTreeSet<&String> = b.keys().chain(a.keys()).collect();
@@ -419,7 +461,7 @@ pub fn diff_rows(app: &str, before: &[Item], after: &[Item], msi_roots: &[String
         let reason = if justified {
             PROMOTION_JUSTIFIED
         } else {
-            reason(x, y, msi_roots, m1b_scanners()).unwrap_or(UNEXPLAINED)
+            reason_with_m4(x, y, msi_roots, m1b_scanners(), allow_m4).unwrap_or(UNEXPLAINED)
         };
         rows.push(Row {
             app: app.to_owned(),
@@ -438,6 +480,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<bool> {
     let mut out = root.join(DIFF);
     let mut write_reference: Option<PathBuf> = None;
     let mut save_plans: Option<PathBuf> = None;
+    let mut allow_m4 = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = || {
@@ -450,6 +493,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<bool> {
             "-o" => out = value()?,
             "--write-reference" => write_reference = Some(value()?),
             "--save-plans" => save_plans = Some(value()?),
+            "--m4" => allow_m4 = true,
             _ => bail!("unknown argument {a}\n{USAGE}"),
         }
     }
@@ -507,7 +551,13 @@ pub fn run(root: &Path, args: &[String]) -> Result<bool> {
         )?;
         let after = items_of_sidecar(&doc)?;
         apps.insert((*id).to_owned(), (before.len(), after.len()));
-        rows.extend(diff_rows(id, before, &after, &replayed.msi_roots));
+        rows.extend(diff_rows_with_m4(
+            id,
+            before,
+            &after,
+            &replayed.msi_roots,
+            allow_m4,
+        ));
     }
     if cleanup_temp {
         let _ = std::fs::remove_dir_all(&plan_dir);
@@ -525,7 +575,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<bool> {
     let doc = DiffDoc {
         schema: DIFF_SCHEMA,
         reference: REFERENCE_ENGINE,
-        reasons: REASONS,
+        reasons: if allow_m4 { &M4_REASONS } else { &REASONS },
         justified_promotions: JUSTIFIED_PROMOTIONS
             .iter()
             .map(|(app, target, cause)| Justified {
@@ -843,6 +893,8 @@ mod tests {
     #[test]
     fn unvalidated_m4_scanners_and_locations_route_to_m4_reason() {
         let m1b = m1b_scanners();
+        assert_eq!(REASONS.len(), 5, "M1b K16 requires exactly 5 reasons");
+        assert_eq!(M4_REASONS.len(), 6);
         // Standalone M4 scanners: FS-PREFETCH and FS-DOTFILES, added as Likely + unticked.
         let pf = item(
             path(r"C:\Windows\Prefetch\GIT.EXE-12345678.pf"),
@@ -850,15 +902,33 @@ mod tests {
             "FS-PREFETCH",
             &[],
         );
+        // Strict M1b mode (allow_m4 = false) rejects M4 scanners; --m4 accepts them.
+        assert_eq!(reason(None, Some(&pf), &[], m1b), None);
         assert_eq!(
-            reason(None, Some(&pf), &[], m1b),
+            reason_with_m4(None, Some(&pf), &[], m1b, true),
             Some(UNVALIDATED_M4_SCANNER)
         );
         let dot = item(path(r"C:\Users\t\.gitconfig"), "Likely", "FS-DOTFILES", &[]);
         assert_eq!(
-            reason(None, Some(&dot), &[], m1b),
+            reason_with_m4(None, Some(&dot), &[], m1b, true),
             Some(UNVALIDATED_M4_SCANNER)
         );
+
+        // L1: X-TRACE (M5) and PROBE-AGENT (M6) are NOT M4 scanners and stay unexplained even under --m4.
+        let tr = item(
+            path(r"C:\ProgramData\Git\traced.dat"),
+            "Likely",
+            "X-TRACE",
+            &[],
+        );
+        let pr = item(
+            path(r"C:\ProgramData\Git\probed.dat"),
+            "Likely",
+            "PROBE-AGENT",
+            &[],
+        );
+        assert_eq!(reason_with_m4(None, Some(&tr), &[], m1b, true), None);
+        assert_eq!(reason_with_m4(None, Some(&pr), &[], m1b, true), None);
 
         // Standalone M4 scanner that is Safe, Weak, Blocked, preselected, or modifies an existing M1 item is unexplained.
         let pf_safe = item(
@@ -867,27 +937,30 @@ mod tests {
             "FS-PREFETCH",
             &[],
         );
-        assert_eq!(reason(None, Some(&pf_safe), &[], m1b), None);
+        assert_eq!(reason_with_m4(None, Some(&pf_safe), &[], m1b, true), None);
         let pf_weak = item(
             path(r"C:\Windows\Prefetch\GIT.EXE-12345678.pf"),
             "Weak",
             "FS-PREFETCH",
             &[],
         );
-        assert_eq!(reason(None, Some(&pf_weak), &[], m1b), None);
+        assert_eq!(reason_with_m4(None, Some(&pf_weak), &[], m1b, true), None);
         let mut pf_ticked = pf.clone();
         pf_ticked.preselected = true;
-        assert_eq!(reason(None, Some(&pf_ticked), &[], m1b), None);
+        assert_eq!(reason_with_m4(None, Some(&pf_ticked), &[], m1b, true), None);
         let existing_m1 = item(
             path(r"C:\Windows\Prefetch\GIT.EXE-12345678.pf"),
             "Likely",
             "FS-APPDATA",
             &[],
         );
-        assert_eq!(reason(Some(&existing_m1), Some(&pf), &[], m1b), None);
+        assert_eq!(
+            reason_with_m4(Some(&existing_m1), Some(&pf), &[], m1b, true),
+            None
+        );
 
         // Sidecar parsing: M4 location stamp (REG-PRIVACY/M4, REG-DIAG/M4, COM-SHELLEX/M4) on an M1b scanner
-        // must route to unvalidated_m4_scanner, never M1b new_scanner.
+        // routes to unvalidated_m4_scanner under --m4, and stays unexplained (never M1b new_scanner) without --m4.
         let sidecar = json!({
             "items": [
                 {
@@ -914,24 +987,34 @@ mod tests {
         });
         let parsed = items_of_sidecar(&sidecar).unwrap();
         assert_eq!(parsed.len(), 2);
-        // FeatureUsage (REG-PRIVACY/M4) -> unvalidated_m4_scanner (not new_scanner)
+        assert_eq!(reason(None, Some(&parsed[0]), &[], m1b), None);
         assert_eq!(
-            reason(None, Some(&parsed[0]), &[], m1b),
+            reason_with_m4(None, Some(&parsed[0]), &[], m1b, true),
             Some(UNVALIDATED_M4_SCANNER)
         );
         // If that M4 location item were Safe or Weak or modified an M1 item, it must NOT fall back to new_scanner!
         let mut bad_loc = parsed[0].clone();
         bad_loc.band = "Weak".into();
-        assert_eq!(reason(None, Some(&bad_loc), &[], m1b), None);
+        assert_eq!(reason_with_m4(None, Some(&bad_loc), &[], m1b, true), None);
         let mut bad_loc_safe = parsed[0].clone();
         bad_loc_safe.band = "Safe".into();
         bad_loc_safe.preselected = true;
-        assert_eq!(reason(None, Some(&bad_loc_safe), &[], m1b), None);
-        assert_eq!(reason(Some(&existing_m1), Some(&parsed[0]), &[], m1b), None);
+        assert_eq!(
+            reason_with_m4(None, Some(&bad_loc_safe), &[], m1b, true),
+            None
+        );
+        assert_eq!(
+            reason_with_m4(Some(&existing_m1), Some(&parsed[0]), &[], m1b, true),
+            None
+        );
 
-        // UserAssist (authentic M1b REG-PRIVACY, no M4 location stamp) -> still M1b new_scanner
+        // UserAssist (authentic M1b REG-PRIVACY, no M4 location stamp) -> still M1b new_scanner in both modes
         assert_eq!(
             reason(None, Some(&parsed[1]), &[], m1b),
+            Some("new_scanner")
+        );
+        assert_eq!(
+            reason_with_m4(None, Some(&parsed[1]), &[], m1b, true),
             Some("new_scanner")
         );
     }

@@ -1825,6 +1825,9 @@ replay() {
   fi
   rm -f "$REPLAY_SCORE" "$REPLAY_DIFF"
   local diff_args=(replay-diff --runs "$src" -o "$REPLAY_DIFF")
+  if [ "${M1B_REPLAY_M4:-0}" = "1" ]; then
+    diff_args+=(--m4)
+  fi
   if [ "${M1B_REPLAY_REUSE:-0}" = "1" ]; then
     plans_dir="$stage/plans"
     mkdir -p "$plans_dir"
@@ -2116,6 +2119,19 @@ EOF
     ok_ replay_step_stages_outside_runs_and_reuses_plans
   else
     no_ replay_step_stages_outside_runs_and_reuses_plans "exit $rc: $(tail -2 "$tmp/rp-reuse.txt")"
+  fi
+  # H1 guard: enabling M1B_REPLAY_M4=1 emits a 6th reason (unvalidated_m4_scanner) which M1b K16 must refuse.
+  rm -rf "$tmp/rp-m4" "$tmp/m-m4"; mkdir -p "$tmp/rp-m4"; cp -r "$tmp/fx" "$tmp/m-m4"
+  (OUT="$tmp/rp-m4"; HERE="$tmp/fx/truth"; RUNS="$tmp/rr-reuse"; unset PURGE_RUNS_DIR; R="$tmp/bin/rigtool"; XTASK="$tmp/bin/xtask"
+   GIT="$tmp/bin/git"; REPLAY_SCORE="$tmp/rp-m4/score.json"; REPLAY_DIFF="$tmp/rp-m4/diff.json"
+   M1B_REPLAY_M4=1 M1B_REPLAY_REUSE=1 STUB_NO_REPLAY=1 replay) >"$tmp/rp-m4.txt" 2>&1
+  cp "$tmp/rp-m4/score.json" "$tmp/m-m4/replay-score.json"
+  cp "$tmp/rp-m4/diff.json" "$tmp/m-m4/replay-diff.json"
+  eval_gate "$tmp/m-m4" "$tmp/m-m4.json" >"$tmp/m-m4.out" 2>&1; rc=$?
+  if [ $rc -eq 1 ] && "$PY" -I -c "import json,sys; d=json.load(open(sys.argv[1])); assert any(r['id']=='K16' and not r['pass'] for r in d['criteria'])" "$tmp/m-m4.json"; then
+    ok_ replay_m4_sixth_reason_refused_by_m1b_k16
+  else
+    no_ replay_m4_sixth_reason_refused_by_m1b_k16 "exit $rc"
   fi
 
   # Ruling 2026-11-18 (RUN): runsum records the target ARP entry against lists-0; the evaluator rejects a run whose

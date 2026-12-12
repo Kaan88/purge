@@ -931,11 +931,43 @@ def opt(args, name):
     return args[args.index(name) + 1] if name in args else None
 
 
+def _xtask_declared_reasons(here):
+    """Read the default M1b REASONS declared in tools/xtask/src/replay_diff.rs so m1b.sh selftest catches
+    any change that widens replay-diff's default reasons beyond M1b's strict 5-reason K16 contract."""
+    import re
+    rs = os.path.normpath(os.path.join(here, '..', '..', 'tools', 'xtask', 'src', 'replay_diff.rs'))
+    if not os.path.isfile(rs):
+        return None
+    text = open(rs, encoding='utf-8').read()
+    consts = {m.group(1): m.group(2) for m in re.finditer(r'pub const ([A-Z0-9_]+):\s*&str\s*=\s*"([^"]+)"', text)}
+    m = re.search(r'pub const REASONS:\s*\[&str;\s*\d+\]\s*=\s*\[([^\]]+)\]', text, re.S)
+    if not m:
+        return None
+    out = []
+    for tok in m.group(1).split(','):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if tok.startswith('"') and tok.endswith('"'):
+            out.append(tok[1:-1])
+        elif tok in consts:
+            out.append(consts[tok])
+        else:
+            out.append(tok)
+    return out
+
+
 def xtask(here, args):
     if args[0] == 'replay-diff':
         if os.environ.get('STUB_DIFF_FAIL'):   # replay-diff failing before it writes (review R4d S3)
             raise SystemExit('xtask stub: replay-diff failed')
-        shutil.copy(os.path.join(here, 'm1b-replay-diff.json'), opt(args, '-o'))
+        doc = rj(os.path.join(here, 'm1b-replay-diff.json'))
+        declared = _xtask_declared_reasons(here)
+        if declared is not None:
+            doc['reasons'] = list(declared)
+        if '--m4' in args and 'unvalidated_m4_scanner' not in doc['reasons']:
+            doc['reasons'].append('unvalidated_m4_scanner')
+        wj(opt(args, '-o'), doc)
         save_dir = opt(args, '--save-plans')
         if save_dir:
             os.makedirs(save_dir, exist_ok=True)
