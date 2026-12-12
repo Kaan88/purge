@@ -45,6 +45,8 @@ param(
     [int] $MaxRuns = 0,
     [switch] $AllowReleaseEngine,
     [switch] $No3D = $true,
+    [switch] $Offline = $true,
+    [switch] $Online,
     [string] $VmName = 'Inbound-Win11-Test'
 )
 $ErrorActionPreference = 'Stop'
@@ -68,6 +70,23 @@ function Get-C1DirtyApps {
         'firefox', 'vscode', 'git', 'npp', '7zip',
         'python', 'chrome', 'powertoys', 'obsidian', 'discord'
     )
+}
+
+# Pure: resolves C1 network mode from -Offline (default true) and -Online opt-out.
+function Resolve-C1NetworkMode {
+    param(
+        [bool] $Offline = $true,
+        [bool] $Online = $false,
+        [bool] $ExplicitOffline = $false
+    )
+    if ($ExplicitOffline -and $Offline -and $Online) {
+        throw 'Specify either -Offline or -Online, not both'
+    }
+    $isOffline = if ($Online) { $false } else { [bool]$Offline }
+    [pscustomobject]@{
+        offline = $isOffline
+        mode = $(if ($isOffline) { 'offline' } else { 'online' })
+    }
 }
 
 function Write-C1EvidenceSums([string]$Dir) {
@@ -384,6 +403,9 @@ $c1MaxMin = $MaxMinutes
 $c1MaxRuns = $MaxRuns
 $c1AllowRel = [bool]$AllowReleaseEngine
 $c1No3D = [bool]$No3D
+$c1Net = Resolve-C1NetworkMode -Offline ([bool]$Offline) -Online ([bool]$Online) -ExplicitOffline ($PSBoundParameters.ContainsKey('Offline'))
+$c1Offline = $c1Net.offline
+$c1NetworkMode = $c1Net.mode
 $c1VmName = $VmName
 
 . (Join-Path $PSScriptRoot 'rig.ps1') -VmName $c1VmName
@@ -472,6 +494,7 @@ $summary = [ordered]@{
     vm = $script:VmName
     snapshot = $c1SnapArg
     run_prefix = $c1PrefixArg
+    network_mode = $c1NetworkMode
     engine_path = $engineFull
     engine_sha256 = $engineSha
     commit = $gitCommit
@@ -494,7 +517,7 @@ $saveSummary = {
     $summary | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $evDir 'summary.json') -Encoding UTF8
 }
 
-Write-RigLog ("C1 batch ({0}): total={1} skipped={2} pending={3} snapshot={4} prefix={5} engine={6}" -f $c1Phase, $fullPlan.Count, $sel.skipped.Count, $sel.batch.Count, $c1SnapArg, $c1PrefixArg, $engineSha.Substring(0, 12))
+Write-RigLog ("C1 batch ({0}): total={1} skipped={2} pending={3} snapshot={4} prefix={5} network={6} engine={7}" -f $c1Phase, $fullPlan.Count, $sel.skipped.Count, $sel.batch.Count, $c1SnapArg, $c1PrefixArg, $c1NetworkMode, $engineSha.Substring(0, 12))
 & $saveSummary
 
 $ownsVm = $false
@@ -522,7 +545,7 @@ try {
 
         $t = Get-Date
         $rec = [ordered]@{
-            run = $p.run; id = $p.id; is_null = ($p.null -gt 0)
+            run = $p.run; id = $p.id; is_null = ($p.null -gt 0); network_mode = $c1NetworkMode
             ok = $false; error = $null; start = $t.ToString('o'); end = $null; seconds = $null
             pulled = 0; failed_phases = @(); installer_sha256 = $null
         }
@@ -540,14 +563,14 @@ try {
             }
             $null = Move-RunToOld -Run $p.run
             $ownsVm = $true
-            Restore-Base -Snapshot $c1SnapArg -No3D:$c1No3D
+            Restore-Base -Snapshot $c1SnapArg -No3D:$c1No3D -Offline:$c1Offline
             $inst = @()
             if ($p.id) { $inst = @(Get-CachedRunFiles -Id $p.id) }
             Push-Tools -Engine $engineFull -Installers $inst
             if ($p.id) {
-                $res = Invoke-Run -Id $p.id -RunPrefix $c1PrefixArg -Engine
+                $res = Invoke-Run -Id $p.id -RunPrefix $c1PrefixArg -Engine -Offline:$c1Offline
             } else {
-                $res = Invoke-Run -NullRun $p.null -RunPrefix $c1PrefixArg -NullWaitSec $c1NullWaitArg
+                $res = Invoke-Run -NullRun $p.null -RunPrefix $c1PrefixArg -NullWaitSec $c1NullWaitArg -Offline:$c1Offline
             }
             $rec.pulled = @($res.pulled).Count
             $chk = Test-RunResult -Run $p.run -NotBefore $t
@@ -574,6 +597,7 @@ try {
                     schema = 'purge.rig.m4-build/1'
                     run = $p.run
                     id = $p.id
+                    network_mode = $c1NetworkMode
                     engine_path = $engineFull
                     engine_sha256 = $engineSha
                     engine_sha256_after = $engShaAfter

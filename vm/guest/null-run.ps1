@@ -4,6 +4,8 @@
 # churn for the ambient set. Outputs in C:\cr\out\<run>\ as for run-app.ps1.
 $Run = '__RUN__'
 $WaitArg = '__WAIT__'
+$OfflineFlag = '__OFFLINE__'
+$Offline = ($OfflineFlag -eq '1')
 . C:\cr\guest\riglib.ps1
 
 # Idle time standing in for the install and the uninstall. 60 s each (the M0 null runs) unless the host set it,
@@ -15,10 +17,11 @@ $Waits = [ordered]@{ install = $w; launch = 0; uninstall = $w }
 if ($Run -cnotmatch '^([a-z0-9][a-z0-9_.-]*-)?null\d+$') { Write-Host "null-run.ps1: the run placeholder was not replaced ('$Run')"; exit 2 }
 $Dir = New-RunDir $Run
 Set-RunLog (Join-Path $Dir 'run.log')
-Log "null-run $Run on $env:COMPUTERNAME as $env:USERDOMAIN\$env:USERNAME (sid $RigUserSid)"
+Log "null-run $Run (offline=$Offline) on $env:COMPUTERNAME as $env:USERDOMAIN\$env:USERNAME (sid $RigUserSid)"
 
 $S = [ordered]@{
-    schema = 'purge.rig.run/1'; id = $null; run = $Run; kind = 'null'; computer = $env:COMPUTERNAME; sid = $RigUserSid; user_sid = $RigUserSid
+    schema = 'purge.rig.run/1'; id = $null; run = $Run; kind = 'null'; network_mode = $(if ($Offline) { 'offline' } else { 'online' })
+    computer = $env:COMPUTERNAME; sid = $RigUserSid; user_sid = $RigUserSid
     started = (NowIso); finished = $null; waits = $Waits
     install = $null; launch = [ordered]@{ done = $false }; uninstall = $null
     defender = [ordered]@{ idle = $null; snap0 = $null; snap2 = $null }
@@ -36,7 +39,7 @@ Phase 'edge-pause' { $S.edge_pause = Suspend-EdgeUpdate } $S
 # 2026-11-18; gate5 fix): MpCmdRun retried until it exits 0, then Defender's state stable and its signatures current
 # (bounded), right before arp0 / lists 0 / snap 0; the versions are recorded at snap 0 and snap 2 (run.json
 # `defender`; truth/m1b.sh: a null run whose versions differ is INVALID). Never blocks the run.
-Phase 'defender-idle' { $S.defender.idle = Wait-DefenderIdle -OutDir $Dir } $S
+Phase 'defender-idle' { $S.defender.idle = Wait-DefenderIdle -OutDir $Dir -Offline:$Offline } $S
 Phase 'arp0' { $e.e0 = @(UninstallEntries) } $S
 Phase 'lists0' { Lists $Run 0 } $S
 Phase 'snap0' { $S.defender.snap0 = Get-DefenderVersions; Snap $Run 0 } $S

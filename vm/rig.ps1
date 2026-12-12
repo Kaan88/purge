@@ -78,6 +78,10 @@ param(
     # the snapshot keeps its own setting, so the next restore brings it back). Works around guest freezes with
     # VMSVGA 3D (DXVK on the host GPU) on the Linux host (RIG.md §9). Default: on when $env:RIG_VM_NO_3D is 1.
     [switch] $No3D = ($env:RIG_VM_NO_3D -eq '1'),
+    # Disconnect the VM's primary network cable (nic1) after each restore of an offline snapshot
+    # (modifyvm --cableconnected1 off; snapshot restore resets the cable from the snapshot's hardware XML)
+    # and tell guest jobs to skip Defender's online signature-update wait loop. Default: on when $env:RIG_VM_OFFLINE is 1.
+    [switch] $Offline = ($env:RIG_VM_OFFLINE -eq '1'),
     # M2 executor runs (RIG.md §11): campaign (default, the M0 / M1a behaviour above) or one M2 mode. The M2 modes
     # restore -Snapshot (default m2-base) and push the rig-exec engine (-Engine, default
     # target\rig-exec\release\purge-engine.exe; the release engine target\release\purge-engine.exe is refused).
@@ -291,10 +295,10 @@ function Wait-VmState([string[]]$States, [int]$TimeoutSec = 120) {
 # run once more (-BootTries, default 2). A second failure saves them again and throws, naming the folder.
 function Restore-Base {
     param([string]$Snapshot = 'rig-base', [int]$AgentTimeoutSec = 300, [string]$ExecutionEngine = $env:RIG_VM_EXECUTION_ENGINE,
-          [switch]$No3D = ($env:RIG_VM_NO_3D -eq '1'), [string]$DiagDir = '', [int]$BootTries = 2)
+          [switch]$No3D = ($env:RIG_VM_NO_3D -eq '1'), [switch]$Offline = ($env:RIG_VM_OFFLINE -eq '1'), [string]$DiagDir = '', [int]$BootTries = 2)
     for ($boot = 1; $boot -le [Math]::Max(1, $BootTries); $boot++) {
         try {
-            Restore-BaseOnce -Snapshot $Snapshot -AgentTimeoutSec $AgentTimeoutSec -ExecutionEngine $ExecutionEngine -No3D:$No3D
+            Restore-BaseOnce -Snapshot $Snapshot -AgentTimeoutSec $AgentTimeoutSec -ExecutionEngine $ExecutionEngine -No3D:$No3D -Offline:$Offline
             return
         } catch {
             $why = $_.Exception.Message
@@ -337,7 +341,7 @@ function Save-BootDiag([string]$Dir = '', [string]$Tag = 'boot') {
 
 # One restore and boot (Restore-Base's body before the retry).
 function Restore-BaseOnce {
-    param([string]$Snapshot = 'rig-base', [int]$AgentTimeoutSec = 300, [string]$ExecutionEngine = '', [switch]$No3D)
+    param([string]$Snapshot = 'rig-base', [int]$AgentTimeoutSec = 300, [string]$ExecutionEngine = '', [switch]$No3D, [switch]$Offline)
     # Once the laptop reserve stopped the run, nothing is powered off or restored: the running guest may still hold the
     # evidence the caller pulls (Restore-Base does not retry this).
     if ($script:RigDiskStop -or $script:RigRamStop) { throw "restore of $Snapshot refused: the run stopped at the laptop resource reserve" }
@@ -380,6 +384,14 @@ function Restore-BaseOnce {
             $r = Invoke-VBox @('modifyvm', $script:VmName, '--accelerate-3d', 'off')
             if ($r.code -ne 0) { throw "modifyvm --accelerate-3d off failed: $($r.out -join ' ')" }
             Write-RigLog '  3D acceleration: off (until the next restore)'
+        }
+    }
+    if ($Offline) {
+        if ($live) { Write-RigLog '  -Offline ignored: a live snapshot (saved state) cannot change its network cable before boot' }
+        else {
+            $r = Invoke-VBox @('modifyvm', $script:VmName, '--cableconnected1', 'off')
+            if ($r.code -ne 0) { throw "modifyvm --cableconnected1 off failed: $($r.out -join ' ')" }
+            Write-RigLog '  network cable (nic1): off (until the next restore)'
         }
     }
     Write-RigLog "  restored ($(if ($live) { 'live snapshot' } else { 'offline snapshot' })); starting headless"
@@ -689,7 +701,9 @@ function Test-RigTrustAnswer([string]$Expected, [string]$Actual) {
 function New-RunJobText {
     param([string]$Id = '', [int]$NullRun = 0, [string]$Run = '', [switch]$Engine, [switch]$Extra, [int]$NullWaitSec = 60, $M1b = $null,
           # __TRUST__: the baseline trust `engine.hello` must report in this run (see Invoke-Campaign -ExpectTrust).
-          [ValidateSet('', 'exact', 'merged', 'local', 'none', 'below-exact')][string]$ExpectTrust = '')
+          [ValidateSet('', 'exact', 'merged', 'local', 'none', 'below-exact')][string]$ExpectTrust = '',
+          [switch]$Offline)
+    $offText = $(if ($Offline) { '1' } else { '0' })
     if ($Id) {
         if ($Id -cnotmatch '^[a-z0-9][a-z0-9_-]*$') { throw "bad app id '$Id' (lowercase letters, digits, _ and -)" }
         if (-not $Run) { $Run = $Id }
@@ -700,14 +714,14 @@ function New-RunJobText {
         # __M1B__ (RIG.md section 12): base64 of the M1b options as UTF-8 JSON (ConvertTo-M1bOpts); empty = none.
         $m1bText = ''
         if ($M1b) { $m1bText = [Convert]::ToBase64String((New-Object System.Text.UTF8Encoding($false)).GetBytes((ConvertTo-Json -InputObject (ConvertTo-M1bOpts $M1b) -Compress))) }
-        return $tpl.Replace('__ID__', $Id).Replace('__RUN__', $Run).Replace('__ENGINE__', $(if ($Engine) { '1' } else { '0' })).Replace('__EXTRA__', $(if ($Extra) { '1' } else { '0' })).Replace('__M1B__', $m1bText).Replace('__TRUST__', $ExpectTrust)
+        return $tpl.Replace('__ID__', $Id).Replace('__RUN__', $Run).Replace('__ENGINE__', $(if ($Engine) { '1' } else { '0' })).Replace('__EXTRA__', $(if ($Extra) { '1' } else { '0' })).Replace('__M1B__', $m1bText).Replace('__TRUST__', $ExpectTrust).Replace('__OFFLINE__', $offText)
     }
     if ($NullRun -lt 1) { throw 'give -Id or -Null n (n >= 1)' }
     if (-not $Run) { $Run = "null$NullRun" }
     if ($Run -cnotmatch '^([a-z0-9][a-z0-9_.-]*-)?null\d+$') { throw "bad null run name '$Run' (null<n> or <prefix>null<n>)" }
     if ($NullWaitSec -lt 0 -or $NullWaitSec -gt 3600) { throw "bad -NullWaitSec $NullWaitSec (0..3600)" }
     $tpl = [IO.File]::ReadAllText((Join-Path $script:RigDir (HostPath 'guest\null-run.ps1')))
-    $tpl.Replace('__RUN__', $Run).Replace('__WAIT__', "$NullWaitSec")
+    $tpl.Replace('__RUN__', $Run).Replace('__WAIT__', "$NullWaitSec").Replace('__OFFLINE__', $offText)
 }
 
 # Pure: the name of null run n. In a prefixed (engine) campaign the null runs carry the prefix too, so the M0
@@ -754,20 +768,21 @@ function Invoke-Run {
         [Parameter(ParameterSetName = 'app')][switch]$ExtraChecks,
         [Parameter(ParameterSetName = 'app')]$M1b = $null,
         [Parameter(ParameterSetName = 'app')][ValidateSet('', 'exact', 'merged', 'local', 'none', 'below-exact')][string]$ExpectTrust = '',
+        [switch]$Offline,
         [int]$TimeoutSec = 0
     )
     if ($PSCmdlet.ParameterSetName -eq 'app') {
         $run = Get-RunName -Id $Id -RunPrefix $RunPrefix -Engine:$Engine
-        $text = New-RunJobText -Id $Id -Run $run -Engine:$Engine -Extra:$ExtraChecks -M1b $M1b -ExpectTrust $ExpectTrust; $to = 5400
+        $text = New-RunJobText -Id $Id -Run $run -Engine:$Engine -Extra:$ExtraChecks -M1b $M1b -ExpectTrust $ExpectTrust -Offline:$Offline; $to = 5400
     } else {
         $run = Get-NullRunName -N $NullRun -RunPrefix $RunPrefix
-        $text = New-RunJobText -NullRun $NullRun -Run $run -NullWaitSec $NullWaitSec; $to = 2400
+        $text = New-RunJobText -NullRun $NullRun -Run $run -NullWaitSec $NullWaitSec -Offline:$Offline; $to = 2400
     }
     if ($TimeoutSec -gt 0) { $to = $TimeoutSec }
     $null = Move-RunToOld -Run $run
     $dst = Join-Path $script:RunsDir $run
     New-Item -ItemType Directory -Force $dst | Out-Null
-    Write-RigLog "run $run (timeout $to s$(if ($Engine) { ', engine mode' })$(if ($ExtraChecks) { ', extra checks' }))"
+    Write-RigLog "run $run (timeout $to s$(if ($Engine) { ', engine mode' })$(if ($ExtraChecks) { ', extra checks' })$(if ($Offline) { ', offline' }))"
     $j = Invoke-GuestJob -Text $text -Name $run -TimeoutSec $to -LogCopy (Join-Path $dst 'job.log')
     Write-RigLog "  job $($j.name) done=$($j.done) after $($j.seconds) s"
     $pulled = Pull-Run -Run $run
@@ -903,6 +918,7 @@ function Invoke-Campaign {
           [string]$RunPrefix = '', [string]$Engine = '', [int]$NullWaitSec = 60,
           [ValidateSet('first', 'spread')][string]$NullOrder = 'first', [switch]$ExtraChecks, [switch]$NoBaselines,
           [string]$ExecutionEngine = $env:RIG_VM_EXECUTION_ENGINE, [switch]$No3D = ($env:RIG_VM_NO_3D -eq '1'),
+          [switch]$Offline = ($env:RIG_VM_OFFLINE -eq '1'),
           # M1b options of the app runs (ConvertTo-M1bOpts; RIG.md section 12), $null for none.
           $M1b = $null,
           [ValidateSet('', 'exact', 'merged', 'local', 'none', 'below-exact')][string]$ExpectTrust = '',
@@ -929,21 +945,21 @@ function Invoke-Campaign {
     $script:RigLogFile = Join-Path $script:RunsDir "campaign-$stamp.log"
     $summaryFile = Join-Path $script:RunsDir "campaign-$stamp.json"
     $results = New-Object System.Collections.ArrayList
-    Write-RigLog "campaign ${stamp}: $(($plan | ForEach-Object { $_.run }) -join ', ') from snapshot $Snapshot on $script:VmName$(if ($useEngine) { "; engine $Engine" })$(if ($ExtraChecks) { '; extra checks' })$(if ($NoBaselines) { '; NO baselines' })$(if ($HideExact) { "; exact baseline $(Get-RigExactBaseline) hidden" })$(if ($DataRoot) { '; data root + local baseline cache' })$(if ($ExpectTrust) { "; expect trust $ExpectTrust" })$(if ($ExecutionEngine) { "; execution engine $ExecutionEngine" })$(if ($No3D) { '; 3D off' })"
+    Write-RigLog "campaign ${stamp}: $(($plan | ForEach-Object { $_.run }) -join ', ') from snapshot $Snapshot on $script:VmName$(if ($useEngine) { "; engine $Engine" })$(if ($ExtraChecks) { '; extra checks' })$(if ($NoBaselines) { '; NO baselines' })$(if ($HideExact) { "; exact baseline $(Get-RigExactBaseline) hidden" })$(if ($DataRoot) { '; data root + local baseline cache' })$(if ($ExpectTrust) { "; expect trust $ExpectTrust" })$(if ($ExecutionEngine) { "; execution engine $ExecutionEngine" })$(if ($No3D) { '; 3D off' })$(if ($Offline) { '; offline' })"
     try {
         $null = Get-PwFile
         foreach ($p in $plan) {
             $t = Get-Date
-            $rec = [ordered]@{ run = $p.run; id = $p.id; engine = ($useEngine -and [bool]$p.id); ok = $false; error = $null; start = $t.ToString('o'); end = $null; seconds = $null; pulled = 0; started = $null; failed_phases = @() }
+            $rec = [ordered]@{ run = $p.run; id = $p.id; engine = ($useEngine -and [bool]$p.id); network_mode = $(if ($Offline) { 'offline' } else { 'online' }); ok = $false; error = $null; start = $t.ToString('o'); end = $null; seconds = $null; pulled = 0; started = $null; failed_phases = @() }
             try {
                 # Before anything else, so neither Invoke-Run nor the catch's Pull-Run sees an older run's files.
                 $null = Move-RunToOld -Run $p.run
-                if (-not $NoRestore) { Restore-Base -Snapshot $Snapshot -ExecutionEngine $ExecutionEngine -No3D:$No3D } else { Wait-Agent -TimeoutSec 120 }
+                if (-not $NoRestore) { Restore-Base -Snapshot $Snapshot -ExecutionEngine $ExecutionEngine -No3D:$No3D -Offline:$Offline } else { Wait-Agent -TimeoutSec 120 }
                 $inst = @(); if ($p.id) { $inst = @(Get-CachedRunFiles -Id $p.id) }
                 Push-Tools -Engine $Engine -NoBaselines:$NoBaselines -Installers $inst -HideExact:$HideExact -ViewFile:$DataRoot
                 if ($DataRoot) { $null = Initialize-RigDataRoot -ExpectTrust $(if ($p.id) { $ExpectTrust } else { '' }) }
-                if ($p.id) { $res = Invoke-Run -Id $p.id -RunPrefix $RunPrefix -Engine:$useEngine -ExtraChecks:$ExtraChecks -M1b $M1b -ExpectTrust $ExpectTrust }
-                else { $res = Invoke-Run -NullRun $p.null -RunPrefix $RunPrefix -NullWaitSec $NullWaitSec }
+                if ($p.id) { $res = Invoke-Run -Id $p.id -RunPrefix $RunPrefix -Engine:$useEngine -ExtraChecks:$ExtraChecks -M1b $M1b -ExpectTrust $ExpectTrust -Offline:$Offline }
+                else { $res = Invoke-Run -NullRun $p.null -RunPrefix $RunPrefix -NullWaitSec $NullWaitSec -Offline:$Offline }
                 $rec.pulled = @($res.pulled).Count
                 $chk = Test-RunResult -Run $p.run -NotBefore $t
                 $rec.started = $chk.started; $rec.failed_phases = @($chk.failed_phases)
@@ -1928,6 +1944,6 @@ if ($MyInvocation.InvocationName -ne '.' -and $Mode -ne 'campaign') {
                           -Apps $M2Apps -BatchSize $M2BatchSize -Null:$M2Null -AppBands $M2AppBands -ExecutionEngine $ExecutionEngine -No3D:$No3D
 } elseif ($MyInvocation.InvocationName -ne '.' -and ($Ids.Count -gt 0 -or $Nulls -gt 0)) {
     Invoke-Campaign -Ids $Ids -Nulls $Nulls -Snapshot $Snapshot -RunPrefix $RunPrefix -Engine $Engine -NullWaitSec $NullWaitSec -NullOrder $NullOrder `
-                    -ExtraChecks:$ExtraChecks -NoBaselines:$NoBaselines -ExecutionEngine $ExecutionEngine -No3D:$No3D `
+                    -ExtraChecks:$ExtraChecks -NoBaselines:$NoBaselines -ExecutionEngine $ExecutionEngine -No3D:$No3D -Offline:$Offline `
                     -HideExact:$BlHideExact -DataRoot:$BlHideExact -ExpectTrust $BlExpectTrust
 }

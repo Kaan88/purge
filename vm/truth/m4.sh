@@ -190,6 +190,7 @@ def runsum(run_dir, run_name, out_path):
                 'failed_phases': [p.get('name') for p in phases if isinstance(p, dict) and not p.get('ok')],
                 'defender': d.get('defender'),
                 'edge_pause_held': (d.get('edge_pause') or {}).get('held'),
+                'network_mode': d.get('network_mode'),
             }
         except Exception as e:
             rec['run_json_error'] = str(e)
@@ -276,6 +277,14 @@ def evaluate(evid_dir, out_json, mode, expected_clean_apps, expected_dirty_apps,
     run_problems = []
     missing_runs = []
     seen_app_hashes = {}
+    network_modes = {'offline': [], 'online': [], 'unrecorded': []}
+
+    def record_network_mode(rn, rs, ri):
+        nm = (ri.get('network_mode') or ((rs.get('build') or {}).get('network_mode')) or '').strip().lower()
+        if nm in ('offline', 'online'):
+            network_modes[nm].append(rn)
+        else:
+            network_modes['unrecorded'].append(rn)
 
     def check_null_set(prefix, label):
         valid = 0
@@ -285,6 +294,7 @@ def evaluate(evid_dir, out_json, mode, expected_clean_apps, expected_dirty_apps,
             if not rs or not rs.get('run_json'):
                 continue
             ri = rs['run_json']
+            record_network_mode(rn, rs, ri)
             if not ri.get('finished') or ri.get('failed_phases'):
                 run_problems.append(f'{rn}: unfinished or failed phases {ri.get("failed_phases")}')
                 continue
@@ -312,6 +322,7 @@ def evaluate(evid_dir, out_json, mode, expected_clean_apps, expected_dirty_apps,
                 missing_runs.append(rn)
                 continue
             ri = rs['run_json']
+            record_network_mode(rn, rs, ri)
             if not ri.get('finished'):
                 run_problems.append(f'{rn}: unfinished')
                 continue
@@ -678,6 +689,7 @@ def evaluate(evid_dir, out_json, mode, expected_clean_apps, expected_dirty_apps,
         'config': config,
         'config_vars': config_vars.split(),
         'missing_runs': missing_runs,
+        'network_modes': network_modes,
         'recall_visible_macro': macro_vis,
         'recall_safe_capped': macro_safe_capped,
         'recall_safe_uncapped': macro_safe_uncapped,
@@ -693,6 +705,7 @@ def evaluate(evid_dir, out_json, mode, expected_clean_apps, expected_dirty_apps,
         '# M4 C1 corpus score',
         '',
         f"- **Result**: {'PASS' if passed else 'FAIL'} (gate={is_gate}, mode={mode}, config={config})",
+        f"- **network_modes**: offline={len(network_modes['offline'])}, online={len(network_modes['online'])}, unrecorded={len(network_modes['unrecorded'])}",
         f"- **recall_visible (macro)**: {f'{macro_vis*100:.1f}%' if macro_vis is not None else '-'}",
         f"- **recall_safe (capped)**: {f'{macro_safe_capped*100:.1f}%' if macro_safe_capped is not None else '-'}",
         f"- **recall_safe (uncapped sidecar)**: {f'{macro_safe_uncapped*100:.1f}%' if macro_safe_uncapped is not None else '-'}",
@@ -1115,6 +1128,35 @@ assert it['action'] == 'Quarantine' and it['uncapped_band'] == 'Safe' and it['un
     ok_ plan_actions_copies_uncapped_sidecar
   else
     no_ plan_actions_copies_uncapped_sidecar
+  fi
+
+  # 6. Mixed night-1 (no network_mode) + night-2 (offline) fixture passes and reports network_modes
+  rm -rf "$tmp/nm"; cp -r "$tmp/fx" "$tmp/nm"
+  "$PY" -I - "$tmp/nm" "$DEF_CLEAN" <<'EOF'
+import json, os, sys
+base, pref = sys.argv[1], sys.argv[2]
+for name in (f'{pref}-chrome.json', f'{pref}-null3.json'):
+    p = os.path.join(base, 'runs', name)
+    d = json.load(open(p, encoding='utf-8'))
+    d['run_json']['network_mode'] = 'offline'
+    if d.get('build') is not None:
+        d['build']['network_mode'] = 'offline'
+    json.dump(d, open(p, 'w', encoding='utf-8'))
+EOF
+  py_m4 evaluate "$tmp/nm" "$tmp/nm.json" gate "$DEF_APPS" "$DEF_DIRTY_APPS" "$DEF_CLEAN" "$DEF_DIRTY" default "" "" >"$tmp/nm.out" 2>&1; rc=$?
+  if [ $rc -eq 0 ] && "$PY" -I -c "
+import json, sys
+d = json.load(open(sys.argv[1], encoding='utf-8'))
+md = open(sys.argv[2], encoding='utf-8').read()
+nm = d['network_modes']
+assert d['pass'] and d['gate']
+assert set(nm['offline']) == {f'{sys.argv[3]}-chrome', f'{sys.argv[3]}-null3'}, nm
+assert len(nm['online']) == 0 and len(nm['unrecorded']) > 0, nm
+assert 'network_modes**: offline=2,' in md, md
+" "$tmp/nm.json" "$tmp/nm.md" "$DEF_CLEAN"; then
+    ok_ mixed_night1_unrecorded_and_night2_offline_reported
+  else
+    no_ mixed_night1_unrecorded_and_night2_offline_reported "exit $rc: $(cat "$tmp/nm.out")"
   fi
 
   rm -rf "$tmp"

@@ -393,6 +393,81 @@ foreach ($f in $targets) {
             $c1Text.Contains("if (`$driftDetected)")
         )
 
+        # Offline-by-default network mode, opt-out (-Online / -Offline:$false), threading, recorded mode, and Night-1 resume compatibility
+        $nmDef = Resolve-C1NetworkMode
+        $nmOn1 = Resolve-C1NetworkMode -Offline $true -Online $true
+        $nmOn2 = Resolve-C1NetworkMode -Offline $false -Online $false
+        $nmOff = Resolve-C1NetworkMode -Offline $true -Online $false -ExplicitOffline $true
+        Check 'C1 network mode defaults to offline and honors -Online and -Offline:$false opt-outs' (
+            $nmDef.offline -eq $true -and $nmDef.mode -ceq 'offline' -and
+            $nmOn1.offline -eq $false -and $nmOn1.mode -ceq 'online' -and
+            $nmOn2.offline -eq $false -and $nmOn2.mode -ceq 'online' -and
+            $nmOff.offline -eq $true -and $nmOff.mode -ceq 'offline'
+        )
+        Expect-Throw 'Resolve-C1NetworkMode rejects explicit -Offline combined with -Online' {
+            Resolve-C1NetworkMode -Offline $true -Online $true -ExplicitOffline $true
+        }
+        Check 'rig-c1-campaign.ps1 threads -Offline:$c1Offline into Restore-Base and Invoke-Run and records network_mode' (
+            $c1Text.Contains('[switch] $Offline = $true') -and
+            $c1Text.Contains('[switch] $Online') -and
+            $c1Text.Contains('Restore-Base -Snapshot $c1SnapArg -No3D:$c1No3D -Offline:$c1Offline') -and
+            $c1Text.Contains('Invoke-Run -Id $p.id -RunPrefix $c1PrefixArg -Engine -Offline:$c1Offline') -and
+            $c1Text.Contains('Invoke-Run -NullRun $p.null -RunPrefix $c1PrefixArg -NullWaitSec $c1NullWaitArg -Offline:$c1Offline') -and
+            $c1Text.Contains('network_mode = $c1NetworkMode')
+        )
+
+        # Night-1-style run (no network_mode in run.json or m4-build.json) + Night-2 offline run (stale base Defender 1.463.242.0 unchanged snap0==snap2)
+        $n1Dir = Join-Path $runsDir 'm4r0-n1-legacy'
+        New-Item -ItemType Directory -Force -Path $n1Dir | Out-Null
+        $n1Rj = [ordered]@{
+            run = 'm4r0-n1-legacy'
+            finished = '2026-12-12T19:03:21Z'
+            phases = @(@('snap0', 'snap1', 'snap2', 'entries', 'engine-scan') | ForEach-Object { [ordered]@{ name = $_; ok = $true } })
+            edge_pause = [ordered]@{ held = $true }
+            defender = [ordered]@{
+                snap0 = [ordered]@{ av_signature = '1.465.62.0'; engine = '1.1.26110.6'; platform = '4.18.26100.4' }
+                snap2 = [ordered]@{ av_signature = '1.465.62.0'; engine = '1.1.26110.6'; platform = '4.18.26100.4' }
+            }
+        }
+        [IO.File]::WriteAllText((Join-Path $n1Dir 'run.json'), ($n1Rj | ConvertTo-Json -Depth 6))
+        foreach ($ph in '0', '1', '2') { [IO.File]::WriteAllText((Join-Path $n1Dir "snap-m4r0-n1-legacy-$ph.tsv.gz"), 'x') }
+        [IO.File]::WriteAllText((Join-Path $n1Dir 'plan-purge.json'), '{}')
+        [IO.File]::WriteAllText((Join-Path $n1Dir 'plan-purge.scan.json'), '{}')
+        [IO.File]::WriteAllText((Join-Path $n1Dir 'm4-build.json'), (@{ schema = 'purge.rig.m4-build/1'; engine_sha256 = $engSha } | ConvertTo-Json))
+
+        $n2Dir = Join-Path $runsDir 'm4r0-n2-offline'
+        New-Item -ItemType Directory -Force -Path $n2Dir | Out-Null
+        $n2Rj = [ordered]@{
+            run = 'm4r0-n2-offline'
+            network_mode = 'offline'
+            finished = '2026-12-12T22:10:00Z'
+            phases = @(@('snap0', 'snap1', 'snap2', 'entries', 'engine-scan') | ForEach-Object { [ordered]@{ name = $_; ok = $true } })
+            edge_pause = [ordered]@{ held = $true }
+            defender = [ordered]@{
+                idle = [ordered]@{ offline = $true; stable = $true; current = $false; bounded = $false; attempts = @() }
+                snap0 = [ordered]@{ av_signature = '1.463.242.0'; engine = '1.1.26100.4'; platform = '4.18.26100.4' }
+                snap2 = [ordered]@{ av_signature = '1.463.242.0'; engine = '1.1.26100.4'; platform = '4.18.26100.4' }
+            }
+        }
+        [IO.File]::WriteAllText((Join-Path $n2Dir 'run.json'), ($n2Rj | ConvertTo-Json -Depth 6))
+        foreach ($ph in '0', '1', '2') { [IO.File]::WriteAllText((Join-Path $n2Dir "snap-m4r0-n2-offline-$ph.tsv.gz"), 'x') }
+        [IO.File]::WriteAllText((Join-Path $n2Dir 'plan-purge.json'), '{}')
+        [IO.File]::WriteAllText((Join-Path $n2Dir 'plan-purge.scan.json'), '{}')
+        [IO.File]::WriteAllText((Join-Path $n2Dir 'm4-build.json'), (@{ schema = 'purge.rig.m4-build/1'; network_mode = 'offline'; engine_sha256 = $engSha } | ConvertTo-Json))
+
+        $chkN1 = Test-C1RunComplete -RunsDir $runsDir -RunName 'm4r0-n1-legacy' -IsNull $false -ExpectedEngineSha $engSha
+        $chkN2 = Test-C1RunComplete -RunsDir $runsDir -RunName 'm4r0-n2-offline' -IsNull $false -ExpectedEngineSha $engSha
+        $mixPlan = @(
+            [pscustomobject]@{ run = 'm4r0-n1-legacy'; null = 0; id = 'firefox' },
+            [pscustomobject]@{ run = 'm4r0-n2-offline'; null = 0; id = 'chrome' },
+            [pscustomobject]@{ run = 'm4r0-git'; null = 0; id = 'git' }
+        )
+        $mixSel = Select-C1BatchPlan -Plan $mixPlan -RunsDir $runsDir -ExpectedEngineSha $engSha
+        Check 'Resume accepts Night-1 run without network_mode and Night-2 offline run with stale unchanged Defender' (
+            $chkN1.complete -and $chkN2.complete -and
+            $mixSel.skipped.Count -eq 2 -and $mixSel.batch.Count -eq 1 -and $mixSel.batch[0].run -ceq 'm4r0-git'
+        ) "n1=$($chkN1.reason) n2=$($chkN2.reason) skipped=$($mixSel.skipped.Count) batch=$($mixSel.batch.Count)"
+
         # Sync-C1InstallerCache preserves existing M0/M1b entries and verifies SHA-256
         $dummyFile = Join-Path $cacheDir 'dummy.exe'
         [IO.File]::WriteAllText($dummyFile, 'synthetic-installer-bytes')

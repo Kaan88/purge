@@ -28,6 +28,8 @@ $M1bFlag = '__M1B__'
 # below-exact); empty or unreplaced = decided here (riglib Get-RigExpectedTrust: exact when the engine has the
 # shipped baseline of this Windows, else nothing is expected).
 $TrustFlag = '__TRUST__'
+# Host-disconnected VM network (rig.ps1 -Offline): '1' = offline (skip Wait-DefenderIdle update loop), '0' or unreplaced = online.
+$OfflineFlag = '__OFFLINE__'
 # Checked before anything is loaded or created. Case-sensitive, and the placeholders are built by
 # concatenation so the host's .Replace('__ID__', ...) cannot rewrite them.
 if ($Id -cnotmatch '^[a-z0-9][a-z0-9_-]*$' -or $Id -eq ('__' + 'ID__')) {
@@ -45,6 +47,8 @@ if ($TrustFlag -cnotmatch '^(|exact|merged|local|none|below-exact)$') {
 $Engine = ($EngineFlag -eq '1')
 # Unreplaced (an older host) = no extra checks; they need engine mode.
 $Extra = ($Engine -and $ExtraFlag -eq '1')
+# Unreplaced (an older host) or '0' = online.
+$Offline = ($OfflineFlag -eq '1')
 $M1b = $null
 if ($M1bFlag -and $M1bFlag -ne ('__' + 'M1B__')) {
     try { $M1b = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($M1bFlag)) | ConvertFrom-Json }
@@ -62,10 +66,11 @@ $EngineMaxSec = 20 * 60
 
 $Dir = New-RunDir $Run
 Set-RunLog (Join-Path $Dir 'run.log')
-Log "run-app $Id (run $Run, engine=$Engine, extra=$Extra) on $env:COMPUTERNAME as $env:USERDOMAIN\$env:USERNAME (sid $RigUserSid), 64-bit=$([Environment]::Is64BitProcess)"
+Log "run-app $Id (run $Run, engine=$Engine, extra=$Extra, offline=$Offline) on $env:COMPUTERNAME as $env:USERDOMAIN\$env:USERNAME (sid $RigUserSid), 64-bit=$([Environment]::Is64BitProcess)"
 
 $S = [ordered]@{
-    schema = 'purge.rig.run/1'; rig_version = 2; id = $Id; run = $Run; kind = 'app'; tech = $null; url = $null; installer = $null
+    schema = 'purge.rig.run/1'; rig_version = 2; id = $Id; run = $Run; kind = 'app'; network_mode = $(if ($Offline) { 'offline' } else { 'online' })
+    tech = $null; url = $null; installer = $null
     installer_sha256 = $null; installer_sig = $null; computer = $env:COMPUTERNAME; sid = $RigUserSid; user_sid = $RigUserSid
     os = $null; started = (NowIso); finished = $null
     extra_snap_roots = @()
@@ -465,7 +470,7 @@ if ($PlantPre) { Phase 'plant-pre' { Invoke-Plant 'plant-pre' $PlantPre } $S; Sa
 # attempt recorded, Defender's logs copied into the run directory), right before arp0 / lists 0 / snap 0; the versions are
 # recorded at snap 0 and snap 2 (run.json `defender`; truth/m1b.sh: a run whose versions differ is INVALID). Never
 # blocks a run.
-Phase 'defender-idle' { $S.defender.idle = Wait-DefenderIdle -OutDir $Dir } $S
+Phase 'defender-idle' { $S.defender.idle = Wait-DefenderIdle -OutDir $Dir -Offline:$Offline } $S
 Phase 'arp0' { $e.e0 = @(UninstallEntries); Log "ARP entries before: $($e.e0.Count)" } $S
 Phase 'lists0' { Lists $Run 0 } $S
 Phase 'snap0' { $S.defender.snap0 = Get-DefenderVersions; Snap $Run 0 } $S
