@@ -135,49 +135,84 @@ impl StoredList {
     }
 }
 
-fn normalized_upgrade_code(code: Option<&str>) -> Option<String> {
+const NIL_GUID: &str = "{00000000-0000-0000-0000-000000000000}";
+
+/// Returns the trimmed, upper-case `{GUID}` when `code` is a valid non-nil braced GUID.
+fn valid_upgrade_guid(code: Option<&str>) -> Option<String> {
+    let s = code?.trim();
+    let bytes = s.as_bytes();
+    if bytes.len() != 38 || bytes[0] != b'{' || bytes[37] != b'}' {
+        return None;
+    }
+    let hex_ranges = [(1..9), (10..14), (15..19), (20..24), (25..37)];
+    let dash_pos = [9, 14, 19, 24];
+    if !dash_pos.iter().all(|&i| bytes[i] == b'-') {
+        return None;
+    }
+    if !hex_ranges
+        .iter()
+        .all(|r| bytes[r.clone()].iter().all(u8::is_ascii_hexdigit))
+    {
+        return None;
+    }
+    let upper = s.to_ascii_uppercase();
+    (upper != NIL_GUID).then_some(upper)
+}
+
+fn normalized_raw_upgrade_code(code: Option<&str>) -> Option<String> {
     let trimmed = code?.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_ascii_uppercase())
 }
 
-fn publishers_compatible(a: Option<&str>, b: Option<&str>) -> bool {
-    let norm = |p: Option<&str>| {
-        p.map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_lowercase)
-    };
-    match (norm(a), norm(b)) {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
+fn normalized_publisher(publisher: Option<&str>) -> Option<String> {
+    let trimmed = publisher?.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_lowercase())
+}
+
+fn same_scope(a: &ProgramId, b: &ProgramId) -> bool {
+    if a.view() != b.view() {
+        return false;
+    }
+    match (a.hive_sid(), b.hive_sid()) {
+        (None, None) => true,
+        (Some(sa), Some(sb)) => sa.eq_ignore_ascii_case(sb),
+        _ => false,
     }
 }
 
-fn is_version_token(raw: &str) -> bool {
+/// If `raw` is a 3+ part version token (e.g. `10.0.404`, `14.51.36247`, `21.0.13+9`, `v2.4.0`),
+/// returns its major number (e.g. `"10"`, `"14"`, `"21"`, `"2"`) so side-by-side major lines
+/// (like `.NET 8.0.x` vs `10.0.x`) never collide, while 2-part tokens (like `Python 3.12` vs
+/// `3.13` or `USB 3.0` vs `2.0`) are left intact.
+fn version_token_major(raw: &str) -> Option<&str> {
     let s = raw.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':'));
     let s = match s.as_bytes() {
         [b'v' | b'V', next, ..] if next.is_ascii_digit() => &s[1..],
         _ => s,
     };
     let mut parts = s.split('.');
-    let Some(first) = parts.next() else {
-        return false;
-    };
-    let Some(second) = parts.next() else {
-        return false;
-    };
+    let first = parts.next()?;
+    let second = parts.next()?;
+    let third = parts.next()?;
     if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+        return None;
     }
     let valid_tail = |part: &str| {
         !part.is_empty()
             && part
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+'))
     };
     if !second.as_bytes().first().is_some_and(u8::is_ascii_digit) || !valid_tail(second) {
-        return false;
+        return None;
     }
-    parts.all(valid_tail)
+    if !valid_tail(third) {
+        return None;
+    }
+    if !parts.all(valid_tail) {
+        return None;
+    }
+    Some(first)
 }
 
 fn is_separator_token(raw: &str) -> bool {
@@ -187,10 +222,43 @@ fn is_separator_token(raw: &str) -> bool {
 fn normalized_display_name(name: &str) -> Option<String> {
     let tokens: Vec<String> = name
         .split_whitespace()
-        .filter(|tok| !is_version_token(tok) && !is_separator_token(tok))
-        .map(str::to_lowercase)
+        .filter(|tok| !is_separator_token(tok))
+        .map(|tok| {
+            if let Some(major) = version_token_major(tok) {
+                major.to_owned()
+            } else {
+                tok.to_lowercase()
+            }
+        })
         .collect();
     (!tokens.is_empty()).then(|| tokens.join(" "))
+}
+
+struct PreparedCandidate<'a> {
+    program: &'a StoredProgram,
+    upgrade_guid: Option<String>,
+    raw_upgrade_code: Option<String>,
+    publisher: Option<String>,
+    normalized_name: Option<String>,
+}
+
+impl<'a> PreparedCandidate<'a> {
+    fn new(program: &'a StoredProgram) -> Self {
+        Self {
+            program,
+            upgrade_guid: valid_upgrade_guid(program.upgrade_code.as_deref()),
+            raw_upgrade_code: normalized_raw_upgrade_code(program.upgrade_code.as_deref()),
+            publisher: normalized_publisher(program.publisher.as_deref()),
+            normalized_name: normalized_display_name(&program.name),
+        }
+    }
+
+    fn has_conflicting_upgrade_code(&self, other: &Self) -> bool {
+        matches!(
+            (&self.raw_upgrade_code, &other.raw_upgrade_code),
+            (Some(a), Some(b)) if a != b
+        )
+    }
 }
 
 /// `inventory.changes` of `current` against `stored`, and the handled ids still worth keeping: those
@@ -200,9 +268,13 @@ fn normalized_display_name(name: &str) -> Option<String> {
 ///
 /// A stored entry that disappeared while a matching successor appeared in the same comparison is an
 /// in-place update (for example a Visual Studio or MSI upgrade with a new ProductCode), not a
-/// removal outside Purge, and is omitted from `disappeared`. Matching is one-to-one, first by
-/// MSI/Burn `upgrade_code`, then by compatible publisher and display name with version tokens
-/// removed.
+/// removal outside Purge, and is omitted from `disappeared`. Matching is deterministic and
+/// one-to-one within the same hive/view scope:
+/// 1. Same valid non-nil MSI/Burn `upgrade_code` GUID.
+/// 2. Exact publisher match + same normalized display name (keeping major versions) with no
+///    conflicting upgrade codes.
+/// 3. Missing-publisher fallback (for legacy stored lists without `publisher`) + same normalized
+///    display name with no conflicting upgrade codes.
 fn compare(
     stored: Option<&StoredList>,
     current: &[StoredProgram],
@@ -217,49 +289,96 @@ fn compare(
         );
     };
     let present = |id: &ProgramId| current.iter().any(|c| &c.program_id == id);
-    let gone_candidates: Vec<&StoredProgram> = list
+    let mut gone_candidates: Vec<PreparedCandidate<'_>> = list
         .programs
         .iter()
         .filter(|p| !present(&p.program_id) && !list.handled.contains(&p.program_id))
+        .map(PreparedCandidate::new)
         .collect();
-    let appeared_entries: Vec<&StoredProgram> = current
+    let appeared_raw: Vec<&StoredProgram> = current
         .iter()
         .filter(|p| !list.programs.iter().any(|s| s.program_id == p.program_id))
         .collect();
+    let mut appeared_candidates: Vec<PreparedCandidate<'_>> = appeared_raw
+        .iter()
+        .copied()
+        .map(PreparedCandidate::new)
+        .collect();
+
+    // Sort deterministically by program_id so registry enumeration order cannot change pairing.
+    gone_candidates.sort_by(|a, b| a.program.program_id.cmp(&b.program.program_id));
+    appeared_candidates.sort_by(|a, b| a.program.program_id.cmp(&b.program.program_id));
 
     let mut matched_gone = vec![false; gone_candidates.len()];
-    let mut matched_appeared = vec![false; appeared_entries.len()];
+    let mut matched_appeared = vec![false; appeared_candidates.len()];
 
-    // Pass 1: same MSI/Burn UpgradeCode.
+    // Pass 1: same valid non-nil MSI/Burn UpgradeCode within the same scope.
     for (gi, gone) in gone_candidates.iter().enumerate() {
-        let Some(gone_code) = normalized_upgrade_code(gone.upgrade_code.as_deref()) else {
+        let Some(gone_code) = gone.upgrade_guid.as_deref() else {
             continue;
         };
-        if let Some(ai) = appeared_entries.iter().enumerate().find_map(|(ai, app)| {
-            (!matched_appeared[ai]
-                && normalized_upgrade_code(app.upgrade_code.as_deref()).as_deref()
-                    == Some(gone_code.as_str()))
-            .then_some(ai)
-        }) {
+        if let Some(ai) = appeared_candidates
+            .iter()
+            .enumerate()
+            .find_map(|(ai, app)| {
+                (!matched_appeared[ai]
+                    && same_scope(&gone.program.program_id, &app.program.program_id)
+                    && app.upgrade_guid.as_deref() == Some(gone_code))
+                .then_some(ai)
+            })
+        {
             matched_gone[gi] = true;
             matched_appeared[ai] = true;
         }
     }
 
-    // Pass 2: compatible publisher and same display name once version-like tokens are removed.
+    // Pass 2a: exact publisher match + same normalized display name (no conflicting upgrade codes).
     for (gi, gone) in gone_candidates.iter().enumerate() {
         if matched_gone[gi] {
             continue;
         }
-        let Some(gone_name) = normalized_display_name(&gone.name) else {
+        let (Some(gone_pub), Some(gone_name)) =
+            (gone.publisher.as_deref(), gone.normalized_name.as_deref())
+        else {
             continue;
         };
-        if let Some(ai) = appeared_entries.iter().enumerate().find_map(|(ai, app)| {
-            (!matched_appeared[ai]
-                && publishers_compatible(gone.publisher.as_deref(), app.publisher.as_deref())
-                && normalized_display_name(&app.name).as_deref() == Some(gone_name.as_str()))
-            .then_some(ai)
-        }) {
+        if let Some(ai) = appeared_candidates
+            .iter()
+            .enumerate()
+            .find_map(|(ai, app)| {
+                (!matched_appeared[ai]
+                    && same_scope(&gone.program.program_id, &app.program.program_id)
+                    && !gone.has_conflicting_upgrade_code(app)
+                    && app.publisher.as_deref() == Some(gone_pub)
+                    && app.normalized_name.as_deref() == Some(gone_name))
+                .then_some(ai)
+            })
+        {
+            matched_gone[gi] = true;
+            matched_appeared[ai] = true;
+        }
+    }
+
+    // Pass 2b: missing-publisher fallback (legacy stored lists without publisher).
+    for (gi, gone) in gone_candidates.iter().enumerate() {
+        if matched_gone[gi] {
+            continue;
+        }
+        let Some(gone_name) = gone.normalized_name.as_deref() else {
+            continue;
+        };
+        if let Some(ai) = appeared_candidates
+            .iter()
+            .enumerate()
+            .find_map(|(ai, app)| {
+                (!matched_appeared[ai]
+                    && same_scope(&gone.program.program_id, &app.program.program_id)
+                    && !gone.has_conflicting_upgrade_code(app)
+                    && (gone.publisher.is_none() || app.publisher.is_none())
+                    && app.normalized_name.as_deref() == Some(gone_name))
+                .then_some(ai)
+            })
+        {
             matched_gone[gi] = true;
             matched_appeared[ai] = true;
         }
@@ -269,9 +388,9 @@ fn compare(
         .into_iter()
         .enumerate()
         .filter(|(gi, _)| !matched_gone[*gi])
-        .map(|(_, p)| p.as_ref())
+        .map(|(_, c)| c.program.as_ref())
         .collect();
-    let appeared = appeared_entries
+    let appeared = appeared_raw
         .into_iter()
         .map(StoredProgram::as_ref)
         .collect();
@@ -1483,8 +1602,8 @@ mod tests {
                 None,
             ),
             // One-to-one: two old copies, only one successor
-            full_program("old-dup-1", "Foo 1.0", Some("FooCo"), None),
-            full_program("old-dup-2", "Foo 1.1", Some("FooCo"), None),
+            full_program("old-dup-1", "Foo 1.0.0", Some("FooCo"), None),
+            full_program("old-dup-2", "Foo 1.0.1", Some("FooCo"), None),
         ];
         let new = vec![
             full_program("new-a", "Tool 2.0", Some("OtherCo"), None),
@@ -1500,7 +1619,7 @@ mod tests {
                 pub_ms,
                 None,
             ),
-            full_program("new-dup", "Foo 2.0", Some("FooCo"), None),
+            full_program("new-dup", "Foo 1.0.2", Some("FooCo"), None),
         ];
         let list = stored_entries(old, &[]);
         let (changes, _) = compare(Some(&list), &new);
@@ -1508,9 +1627,9 @@ mod tests {
             gone(&changes),
             [
                 id("old-a").to_string(),
-                id("old-x64").to_string(),
                 id("old-debug").to_string(),
                 id("old-dup-2").to_string(),
+                id("old-x64").to_string(),
             ]
         );
     }
@@ -1548,5 +1667,144 @@ mod tests {
         let json = serde_json::to_string(&list).unwrap();
         let back: StoredList = serde_json::from_str(&json).unwrap();
         assert_eq!(back, list);
+    }
+
+    #[test]
+    fn dotnet_8_to_10_side_by_side_is_not_paired() {
+        let pub_ms = Some("Microsoft Corporation");
+        let old = vec![full_program(
+            "dotnet-8",
+            "Microsoft .NET Runtime - 8.0.15 (x64)",
+            pub_ms,
+            None,
+        )];
+        let new = vec![full_program(
+            "dotnet-10",
+            "Microsoft .NET Runtime - 10.0.1 (x64)",
+            pub_ms,
+            None,
+        )];
+        let list = stored_entries(old, &[]);
+        let (changes, _) = compare(Some(&list), &new);
+        assert_eq!(gone(&changes), [id("dotnet-8").to_string()]);
+    }
+
+    #[test]
+    fn python_3_12_to_3_13_is_not_paired_by_name_or_with_distinct_codes() {
+        let pub_py = Some("Python Software Foundation");
+        // By name alone (2-part version line)
+        let old_name = vec![full_program("py-312", "Python 3.12 (64-bit)", pub_py, None)];
+        let new_name = vec![full_program("py-313", "Python 3.13 (64-bit)", pub_py, None)];
+        let list = stored_entries(old_name, &[]);
+        let (changes, _) = compare(Some(&list), &new_name);
+        assert_eq!(gone(&changes), [id("py-312").to_string()]);
+
+        // With distinct upgrade codes (even with 3-part versions)
+        let old_code = vec![full_program(
+            "py-312-1",
+            "Python 3.12.1 (64-bit)",
+            pub_py,
+            Some("{11111111-1111-1111-1111-111111111111}"),
+        )];
+        let new_code = vec![full_program(
+            "py-313-0",
+            "Python 3.13.0 (64-bit)",
+            pub_py,
+            Some("{22222222-2222-2222-2222-222222222222}"),
+        )];
+        let list = stored_entries(old_code, &[]);
+        let (changes, _) = compare(Some(&list), &new_code);
+        assert_eq!(gone(&changes), [id("py-312-1").to_string()]);
+    }
+
+    #[test]
+    fn conflicting_upgrade_codes_never_pair_in_pass_2() {
+        let old = vec![full_program(
+            "old-bundle",
+            "Acme Suite 1.0.0",
+            Some("Acme"),
+            Some("{11111111-2222-3333-4444-555555555555}"),
+        )];
+        let new = vec![full_program(
+            "new-bundle",
+            "Acme Suite 1.0.1",
+            Some("Acme"),
+            Some("{66666666-7777-8888-9999-AAAAAAAAAAAA}"),
+        )];
+        let list = stored_entries(old, &[]);
+        let (changes, _) = compare(Some(&list), &new);
+        assert_eq!(gone(&changes), [id("old-bundle").to_string()]);
+    }
+
+    #[test]
+    fn cross_hive_and_cross_view_entries_are_not_paired() {
+        let machine_64 = StoredProgram {
+            program_id: ProgramId::machine(purge_model::View::K64, "app-old").unwrap(),
+            name: "Acme App 1.0.0".to_owned(),
+            publisher: Some("Acme".to_owned()),
+            upgrade_code: Some("{11111111-2222-3333-4444-555555555555}".to_owned()),
+        };
+        let user_64 = StoredProgram {
+            program_id: ProgramId::user("S-1-5-21-1000", purge_model::View::K64, "app-new")
+                .unwrap(),
+            name: "Acme App 1.0.1".to_owned(),
+            publisher: Some("Acme".to_owned()),
+            upgrade_code: Some("{11111111-2222-3333-4444-555555555555}".to_owned()),
+        };
+        let machine_32 = StoredProgram {
+            program_id: ProgramId::machine(purge_model::View::K32, "app-new-32").unwrap(),
+            name: "Acme App 1.0.1".to_owned(),
+            publisher: Some("Acme".to_owned()),
+            upgrade_code: Some("{11111111-2222-3333-4444-555555555555}".to_owned()),
+        };
+        let list = stored_entries(vec![machine_64.clone()], &[]);
+        let (changes, _) = compare(Some(&list), &[user_64, machine_32]);
+        assert_eq!(gone(&changes), [machine_64.program_id.to_string()]);
+    }
+
+    #[test]
+    fn two_to_one_tie_is_deterministic_regardless_of_input_order() {
+        let a = full_program("app-a", "Foo 1.0.0", Some("FooCo"), None);
+        let b = full_program("app-b", "Foo 1.0.1", Some("FooCo"), None);
+        let new = full_program("app-new", "Foo 1.0.2", Some("FooCo"), None);
+
+        let list1 = stored_entries(vec![a.clone(), b.clone()], &[]);
+        let list2 = stored_entries(vec![b, a], &[]);
+        let (c1, _) = compare(Some(&list1), std::slice::from_ref(&new));
+        let (c2, _) = compare(Some(&list2), std::slice::from_ref(&new));
+        assert_eq!(gone(&c1), [id("app-b").to_string()]);
+        assert_eq!(gone(&c1), gone(&c2));
+    }
+
+    #[test]
+    fn exact_publisher_match_wins_over_missing_publisher_fallback() {
+        // "aaa-no-pub" sorts before "zzz-exact", but "zzz-exact" has an exact publisher match
+        // with the appeared entry and must be paired first so it is not falsely reported gone.
+        let no_pub = full_program("aaa-no-pub", "Widget 1.0.0", None, None);
+        let exact = full_program("zzz-exact", "Widget 1.0.1", Some("Acme"), None);
+        let new = full_program("new-widget", "Widget 1.0.2", Some("Acme"), None);
+
+        let list = stored_entries(vec![no_pub, exact], &[]);
+        let (changes, _) = compare(Some(&list), &[new]);
+        assert_eq!(gone(&changes), [id("aaa-no-pub").to_string()]);
+    }
+
+    #[test]
+    fn temurin_semver_plus_build_update_is_paired() {
+        let old = full_program(
+            "temurin-old",
+            "Eclipse Temurin JDK with Hotspot 21.0.13+9 (x64)",
+            Some("Eclipse Adoptium"),
+            None,
+        );
+        let new = full_program(
+            "temurin-new",
+            "Eclipse Temurin JDK with Hotspot 21.0.14+7 (x64)",
+            Some("Eclipse Adoptium"),
+            None,
+        );
+        let list = stored_entries(vec![old], &[]);
+        let (changes, _) = compare(Some(&list), &[new]);
+        assert!(gone(&changes).is_empty());
     }
 }
