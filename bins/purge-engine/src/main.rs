@@ -5,9 +5,9 @@
 //!   (The elevated broker is its own binary, `purge-broker`; the engine has no broker mode.)
 //!
 //! Milestone: the CLI verbs `inventory`, `harvest`, `uninstall`, `scan` and `plan show` in M1a;
-//! `exec`/`undo`/`journal`/`quarantine` in M2, `--stdio` in M3 (§11.1). The M2 executor verbs run only
-//! in a `rig-exec` build (the VM rig); a normal build refuses them with exit code 5 because they need
-//! the consent dialog. `kb lint` reports "not implemented" with exit code 1.
+//! `exec`/`undo`/`journal`/`quarantine` in M2, `--stdio` in M3, `kb lint` in M4 (§11.1). The M2
+//! executor verbs run only in a `rig-exec` build (the VM rig); a normal build refuses them with
+//! exit code 5 because they need the consent dialog.
 //!
 //! This file only wires the live machine into [`purge_engine::cli::run`]: the `Live` sources, the live
 //! process host, and the settings taken from the process (see [`settings`]).

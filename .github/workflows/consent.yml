@@ -31,3 +31,11 @@ jobs:
           if ($LASTEXITCODE) { throw "TaskDialog-only staging_marker failed: $LASTEXITCODE" }
           cargo test --release --locked -p purge-broker --test staging_marker --features rig-panic
           if ($LASTEXITCODE) { throw "rig staging_marker failed: $LASTEXITCODE" }
+
+      - name: Check knowledge packs against shipped baselines
+        shell: pwsh
+        run: |
+          $packs = @(Get-ChildItem -Path kb/packs -Filter '*.json' | Sort-Object Name | ForEach-Object { $_.FullName })
+          if ($packs.Count -eq 0) { throw 'no pack files found under kb/packs' }
+          cargo run --release --locked -p purge-engine -- kb lint @packs --baselines kb/baselines
+          if ($LASTEXITCODE) { throw "kb lint --baselines failed: $LASTEXITCODE" }

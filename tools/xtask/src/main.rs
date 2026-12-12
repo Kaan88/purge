@@ -24,11 +24,13 @@
 //!   from `Cargo.lock` (see notices.rs); `--check` fails when the committed file is out of date.
 //! - `broker-timings`: the broker's timing lines of a run (collected by `vm/guest/broker-timings.ps1`) as
 //!   the numbers of gate G12 (see broker_timings.rs; not part of `ci`).
+//! - `kb-lint`: check every `kb/packs/*.json` against the format, deny list, `kb/baselines/*.tsv.gz`
+//!   and any optional `--fp <fp.json>` footprints (ENGINE_PLAN.md §5.9, invariant I6).
 //! - `ci`: fmt check, clippy, tests, a standalone clippy of `purge-mcp`, clippy and the feature-gated
 //!   tests of the rig-exec build (engine CLI), every purge-exec test target with its `fault-inject` and
-//!   `test-support` features (crash matrix, object ops), check-deps, notices --check, no-new-walks, ui-strings,
-//!   scanner-coverage and gen-dto --check. The workspace tests run in debug and release profiles.
-//!   The feature-specific suites run in release profile.
+//!   `test-support` features (crash matrix, object ops), check-deps, notices --check, no-new-walks,
+//!   baseline-sites, ui-strings, scanner-coverage, kb-lint and gen-dto --check. The workspace tests run
+//!   in debug and release profiles. The feature-specific suites run in release profile.
 
 mod baseline_sites;
 mod bench_launch;
@@ -37,6 +39,7 @@ mod check_deps;
 #[path = "../../../bins/purge-broker/src/consent/text/generate_combining.rs"]
 mod consent_marks;
 mod gen_dto;
+mod kb_lint;
 mod lex;
 mod no_new_walks;
 mod notices;
@@ -51,8 +54,8 @@ use std::process::{Command, ExitCode};
 use anyhow::{Context, Result, bail};
 
 const USAGE: &str = "usage: cargo xtask <ui-strings | check-deps | no-new-walks | baseline-sites | \
-                     scanner-coverage | consent-marks | replay | replay-all | replay-diff | bench-launch | gen-dto | \
-                     broker-timings | ci>";
+                     scanner-coverage | consent-marks | kb-lint | replay | replay-all | replay-diff | \
+                     bench-launch | gen-dto | broker-timings | ci>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -63,6 +66,7 @@ fn main() -> ExitCode {
         Some("baseline-sites") => baseline_sites::run(&workspace_root()),
         Some("scanner-coverage") => scanner_coverage::run(),
         Some("consent-marks") => consent_marks::run(&workspace_root(), &args[1..]),
+        Some("kb-lint") => kb_lint::run(&workspace_root(), &args[1..]),
         Some("replay") => replay::run_one(&workspace_root(), &args[1..]),
         Some("replay-all") => replay::run_all(&workspace_root(), &args[1..]),
         Some("replay-diff") => replay_diff::run(&workspace_root(), &args[1..]),
@@ -243,6 +247,10 @@ fn ci(root: &Path, args: &[String]) -> Result<bool> {
     println!("xtask ci: scanner-coverage");
     if !scanner_coverage::run()? {
         bail!("step failed: scanner-coverage");
+    }
+    println!("xtask ci: kb-lint");
+    if !kb_lint::run(root, &[])? {
+        bail!("step failed: kb-lint");
     }
     println!("xtask ci: gen-dto --check");
     if !gen_dto::run(root, &["--check".to_owned()])? {

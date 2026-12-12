@@ -25,7 +25,7 @@
 //! profile of the list's `GuardEnv` as the scan user. A template without a variable part expands once.
 //! A placeholder or a wildcard can take many values, so each variable segment is tried with:
 //!
-//! - its sample expansion (placeholders at [`Placeholder::sample`], the wildcard as `x`);
+//! - its sample expansion (placeholders at [`crate::template::Placeholder::sample`], the wildcard as `x`);
 //! - every **probe** it can match: each literal segment of every deny rule and value container (a rule
 //!   segment with a `*` gives its text with the `*` dropped and with it as `x`), the segments of the
 //!   `GuardEnv`'s directories, and the blocked dotfiles;
@@ -52,7 +52,7 @@ use purge_guard::deny::{DenyList, Exemptions};
 use purge_model::{PlaceKind, PlaceToken, Target};
 
 use crate::pack::{MAX_ID_CHARS, MAX_NAME_CHARS, MAX_PACK_WEIGHT, MAX_RULES, NamePattern, Pack};
-use crate::template::{Part, Placeholder, Segment, Template, TemplateError};
+use crate::template::{Part, Segment, Template, TemplateError};
 
 /// The dotfiles of a profile that hold keys and tokens (the guard's `fs.dotfiles` rules, and M4's
 /// `FS-DOTFILES` list): no `leftovers` rule may name one, at any depth, by its name or by a wildcard
@@ -560,31 +560,7 @@ fn progid_form(prefix: &str, field: &Field, errors: &mut Vec<LintError>) -> bool
 /// A wildcard or placeholder segment matching `name` loosely: the star takes one or more characters,
 /// a placeholder any text of its shape. Case-insensitive. A literal segment never matches here.
 fn matches_loose(segment: &Segment, name: &str) -> bool {
-    let variable = segment.parts().iter().any(|p| !matches!(p, Part::Lit(_)));
-    variable && loose(segment.parts(), &name.to_lowercase())
-}
-
-fn loose(parts: &[Part], name: &str) -> bool {
-    match parts.split_first() {
-        None => name.is_empty(),
-        Some((Part::Lit(lit), rest)) => name
-            .strip_prefix(lit.to_lowercase().as_str())
-            .is_some_and(|tail| loose(rest, tail)),
-        Some((part, rest)) => name.char_indices().map(|(i, c)| i + c.len_utf8()).any(|i| {
-            let taken = &name[..i];
-            let fits = match part {
-                Part::Star => true,
-                Part::Ph(p) => accepts_folded(*p, taken),
-                Part::Lit(_) => false,
-            };
-            fits && loose(rest, &name[i..])
-        }),
-    }
-}
-
-/// [`Placeholder::accepts`] over lowercased text (hex digits may be either case).
-fn accepts_folded(p: Placeholder, folded: &str) -> bool {
-    p.accepts(folded) || p.accepts(&folded.to_uppercase())
+    segment.literal().is_none() && segment.matches_any(name)
 }
 
 /// The deny list, its scan user and the probes, built once per lint.
