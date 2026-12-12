@@ -1754,6 +1754,7 @@ impl PurgeApp {
             "NextButton" => self.model.flow_next(),
             "SkipButton" => self.model.flow_skip(),
             "RecheckButton" => self.model.flow_recheck(),
+            "StopWaitingButton" => self.model.flow_stop_waiting(),
             // Step 4: the run's header and the review's questions.
             "PauseQueueButton" | "ResumeQueueButton" => {
                 let paused = !self.model.flow.page.queue_paused();

@@ -74,6 +74,13 @@ pub static LONG_MOVE_RECEIPT: AtomicBool = AtomicBool::new(false);
 /// The keyboard-and-scrollbar walk keeps both inspectors scrollable.
 pub static LONG_EXPLANATION: AtomicBool = AtomicBool::new(false);
 
+/// The walk's switch (`script_steps`): the next `uninstall.run` enters the post-exit ARP grace
+/// wait and waits until `uninstall.stop_wait` arrives (or a short safety timeout elapses).
+pub static WAIT_ARP_GRACE: AtomicBool = AtomicBool::new(false);
+
+/// Paired with [`WAIT_ARP_GRACE`]: marks the ARP-stayed run as finishing removal after a restart.
+pub static WAIT_ARP_REBOOT: AtomicBool = AtomicBool::new(false);
+
 /// The fixture of `stem`, as a JSON value (they are part of the build; a broken one is a test
 /// failure, see the tests below).
 fn fixture(stem: &str) -> Value {
@@ -167,6 +174,12 @@ struct State {
     watched: bool,
     /// M5-UI: the evidence lines of the leftovers the watch found, by candidate id.
     traced: HashMap<String, Vec<String>>,
+    /// Post-exit ARP grace wait state for `uninstall.stop_wait` in the sample walk (generation-
+    /// tagged under `state`'s lock: `(generation, active_run, in_grace, stop_requested_for)`).
+    grace_gen: u64,
+    grace_active: Option<u64>,
+    in_grace: bool,
+    stop_grace_for: Option<u64>,
 }
 
 /// M5-UI: the sample whose watch had gaps (Windows dropped events), a machine-wide NSIS install.
@@ -357,6 +370,10 @@ impl SampleBroker {
                 ran: false,
                 watched: false,
                 traced: HashMap::new(),
+                grace_gen: 0,
+                grace_active: None,
+                in_grace: false,
+                stop_grace_for: None,
             })),
             session: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
@@ -441,16 +458,40 @@ impl SampleBroker {
                 };
                 let mut v = fixture("run");
                 v["trace"] = json!(sample_trace(&name, p.watch));
+                let run_line = if p.quiet {
+                    "Running its quiet uninstaller"
+                } else {
+                    "Running its uninstaller"
+                };
                 let steps: &[&'static str] = if p.watch {
                     &[
                         purge_rpc::methods::Progress::PHASE_WATCHING,
-                        "Running its uninstaller",
+                        run_line,
                         "Checking that it is gone",
                     ]
                 } else {
-                    &["Running its uninstaller", "Checking that it is gone"]
+                    &[run_line, "Checking that it is gone"]
                 };
                 (true, phases(steps), decode(v).map(Answer::Run))
+            }
+            PipeCall::UninstallStopWait(_) => {
+                let mut s = self.lock();
+                let stopped = if let Some(generation) = s.grace_active
+                    && s.in_grace
+                {
+                    s.stop_grace_for = Some(generation);
+                    true
+                } else {
+                    false
+                };
+                drop(s);
+                (
+                    false,
+                    vec![],
+                    Ok(Answer::StopWait(purge_rpc::methods::StopWaitResult {
+                        stopped,
+                    })),
+                )
             }
             // M5-UI: the medium route's watch starts; it ends with `uninstall.observed`.
             PipeCall::UninstallWatch(_) => {
@@ -1256,7 +1297,23 @@ impl Broker for SampleBroker {
 
     fn request(&self, request: PipeCall) -> CallId {
         let call = CallId::next();
-        let (consent, phases, answer) = self.answer(&request);
+        if matches!(request, PipeCall::UninstallStopWait(_)) {
+            let (_, _, answer) = self.answer(&request);
+            self.sink.send(ClientEvent::Reply {
+                call,
+                result: answer,
+            });
+            return call;
+        }
+        let arp_grace_walk = matches!(request, PipeCall::UninstallRun(_))
+            && WAIT_ARP_GRACE.swap(false, Ordering::Relaxed);
+        let arp_reboot_walk = arp_grace_walk && WAIT_ARP_REBOOT.swap(false, Ordering::Relaxed);
+        let (consent, phases, mut answer) = self.answer(&request);
+        let program_name = self.lock().program.name.clone();
+        if arp_grace_walk && let Ok(Answer::Run(ref mut run)) = answer {
+            run.verify_gone = purge_model::VerifyGone::new(false, true, true);
+            run.pending_reboot = arp_reboot_walk;
+        }
         // A refresh goes one program at a time, slowly enough for its progress and its Cancel to
         // be seen (M4 F3); every other call spreads its steps over one pace step.
         let refresh = matches!(request, PipeCall::FingerprintsRefresh(_));
@@ -1338,7 +1395,84 @@ impl Broker for SampleBroker {
                     s.last = Some(file_time_now());
                 }
             }
-            if phases.is_empty() {
+            if arp_grace_walk {
+                if gone(&state, &sink) {
+                    return;
+                }
+                struct SampleGraceGuard {
+                    state: Arc<Mutex<State>>,
+                    generation: u64,
+                }
+                impl Drop for SampleGraceGuard {
+                    fn drop(&mut self) {
+                        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if s.grace_active == Some(self.generation) {
+                            s.grace_active = None;
+                            s.in_grace = false;
+                            s.stop_grace_for = None;
+                        }
+                    }
+                }
+                let generation = {
+                    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                    s.grace_gen = s.grace_gen.wrapping_add(1).max(1);
+                    let generation = s.grace_gen;
+                    s.grace_active = Some(generation);
+                    s.in_grace = true;
+                    s.stop_grace_for = None;
+                    generation
+                };
+                let guard = SampleGraceGuard {
+                    state: Arc::clone(&state),
+                    generation,
+                };
+                let display = if program_name.is_empty() {
+                    "the program"
+                } else {
+                    program_name.as_str()
+                };
+                if let Ok(progress) = serde_json::from_value(json!({
+                    "request": 1,
+                    "phase": format!(
+                        "The uninstaller has finished. Waiting up to 3 minutes for Windows to \
+                         remove {display} from the installed programs list."
+                    ),
+                    "done": phases.len(),
+                    "grace_wait_secs": 180,
+                })) {
+                    sink.send(ClientEvent::Progress { call, progress });
+                }
+                let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                while std::time::Instant::now() < deadline {
+                    let stop = {
+                        let s = state.lock().unwrap_or_else(|e| e.into_inner());
+                        s.grace_active == Some(generation)
+                            && s.in_grace
+                            && s.stop_grace_for == Some(generation)
+                    };
+                    if stop || gone(&state, &sink) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                drop(guard);
+                if gone(&state, &sink) {
+                    return;
+                }
+                let end_line = if arp_reboot_walk {
+                    "The uninstaller finishes after a restart. Purge checks what is left anyway."
+                } else {
+                    "Stopped waiting after 1 s; Purge checks what is left anyway."
+                };
+                if let Ok(progress) = serde_json::from_value(json!({
+                    "request": 1,
+                    "phase": end_line,
+                    "done": phases.len() + 1,
+                    "grace_wait_secs": 0,
+                })) {
+                    sink.send(ClientEvent::Progress { call, progress });
+                }
+            } else if phases.is_empty() {
                 std::thread::sleep(pace.step / 4);
             }
             if gone(&state, &sink) {

@@ -540,6 +540,7 @@ impl Handler for TestHandler {
                             phase: "working".into(),
                             done: 1,
                             total: None,
+                            grace_wait_secs: None,
                         },
                     ))
                     .is_err()

@@ -115,6 +115,7 @@ fn trace_members_are_optional_and_round_trip() {
         outcome: RunOutcome::Success,
         verify_gone: VerifyGone::new(true, true, true),
         trace: Some(off),
+        pending_reboot: false,
     };
     let value = v(&run);
     assert_eq!(value["trace"]["state"], "not_watched");

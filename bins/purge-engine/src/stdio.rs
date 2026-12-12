@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use purge_inventory::runner::{LiveHost, ProcessHost, RunOptions};
+use purge_inventory::runner::{GraceControl, LiveHost, ProcessHost, RunOptions};
 use purge_model::cap::cap_bytes;
 use purge_model::exec::session::{SessionIndex, SessionSummary};
 use purge_model::{InventoryDoc, InventoryEntry, ProgramId};
@@ -39,7 +39,8 @@ use purge_rpc::frame::{FrameError, FrameReader, FrameWriter, RequestId, Response
 use purge_rpc::methods::{
     HistoryIndex, IconsParams, InventoryChanges, MediumHello, ProgramDetails, ProgramParams,
     ProgramPatch, ProgramRef, ProgramRow, ProgramSize, ProgramsBatch, ProgramsParams,
-    ProgramsPatch, RunUserParams, ServerNotification, SizeReady, Started, StdioCall, VolumeCap,
+    ProgramsPatch, RunUserParams, ServerNotification, SizeReady, Started, StdioCall,
+    StopWaitResult, VolumeCap,
 };
 use purge_rpc::sets::{OUT_LIMIT, STDIO_IN_LIMIT, Transport};
 use purge_rpc::table::{self, CallSet, Dispatcher, Notify, Routed};
@@ -533,8 +534,12 @@ pub struct Server<'a> {
     host: Box<dyn ProcessHost + Send>,
     /// How long `uninstall.run_user` waits for its command.
     run_options: RunOptions,
+    /// Optional token-level override for tests (`None` reads live token facts).
+    #[cfg(test)]
+    test_level: Option<uninstall::Level>,
     extensions: Vec<Box<dyn Extension>>,
     cancellation: Cancellation,
+    grace_control: Arc<GraceControl>,
 }
 
 impl<'a> Server<'a> {
@@ -551,9 +556,25 @@ impl<'a> Server<'a> {
             listed: false,
             host: Box::new(LiveHost::new()),
             run_options: RunOptions::default(),
+            #[cfg(test)]
+            test_level: None,
             extensions: Vec::new(),
             cancellation: Cancellation::default(),
+            grace_control: Arc::new(GraceControl::default()),
         }
+    }
+
+    #[cfg(test)]
+    fn with_test_runner(
+        mut self,
+        host: Box<dyn ProcessHost + Send>,
+        run_options: RunOptions,
+        level: uninstall::Level,
+    ) -> Self {
+        self.host = host;
+        self.run_options = run_options;
+        self.test_level = Some(level);
+        self
     }
 
     /// A server of the running machine: the stored list goes to `%LOCALAPPDATA%\Purge`.
@@ -809,9 +830,17 @@ impl<'a> Server<'a> {
             .as_ref()
             .and_then(|inventory| inventory.entry(&params.program_id))
             .ok_or_else(|| gone_program(&params.program_id))?;
+        #[cfg(test)]
+        let level = match &self.test_level {
+            Some(level) => level.clone(),
+            None => uninstall::Level::live()
+                .map_err(|e| ErrorObject::runtime(format!("cannot read the token facts: {e}")))?,
+        };
+        #[cfg(not(test))]
         let level = uninstall::Level::live()
             .map_err(|e| ErrorObject::runtime(format!("cannot read the token facts: {e}")))?;
-        let result = uninstall::handle_run_user_entry(
+        let grace_guard = self.grace_control.begin_run();
+        let result = uninstall::handle_run_user_entry_with(
             id,
             params,
             entry,
@@ -819,9 +848,17 @@ impl<'a> Server<'a> {
             self.host.as_mut(),
             &level,
             &self.run_options,
+            Some(&grace_guard),
             notify,
         )?;
+        drop(grace_guard);
         serde_json::to_value(result).map_err(|e| ErrorObject::runtime(e.to_string()))
+    }
+
+    fn stop_wait(&self) -> Result<Value, ErrorObject> {
+        let stopped = self.grace_control.request_stop();
+        serde_json::to_value(StopWaitResult { stopped })
+            .map_err(|e| ErrorObject::runtime(e.to_string()))
     }
 
     fn history(&self) -> Result<Value, ErrorObject> {
@@ -1032,6 +1069,7 @@ impl Dispatcher for Server<'_> {
             StdioCall::ProgramsIcons(params) => self.icons(id, &params, notify),
             StdioCall::UninstallRoute(params) => self.route(&params),
             StdioCall::UninstallRunUser(params) => self.run_user(id, &params, notify),
+            StdioCall::UninstallStopWait(_) => self.stop_wait(),
             StdioCall::KbList(_) => kb::list(),
         };
         // A `programs.list` that sent its reply still owes its patches; it stays cancellable until
@@ -1219,6 +1257,9 @@ fn join_path(base: &str, name: &str) -> String {
 enum Event {
     /// A decoded request.
     Call(RequestId, StdioCall),
+    /// `uninstall.stop_wait`, already applied against the active run's generation on the reader
+    /// thread so the reply carries the exact outcome even after the run ends.
+    StopWait(RequestId, bool),
     /// A response that needs no handler (an envelope or params error).
     Reply(Response),
     /// The stream ended cleanly.
@@ -1227,12 +1268,27 @@ enum Event {
     Failed(FrameError),
 }
 
-/// Reads lines and hands them to the request thread; `$/cancel` is acted on at once.
-fn read_loop<R: BufRead>(reader: R, sender: &Sender<Event>, cancellation: &Cancellation) {
+/// Reads lines and hands them to the request thread; `$/cancel` and `uninstall.stop_wait` act on
+/// their flags at once while a request runs.
+fn read_loop<R: BufRead>(
+    reader: R,
+    sender: &Sender<Event>,
+    cancellation: &Cancellation,
+    grace_control: &GraceControl,
+) {
     let mut reader = FrameReader::new(reader, STDIO_IN_LIMIT);
     loop {
         match reader.read_line() {
             Ok(Some(line)) => match table::route::<StdioCall>(line) {
+                Routed::Call {
+                    id,
+                    call: StdioCall::UninstallStopWait(_),
+                } => {
+                    let stopped = grace_control.request_stop();
+                    if sender.send(Event::StopWait(id, stopped)).is_err() {
+                        return;
+                    }
+                }
                 Routed::Call { id, call } => {
                     cancellation.seen(id, call.method().spec().cancellable);
                     if sender.send(Event::Call(id, call)).is_err() {
@@ -1291,6 +1347,11 @@ fn drive<W: Write>(
                     writer: &mut writer,
                 })?;
             }
+            Event::StopWait(id, stopped) => {
+                let body = serde_json::to_value(StopWaitResult { stopped })
+                    .map_err(|e| ErrorObject::runtime(e.to_string()));
+                table::write_response(&mut writer, &Response { id: Some(id), body })?;
+            }
             Event::Reply(response) => writer.send(&response)?,
             Event::Eof => return Ok(()),
             Event::Failed(error) => return Err(error),
@@ -1309,7 +1370,8 @@ pub fn serve<R: BufRead + Send, W: Write>(
     std::thread::scope(|scope| {
         let (sender, receiver) = std::sync::mpsc::channel();
         let cancellation = server.cancellation.clone();
-        scope.spawn(move || read_loop(reader, &sender, &cancellation));
+        let grace_control = Arc::clone(&server.grace_control);
+        scope.spawn(move || read_loop(reader, &sender, &cancellation, &grace_control));
         drive(receiver, writer, server)
     })
 }
@@ -1333,9 +1395,10 @@ pub fn serve_stdio(
         server.warm_from(warm_receiver);
         let (sender, receiver) = std::sync::mpsc::channel();
         let cancellation = server.cancellation.clone();
+        let grace_control = Arc::clone(&server.grace_control);
         scope.spawn(move || {
             let stdin = std::io::stdin();
-            read_loop(stdin.lock(), &sender, &cancellation);
+            read_loop(stdin.lock(), &sender, &cancellation, &grace_control);
         });
         drive(receiver, stdout, &mut server)
     })
@@ -1928,5 +1991,299 @@ mod tests {
         assert_eq!(v110.programs.len(), 1);
         assert_eq!(v110.programs[0].program_id, id("msi-app"));
         assert_eq!(v110.programs[0].name, "Acme 1.0.0");
+    }
+
+    /// M4: concurrent `uninstall.stop_wait` over the stdio reader ends an active `uninstall.run_user`
+    /// ARP grace wait early, while an early stop before grace leaves no stale flag behind.
+    #[test]
+    fn m4_stdio_stop_wait_ends_run_user_grace_early_and_ignores_pre_grace_stop() {
+        use std::io::{self, BufRead, Read, Write};
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use purge_inventory::runner::{JobId, ProcessHost, RunOptions, SpawnContext};
+        use purge_model::{FileTime, ProcessSeen, ProgramId, View};
+        use purge_source::fixture::Fixture;
+        use purge_win::token::{self, TokenFacts};
+
+        struct ChanBufRead {
+            rx: mpsc::Receiver<Vec<u8>>,
+            buf: Vec<u8>,
+            pos: usize,
+        }
+        impl Read for ChanBufRead {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                let avail = self.fill_buf()?;
+                let n = avail.len().min(out.len());
+                out[..n].copy_from_slice(&avail[..n]);
+                self.consume(n);
+                Ok(n)
+            }
+        }
+        impl BufRead for ChanBufRead {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                if self.pos >= self.buf.len() {
+                    match self.rx.recv() {
+                        Ok(chunk) => {
+                            self.buf = chunk;
+                            self.pos = 0;
+                        }
+                        Err(_) => {
+                            self.buf.clear();
+                            self.pos = 0;
+                        }
+                    }
+                }
+                Ok(&self.buf[self.pos..])
+            }
+            fn consume(&mut self, amt: usize) {
+                self.pos = (self.pos + amt).min(self.buf.len());
+            }
+        }
+
+        struct ChanLineWriter {
+            tx: mpsc::Sender<String>,
+            buf: Vec<u8>,
+        }
+        impl Write for ChanLineWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.buf.extend_from_slice(data);
+                while let Some(nl) = self.buf.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = self.buf.drain(..=nl).collect();
+                    let text = String::from_utf8_lossy(&line[..line.len() - 1]).into_owned();
+                    let _ = self.tx.send(text);
+                }
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct GatedHost {
+            running: Arc<AtomicBool>,
+            polls: Arc<AtomicU32>,
+            t_ms: u64,
+        }
+        impl ProcessHost for GatedHost {
+            fn spawn_in_job(&mut self, _: &str, _: SpawnContext<'_>) -> io::Result<JobId> {
+                Ok(JobId(1))
+            }
+            fn job_active_pids(&mut self, _: JobId) -> io::Result<Vec<u32>> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                if self.running.load(Ordering::SeqCst) {
+                    Ok(vec![100])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            fn job_exit_code(&mut self, _: JobId) -> io::Result<Option<u32>> {
+                Ok((!self.running.load(Ordering::SeqCst)).then_some(0))
+            }
+            fn process_info(&mut self, pid: u32) -> Option<ProcessSeen> {
+                Some(ProcessSeen {
+                    pid,
+                    name: "unins000.exe".into(),
+                    path: None,
+                    start: None,
+                })
+            }
+            fn running_processes(&mut self) -> io::Result<Vec<ProcessSeen>> {
+                Ok(Vec::new())
+            }
+            fn mutex_exists(&mut self, _: &str) -> io::Result<bool> {
+                Ok(false)
+            }
+            fn now(&self) -> FileTime {
+                FileTime(134_000_000_000_000_000 + self.t_ms * 10_000)
+            }
+            fn sleep(&mut self, d: Duration) {
+                std::thread::sleep(Duration::from_millis(15));
+                self.t_ms += u64::try_from(d.as_millis()).unwrap_or(0);
+            }
+        }
+
+        const SID: &str = "S-1-5-21-1-2-3-1001";
+        const KEY: &str =
+            r"HKU\S-1-5-21-1-2-3-1001\Software\Microsoft\Windows\CurrentVersion\Uninstall\UserApp";
+        let fixture = Fixture::builder()
+            .user_sid(SID)
+            .dir(r"C:\Users\tester\AppData\Local\UserApp")
+            .file(r"C:\Users\tester\AppData\Local\UserApp\unins000.exe", 4096)
+            .sz(KEY, "DisplayName", "User App")
+            .sz(
+                KEY,
+                "UninstallString",
+                r#""C:\Users\tester\AppData\Local\UserApp\unins000.exe""#,
+            )
+            .build();
+        let pid = ProgramId::user(SID, View::K64, "UserApp").unwrap();
+        let facts = TokenFacts {
+            user_sid: SID.into(),
+            elevated: false,
+            elevation_type: token::ElevationType::Limited,
+            integrity_rid: token::INTEGRITY_MEDIUM,
+        };
+        let level = uninstall::Level {
+            engine: facts.clone(),
+            shell: Some(facts),
+        };
+        let running = Arc::new(AtomicBool::new(true));
+        let polls = Arc::new(AtomicU32::new(0));
+        let host = GatedHost {
+            running: Arc::clone(&running),
+            polls: Arc::clone(&polls),
+            t_ms: 0,
+        };
+        let opts = RunOptions {
+            arp_grace: Duration::from_secs(180),
+            quiet_polls: 2,
+            ..RunOptions::default()
+        };
+
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
+        let (out_tx, out_rx) = mpsc::channel::<String>();
+        let send_json = |tx: &mpsc::Sender<Vec<u8>>, v: Value| {
+            let mut bytes = serde_json::to_vec(&v).unwrap();
+            bytes.push(b'\n');
+            tx.send(bytes).unwrap();
+        };
+        let recv_json = || -> Value {
+            let line = out_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("stdio server line");
+            serde_json::from_str(&line).expect("json line")
+        };
+
+        std::thread::scope(|scope| {
+            let sources = Sources::of(&fixture);
+            let mut server = Server::new(sources, Settings::default(), None).with_test_runner(
+                Box::new(host),
+                opts,
+                level,
+            );
+            let reader = ChanBufRead {
+                rx: in_rx,
+                buf: Vec::new(),
+                pos: 0,
+            };
+            let writer = ChanLineWriter {
+                tx: out_tx,
+                buf: Vec::new(),
+            };
+            let handle = scope.spawn(move || serve(reader, writer, &mut server).unwrap());
+
+            // 1. Idle stop_wait answers stopped: false.
+            send_json(
+                &in_tx,
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "uninstall.stop_wait", "params": {}
+                }),
+            );
+            let idle = recv_json();
+            assert_eq!(idle["id"], 1);
+            assert_eq!(idle["result"]["stopped"], false, "{idle}");
+
+            // 2. Start uninstall.run_user (id 2) while the fake process is still running.
+            send_json(
+                &in_tx,
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 2, "method": "uninstall.run_user",
+                    "params": { "program_id": pid, "quiet": false }
+                }),
+            );
+            let mut saw_running_line = false;
+            for _ in 0..16 {
+                let msg = recv_json();
+                if msg["method"] == "uninstall.progress"
+                    && msg["params"]["phase"]
+                        == "uninstall: running the uninstaller and waiting for it"
+                {
+                    saw_running_line = true;
+                    break;
+                }
+            }
+            assert!(
+                saw_running_line,
+                "expected interactive running progress line"
+            );
+
+            // 3. Send stop_wait (id 3) BEFORE grace starts (process still active): must return
+            //    stopped: false once flushed and must NOT set a stale stop flag.
+            send_json(
+                &in_tx,
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 3, "method": "uninstall.stop_wait", "params": {}
+                }),
+            );
+            std::thread::sleep(Duration::from_millis(60));
+
+            // 4. Let the uninstaller exit; wait for grace_wait_secs == 180 to confirm grace
+            //    started cleanly (proving id 3 did NOT leave a stale stop flag).
+            running.store(false, Ordering::SeqCst);
+            let mut saw_grace_start = false;
+            for _ in 0..16 {
+                let msg = recv_json();
+                if msg["method"] == "uninstall.progress" && msg["params"]["grace_wait_secs"] == 180
+                {
+                    saw_grace_start = true;
+                    break;
+                }
+            }
+            assert!(saw_grace_start, "expected grace_wait_secs=180 after exit");
+
+            // 5. Send stop_wait (id 4) while actively in grace -> ends wait early!
+            send_json(
+                &in_tx,
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 4, "method": "uninstall.stop_wait", "params": {}
+                }),
+            );
+
+            let mut run_reply = None;
+            let mut pre_grace_reply = None;
+            let mut in_grace_reply = None;
+            let mut saw_stopped_progress = false;
+            for _ in 0..32 {
+                let msg = recv_json();
+                if msg["id"] == 2 {
+                    run_reply = Some(msg);
+                } else if msg["id"] == 3 {
+                    pre_grace_reply = Some(msg);
+                } else if msg["id"] == 4 {
+                    in_grace_reply = Some(msg);
+                } else if msg["method"] == "uninstall.progress"
+                    && msg["params"]["grace_wait_secs"] == 0
+                    && msg["params"]["phase"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("Stopped waiting after"))
+                {
+                    saw_stopped_progress = true;
+                }
+                if run_reply.is_some() && pre_grace_reply.is_some() && in_grace_reply.is_some() {
+                    break;
+                }
+            }
+            drop(in_tx);
+            handle.join().unwrap();
+
+            assert!(saw_stopped_progress, "expected Stopped waiting progress");
+            let run_reply = run_reply.expect("run_user reply");
+            assert_eq!(run_reply["result"]["outcome"], "Success", "{run_reply}");
+            assert_eq!(
+                pre_grace_reply.expect("pre-grace stop_wait")["result"]["stopped"],
+                false
+            );
+            assert_eq!(
+                in_grace_reply.expect("in-grace stop_wait")["result"]["stopped"],
+                true
+            );
+            let total_polls = polls.load(Ordering::SeqCst);
+            assert!(
+                total_polls < 60,
+                "expected stop_wait to end 180 s grace early, ran {total_polls} polls"
+            );
+        });
     }
 }

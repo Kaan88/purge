@@ -209,6 +209,7 @@ impl<H: FlowHandler> ScanProgress<'_, H> {
                 phase: line.to_owned(),
                 done: self.done,
                 total: None,
+                grace_wait_secs: None,
             });
         if self.ctx.notify(&notification).is_err() {
             self.failed = true;

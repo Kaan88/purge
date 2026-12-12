@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "StopWaitResult",
+  "description": "`uninstall.stop_wait`.",
+  "type": "object",
+  "properties": {
+    "stopped": {
+      "description": "Whether an active post-exit ARP grace wait was asked to stop early.",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "stopped"
+  ]
+}

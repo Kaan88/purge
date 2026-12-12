@@ -375,7 +375,7 @@ fn header(ui: &mut Ui, m: &Model, left: f32, right: f32, cy: f32, fit: Fit) {
         ui.ring(lid, r, 4.0);
     }
     let can = if m.sample() {
-        n > 0
+        pr.page.uninstallable_ticked() > 0
     } else {
         pr.view.commands.uninstall_enabled
     };

@@ -312,6 +312,7 @@ fn while_the_brokers_dialog_is_open_the_run_step_waits_and_says_nothing_has_run(
         phase: "Running its uninstaller".into(),
         done: 0,
         total: None,
+        grace_wait_secs: None,
     });
     assert!(!c.awaiting_prompt(), "the uninstaller runs once it reports");
 
@@ -1497,4 +1498,157 @@ fn the_run_log_says_what_each_step_reported_in_order_and_a_new_run_clears_it() {
             .all(|l| !l.text.contains("Find its leftovers"))
     );
     rig.pump(&mut c, requests);
+}
+
+#[test]
+fn arp_grace_wait_updates_controller_state_and_stop_waiting_requests_stop_once() {
+    let mut rig = Rig::new(
+        Broker::new(prepared_for(Route::Broker, None)),
+        Medium::new(),
+    );
+    rig.broker.hold_run = true;
+    let mut c = UninstallController::new();
+    run_through(&mut rig, &mut c);
+    assert_eq!(c.arp_wait_secs(), None);
+    assert!(c.stop_waiting().is_empty());
+
+    // Enter ARP grace wait (180 s).
+    c.on_progress(&Progress {
+        request: purge_rpc::frame::RequestId(1),
+        program_id: None,
+        phase: "The uninstaller has finished. Waiting up to 3 minutes for Windows to remove \
+                Qimage Ultimate from the installed programs list."
+            .into(),
+        done: 2,
+        total: None,
+        grace_wait_secs: Some(180),
+    });
+    assert!(!c.awaiting_prompt());
+    assert_eq!(c.arp_wait_secs(), Some(180));
+    assert!(!c.is_stopping_wait());
+
+    // Clicking "Stop waiting" sends StopWait for Broker route once; repeated clicks are ignored.
+    // Nothing is logged as "Stopped waiting" until the server confirms (M1).
+    let stop = c.stop_waiting();
+    assert_eq!(
+        stop,
+        vec![PipelineRequest::StopWait {
+            route: Route::Broker
+        }]
+    );
+    assert!(c.is_stopping_wait());
+    assert!(c.stop_waiting().is_empty());
+    assert!(
+        !c.log().iter().any(|l| l.text == strings::LOG_STOP_WAITING),
+        "must not log Stopped waiting before confirmation: {:?}",
+        c.log()
+    );
+
+    // Server error / stopped:false re-enables the button and explains that the wait continues (M1).
+    c.on_stop_wait(Err(CallError::Rpc(ErrorObject::method_not_found())));
+    assert!(!c.is_stopping_wait(), "button re-enabled after error");
+    assert_eq!(c.stop_wait_note(), Some(strings::STOP_WAIT_CONTINUED));
+
+    // Retry and receive stopped: false -> re-enabled again.
+    let retry_stop = c.stop_waiting();
+    assert_eq!(
+        retry_stop,
+        vec![PipelineRequest::StopWait {
+            route: Route::Broker
+        }]
+    );
+    assert!(c.is_stopping_wait());
+    assert_eq!(c.stop_wait_note(), None);
+    c.on_stop_wait(Ok(purge_rpc::methods::StopWaitResult { stopped: false }));
+    assert!(
+        !c.is_stopping_wait(),
+        "button re-enabled after stopped:false"
+    );
+    assert_eq!(c.stop_wait_note(), Some(strings::STOP_WAIT_CONTINUED));
+
+    // Retry and receive stopped: true -> confirmed and logged!
+    let final_stop = c.stop_waiting();
+    assert_eq!(
+        final_stop,
+        vec![PipelineRequest::StopWait {
+            route: Route::Broker
+        }]
+    );
+    c.on_stop_wait(Ok(purge_rpc::methods::StopWaitResult { stopped: true }));
+    assert!(c.is_stopping_wait());
+    assert_eq!(c.stop_wait_note(), None);
+    assert!(
+        c.log().iter().any(|l| l.text == strings::LOG_STOP_WAITING),
+        "confirmed stop should be logged: {:?}",
+        c.log()
+    );
+
+    // End of grace wait clears the waiting state.
+    c.on_progress(&Progress {
+        request: purge_rpc::frame::RequestId(1),
+        program_id: None,
+        phase: "Stopped waiting after 12 s; Purge checks what is left anyway.".into(),
+        done: 3,
+        total: None,
+        grace_wait_secs: Some(0),
+    });
+    assert_eq!(c.arp_wait_secs(), None);
+    assert!(!c.is_stopping_wait());
+
+    rig.release_run(&mut c);
+    assert!(c.completed_outcome().is_some());
+}
+
+#[test]
+fn pending_reboot_reports_restart_finishes_marks_run_ended_and_still_scans_forced() {
+    let mut rig = Rig::new(
+        Broker::new(prepared_for(Route::Broker, None)),
+        Medium::new(),
+    );
+    rig.broker.run = run_result(0, "Success", false, false);
+    rig.broker.run.pending_reboot = true;
+    rig.broker.hold_run = true;
+    let mut c = UninstallController::new();
+    run_through(&mut rig, &mut c);
+
+    // Release the run manually so we can inspect the emitted PipelineRequests directly.
+    let reqs = c.on_run(Ok(rig.broker.run.clone()));
+    assert!(
+        reqs.iter().any(|r| matches!(
+            r,
+            PipelineRequest::RunEnded {
+                removed: false,
+                pending_reboot: true,
+                ..
+            }
+        )),
+        "{reqs:?}"
+    );
+    assert!(
+        reqs.iter()
+            .any(|r| matches!(r, PipelineRequest::Scan { forced: true, .. })),
+        "leftovers review still proceeds in forced mode: {reqs:?}"
+    );
+    assert_eq!(c.state_of(UninstallStep::CheckGone), StepState::Warning);
+    assert_eq!(
+        c.detail_of(UninstallStep::CheckGone),
+        Some(strings::PARTS_REMAIN_REBOOT)
+    );
+    assert!(
+        c.notices()
+            .iter()
+            .any(|n| n.title == strings::REBOOT_FINISHES_TITLE),
+        "{:?}",
+        c.notices()
+    );
+    assert!(
+        !c.notices()
+            .iter()
+            .any(|n| n.title == strings::STILL_INSTALLED_TITLE),
+        "reboot-pending should not show generic still-installed notice: {:?}",
+        c.notices()
+    );
+
+    rig.pump(&mut c, reqs);
+    assert!(c.completed_outcome().is_some());
 }

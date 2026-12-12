@@ -10,6 +10,15 @@
       "format": "uint64",
       "minimum": 0
     },
+    "grace_wait_secs": {
+      "description": "On `uninstall.progress`: when present and greater than 0, the uninstaller process tree and\nWindows Installer have gone idle while the ARP entry remains, and Purge is waiting up to\nthis many seconds for Windows to remove it. `Some(0)` marks the end of that wait. Absent on\nevery other progress line.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0
+    },
     "phase": {
       "description": "What runs now, e.g. `harvest`, `wait`, `verify`.",
       "type": "string"

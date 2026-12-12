@@ -18,6 +18,10 @@
       "description": "What the run came to.",
       "$ref": "#/$defs/RunOutcome"
     },
+    "pending_reboot": {
+      "description": "True when the uninstaller reported success, the ARP entry stayed after the wait, and the\nrun created reboot-pending removal work or returned a reboot exit code. Absent when false.",
+      "type": "boolean"
+    },
     "trace": {
       "description": "What watching the uninstaller came to (M5). Absent from a broker before M5.",
       "anyOf": [

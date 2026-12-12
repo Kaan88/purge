@@ -99,6 +99,9 @@ pub struct ProgramRow {
     /// True once the details of `programs.get` are in the entry (or the entry already had them).
     pub details_loaded: bool,
     forecast: Option<LeftoverForecast>,
+    /// True after an uninstaller ran and scheduled completion for the next restart, until the
+    /// program disappears from the installed list.
+    pending_reboot: bool,
 }
 
 impl ProgramRow {
@@ -129,6 +132,7 @@ impl ProgramRow {
             details_requested: false,
             details_loaded: false,
             forecast: None,
+            pending_reboot: false,
             entry,
         };
         row.classify();
@@ -146,11 +150,26 @@ impl ProgramRow {
         } else {
             ""
         };
-        self.sub_line = if self.publisher.is_empty() {
+        self.sub_line = if self.pending_reboot {
+            strings::REMOVAL_FINISHES_AFTER_RESTART.to_owned()
+        } else if self.publisher.is_empty() {
             self.kind_chip().to_owned()
         } else {
             format!("{} · {}", self.publisher, self.kind_chip())
         };
+    }
+
+    /// Whether this program's uninstaller ran and finishes removal after a restart.
+    pub fn is_pending_reboot(&self) -> bool {
+        self.pending_reboot
+    }
+
+    /// Marks or clears the post-uninstall pending-reboot status on this row.
+    pub fn set_pending_reboot(&mut self, pending: bool) {
+        if self.pending_reboot != pending {
+            self.pending_reboot = pending;
+            self.classify();
+        }
     }
 
     /// Takes what `programs.patch` or a later reading says about the program.
@@ -375,6 +394,12 @@ impl ProgramRow {
     /// part of another program "Shared" (both outline: Purge keeps shared parts), anything else
     /// "Not known yet" (neutral). Never a guess of "Clean".
     pub fn leftover_chip(&self) -> LeftoverChip {
+        if self.pending_reboot {
+            return LeftoverChip {
+                text: strings::PENDING_REBOOT_CHIP.to_owned(),
+                tone: ChipTone::Warn,
+            };
+        }
         let (text, tone) = match self.verdict() {
             ForecastVerdict::Clean => (strings::LEFTOVERS_CLEAN.to_owned(), ChipTone::Ok),
             ForecastVerdict::Some => (self.leftover_text(), ChipTone::Warn),

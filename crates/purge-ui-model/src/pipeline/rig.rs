@@ -333,7 +333,11 @@ impl Rig {
                 self.declined = Some(*declined);
                 return None;
             }
-            PipelineRequest::RunEnded { target, removed } => {
+            PipelineRequest::RunEnded {
+                target,
+                removed,
+                pending_reboot: _,
+            } => {
                 self.ended.push((target.clone(), *removed));
                 return None;
             }
@@ -343,7 +347,8 @@ impl Rig {
             }
             // The forced removal's (M4): the uninstall pipeline never asks for them; its own
             // tests answer them (`force/tests.rs`).
-            PipelineRequest::ScanPath { .. }
+            PipelineRequest::StopWait { .. }
+            | PipelineRequest::ScanPath { .. }
             | PipelineRequest::PathRefused { .. }
             | PipelineRequest::UninstallerState { .. } => return None,
         })

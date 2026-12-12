@@ -48,6 +48,7 @@ pub enum Call {
     Route,
     Run,
     RunUser,
+    StopWait,
     /// `uninstall.watch` (M5, medium route).
     Watch,
     Observed,
@@ -541,6 +542,31 @@ impl Link {
                 }
                 page.on_run_user(Err(no_engine()), env)
             }
+            PipelineRequest::StopWait { route } => {
+                match route {
+                    purge_rpc::methods::Route::Broker => {
+                        if !self.broker_call(
+                            Owner::Pipeline,
+                            PipeCall::UninstallStopWait(purge_rpc::methods::NoParams {}),
+                            Call::StopWait,
+                        ) {
+                            page.on_stop_wait(Err(no_session()));
+                        }
+                    }
+                    purge_rpc::methods::Route::Medium => {
+                        if self
+                            .engine_call(
+                                StdioCall::UninstallStopWait(purge_rpc::methods::NoParams {}),
+                                Pending::Flow(Call::StopWait),
+                            )
+                            .is_none()
+                        {
+                            page.on_stop_wait(Err(no_engine()));
+                        }
+                    }
+                }
+                return;
+            }
             PipelineRequest::Observed {
                 session_id,
                 outcome,
@@ -593,12 +619,23 @@ impl Link {
             }
             // The page shows the bar; the window has nothing to undo.
             PipelineRequest::AdminPromptCancelled { .. } => return,
-            PipelineRequest::RunEnded { target, removed } => {
+            PipelineRequest::RunEnded {
+                target,
+                removed,
+                pending_reboot,
+            } => {
                 let pr = &mut model.programs;
+                if pending_reboot && !removed {
+                    pr.page.mark_pending_reboot(&target.program_id);
+                    pr.sync();
+                }
                 if self.mode == Mode::Live {
                     let r = pr.page.on_uninstall_run_ended(&target.program_id, removed);
                     pr.take(r);
-                } else if removed && let Some(at) = pr.index_of(&target.program_id) {
+                } else if removed
+                    && !pending_reboot
+                    && let Some(at) = pr.index_of(&target.program_id)
+                {
                     // The sample engine keeps its list: the row is marked removed as the real
                     // list would drop it.
                     pr.pretend_removed(at);
@@ -737,6 +774,8 @@ impl Link {
                 let r = page.on_run_user(Err(failure(r)), env);
                 model.flow.take(r);
             }
+            (Call::StopWait, Ok(Answer::StopWait(r))) => page.on_stop_wait(Ok(r)),
+            (Call::StopWait, r) => page.on_stop_wait(Err(failure(r))),
             (Call::Watch, Ok(Answer::Watch(p))) => {
                 let r = page.on_watch(Ok(p), env);
                 model.flow.take(r);
@@ -1959,6 +1998,57 @@ o\such\purge-engine.exe",
         assert!(
             view.run.restore_at.is_none(),
             "ScanMode::External guard must still block restore_at stamping"
+        );
+    }
+
+    /// M1: send failures or `stopped: false` replies from `uninstall.stop_wait` re-enable "Stop
+    /// waiting" and show the plain wait-continues note instead of silently leaving the button stuck.
+    #[test]
+    fn m1_stop_wait_reply_error_and_false_reenable_button_with_note() {
+        let (mut link, mut model) = started("firefox");
+        assert!(model.ask_uninstall(false).is_ok());
+        until(&mut link, &mut model, "explanation", |m| {
+            m.flow.elevation.showing() == Some(Owner::Pipeline)
+        });
+        model.flow_elevation(true);
+        until(&mut link, &mut model, "confirm", |m| {
+            m.flow.confirm.is_some()
+        });
+        crate::sample_broker::WAIT_ARP_GRACE.store(true, std::sync::atomic::Ordering::Relaxed);
+        model.flow_confirm(ConfirmButton::Uninstall);
+        until(&mut link, &mut model, "arp grace wait", |m| {
+            m.flow.page.controller().arp_wait_secs() == Some(180)
+        });
+
+        // Simulate a failed reply (e.g. older broker without uninstall.stop_wait).
+        model.flow_stop_waiting();
+        assert!(model.flow.page.controller().is_stopping_wait());
+        model.flow.out.clear();
+        link.flow_reply(
+            &mut model,
+            Call::StopWait,
+            Err(ClientError::NotAvailable("not available".into())),
+        );
+        let pv = model.flow.page.view(model.flow_env());
+        assert!(!pv.stopping_wait, "button re-enabled on stop_wait error");
+        assert_eq!(
+            pv.stop_wait_note,
+            Some(purge_ui_model::pipeline::strings::STOP_WAIT_CONTINUED)
+        );
+
+        // Now send the real StopWait -> SampleBroker answers stopped: true and finishes the run.
+        model.flow_stop_waiting();
+        until(&mut link, &mut model, "review after confirmed stop", |m| {
+            m.flow.leftovers.phase() == LeftoversPhase::Review
+        });
+        assert!(
+            model
+                .flow
+                .page
+                .controller()
+                .log()
+                .iter()
+                .any(|l| l.text == purge_ui_model::pipeline::strings::LOG_STOP_WAITING)
         );
     }
 }

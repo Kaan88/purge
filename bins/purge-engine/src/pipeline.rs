@@ -80,7 +80,9 @@ use purge_index::ownership::{
 use purge_index::sysobj::{ProgramRef, SysObjectIndex};
 use purge_inventory::arp::Inventory;
 use purge_inventory::quiet::{QuietCommand, quiet_command};
-use purge_inventory::runner::{ProcessHost, RunError, RunOptions, RunReport, RunRequest};
+use purge_inventory::runner::{
+    GraceRunGuard, ProcessHost, RunError, RunHooks, RunOptions, RunReport, RunRequest, WaitEvent,
+};
 use purge_inventory::verify_gone::{self, VerifyTarget};
 use purge_model::{
     AnchorKind, AnchorRef, BaselineTrust, Candidate, Fingerprint, InstallScope, InstallerKind,
@@ -1647,6 +1649,100 @@ impl Uninstalled {
 ///
 /// [`PipelineError::Precondition`] when the program id names no single entry, the fingerprint belongs to
 /// another app, or the entry has no usable quiet uninstall command (nothing is run then).
+/// Callback receiving a formatted post-exit ARP wait progress line and its `grace_wait_secs`
+/// marker (`Some(n)` on enter, `Some(0)` on leave).
+pub type WaitLine<'a> = &'a mut dyn FnMut(&str, Option<u64>);
+
+/// Extra hooks for [`uninstall_with_hooks`]: whether the command is quiet (for accurate progress
+/// wording), an optional structured callback for post-exit ARP grace wait transitions, and an
+/// optional signal to end that grace wait early.
+#[derive(Default)]
+pub struct UninstallHooks<'a> {
+    /// True when running the quiet uninstall command; false for an interactive uninstaller.
+    pub quiet: bool,
+    /// Called on post-exit ARP wait transitions with the user-facing progress line and
+    /// `grace_wait_secs` (`Some(n)` when waiting starts, `Some(0)` when it ends or resumes). When
+    /// `None`, the formatted line is sent through the plain [`Progress`] callback.
+    pub on_wait_line: Option<WaitLine<'a>>,
+    /// Generation-tagged RAII guard for this run's post-exit ARP grace wait. Updated on every
+    /// [`WaitEvent`] transition (`ArpGraceStarted` enters grace; `ArpGraceResumed`, `ArpGraceLeft`,
+    /// `ArpRemoved`, and `ArpGraceEnded` leave grace and discard pending stops).
+    pub grace: Option<&'a GraceRunGuard<'a>>,
+}
+
+/// Formats a grace duration in plain English (e.g. `180 s` -> `"3 minutes"`, `10 s` -> `"10 seconds"`).
+fn format_grace_duration(grace: std::time::Duration) -> String {
+    let secs = grace.as_secs();
+    if secs >= 60 && secs % 60 == 0 {
+        let mins = secs / 60;
+        if mins == 1 {
+            "1 minute".to_owned()
+        } else {
+            format!("{mins} minutes")
+        }
+    } else if secs == 1 {
+        "1 second".to_owned()
+    } else {
+        format!("{secs} seconds")
+    }
+}
+
+/// Turns a runner [`WaitEvent`] into an optional progress line and `grace_wait_secs` marker
+/// (`Some(n)` when entering the post-exit ARP wait, `Some(0)` when leaving or resuming). Returns
+/// `None` for internal state-only transitions ([`WaitEvent::ArpGraceLeft`]).
+pub fn format_wait_event(display_name: &str, event: WaitEvent) -> Option<(String, Option<u64>)> {
+    let name = if display_name.trim().is_empty() {
+        "the program"
+    } else {
+        display_name.trim()
+    };
+    match event {
+        WaitEvent::ArpGraceStarted { grace } => {
+            let limit = format_grace_duration(grace);
+            Some((
+                format!(
+                    "The uninstaller has finished. Waiting up to {limit} for Windows to remove \
+                     {name} from the installed programs list."
+                ),
+                Some(grace.as_secs().max(1)),
+            ))
+        }
+        WaitEvent::ArpGraceResumed => Some((
+            "The uninstaller is active again; continuing to wait.".to_owned(),
+            Some(0),
+        )),
+        WaitEvent::ArpGraceLeft => None,
+        WaitEvent::ArpRemoved { waited } => Some((
+            format!(
+                "{name} was removed from the installed programs list after {} s.",
+                waited.as_secs()
+            ),
+            Some(0),
+        )),
+        WaitEvent::ArpGraceEnded {
+            waited,
+            grace,
+            stopped_early,
+            pending_reboot,
+        } => {
+            let text = if pending_reboot {
+                "The uninstaller finishes after a restart. Purge checks what is left anyway."
+                    .to_owned()
+            } else if stopped_early {
+                format!(
+                    "Stopped waiting after {} s; Purge checks what is left anyway.",
+                    waited.as_secs()
+                )
+            } else {
+                let limit = format_grace_duration(grace);
+                format!("The entry is still there after {limit}; Purge checks what is left anyway.")
+            };
+            Some((text, Some(0)))
+        }
+    }
+}
+
+/// Runs the quiet uninstaller of `program_id` (steps 2 and 3 of §3.6) through `host`.
 pub fn uninstall(
     sources: Sources<'_>,
     host: &mut dyn ProcessHost,
@@ -1655,7 +1751,13 @@ pub fn uninstall(
     options: &RunOptions,
     progress: Progress<'_>,
 ) -> Result<Uninstalled, PipelineError> {
-    uninstall_in(sources, host, program_id, fp, options, None, progress)
+    let mut hooks = UninstallHooks {
+        quiet: true,
+        ..UninstallHooks::default()
+    };
+    uninstall_in(
+        sources, host, program_id, fp, options, None, &mut hooks, progress,
+    )
 }
 
 /// [`uninstall`], but runs `command` instead of resolving the entry's quiet command.
@@ -1671,6 +1773,10 @@ pub fn uninstall_with_command(
     command: &QuietCommand,
     progress: Progress<'_>,
 ) -> Result<Uninstalled, PipelineError> {
+    let mut hooks = UninstallHooks {
+        quiet: true,
+        ..UninstallHooks::default()
+    };
     uninstall_in(
         sources,
         host,
@@ -1678,11 +1784,38 @@ pub fn uninstall_with_command(
         fp,
         options,
         Some(command),
+        &mut hooks,
+        progress,
+    )
+}
+
+/// [`uninstall_with_command`] with explicit quiet/interactive wording, wait-phase reporting and an
+/// early grace-wait stop signal ([`UninstallHooks`]).
+#[allow(clippy::too_many_arguments)]
+pub fn uninstall_with_hooks(
+    sources: Sources<'_>,
+    host: &mut dyn ProcessHost,
+    program_id: &str,
+    fp: Option<&mut Fingerprint>,
+    options: &RunOptions,
+    command: &QuietCommand,
+    hooks: &mut UninstallHooks<'_>,
+    progress: Progress<'_>,
+) -> Result<Uninstalled, PipelineError> {
+    uninstall_in(
+        sources,
+        host,
+        program_id,
+        fp,
+        options,
+        Some(command),
+        hooks,
         progress,
     )
 }
 
 /// [`uninstall`]; `command`: the exact command to run instead of the entry's quiet one.
+#[allow(clippy::too_many_arguments)]
 fn uninstall_in(
     sources: Sources<'_>,
     host: &mut dyn ProcessHost,
@@ -1690,11 +1823,15 @@ fn uninstall_in(
     fp: Option<&mut Fingerprint>,
     options: &RunOptions,
     command: Option<&QuietCommand>,
+    hooks: &mut UninstallHooks<'_>,
     mut progress: Progress<'_>,
 ) -> Result<Uninstalled, PipelineError> {
-    let mut step = Step::new(&mut progress);
     let mut warnings = Vec::new();
-    step.say("uninstall: reading the inventory");
+    let started = {
+        let mut step = Step::new(&mut progress);
+        step.say("uninstall: reading the inventory");
+        step.started
+    };
     let before = inventory(sources);
     warnings.extend(before.warnings.iter().map(|w| format!("inventory: {w}")));
     let entry = find_entry(&before.doc, program_id)?;
@@ -1742,14 +1879,20 @@ fn uninstall_in(
             })
         })
         .unwrap_or_default();
-    step.done(&format!(
-        "uninstall: target {} ({}), {} co-product candidate(s)",
+    progress(&format!(
+        "uninstall: target {} ({}), {} co-product candidate(s) ({} ms)",
         entry.program_id,
         entry.display_name,
-        co_candidates.len()
+        co_candidates.len(),
+        started.elapsed().as_millis()
     ));
 
-    step.say("uninstall: running the quiet uninstaller and waiting for it");
+    let run_started = Instant::now();
+    if hooks.quiet {
+        progress("uninstall: running the quiet uninstaller and waiting for it");
+    } else {
+        progress("uninstall: running the uninstaller and waiting for it");
+    }
     let request = RunRequest {
         entry,
         main_exes: &main_exes,
@@ -1757,14 +1900,42 @@ fn uninstall_in(
         before: Some(&before.doc.entries),
         command,
     };
-    let report = purge_inventory::runner::run_uninstall(
-        host,
-        sources.reg,
-        sources.fs,
-        sources.sys,
-        &request,
-        options,
-    )
+    let report = {
+        let display_name = entry.display_name.clone();
+        let grace = hooks.grace;
+        let check_stop = || grace.is_some_and(GraceRunGuard::should_stop);
+        let mut on_wait = |event: WaitEvent| {
+            if let Some(guard) = grace {
+                match event {
+                    WaitEvent::ArpGraceStarted { .. } => guard.enter_grace(),
+                    WaitEvent::ArpGraceResumed
+                    | WaitEvent::ArpGraceLeft
+                    | WaitEvent::ArpRemoved { .. }
+                    | WaitEvent::ArpGraceEnded { .. } => guard.leave_grace(),
+                }
+            }
+            if let Some((line, grace_secs)) = format_wait_event(&display_name, event) {
+                if let Some(cb) = hooks.on_wait_line.as_deref_mut() {
+                    cb(&line, grace_secs);
+                } else {
+                    progress(&line);
+                }
+            }
+        };
+        let mut runner_hooks = RunHooks {
+            on_wait: Some(&mut on_wait),
+            stop_grace: grace.map(|_| &check_stop as &dyn Fn() -> bool),
+        };
+        purge_inventory::runner::run_uninstall_with(
+            host,
+            sources.reg,
+            sources.fs,
+            sources.sys,
+            &request,
+            options,
+            &mut runner_hooks,
+        )
+    }
     .map_err(|e| match e {
         RunError::NoQuietCommand(q) => PipelineError::Precondition(format!(
             "{} has no usable quiet uninstall command ({q}); nothing was run",
@@ -1773,8 +1944,8 @@ fn uninstall_in(
     })?;
     warnings.extend(report.warnings.iter().map(|w| format!("uninstall: {w}")));
     let doc = &report.doc;
-    step.done(&format!(
-        "uninstall: outcome {:?}, exit code {}, verify-gone {}",
+    progress(&format!(
+        "uninstall: outcome {:?}, exit code {}, verify-gone {} ({} ms)",
         doc.outcome,
         doc.exit_code
             .map_or_else(|| "none".to_owned(), |c| c.to_string()),
@@ -1782,7 +1953,8 @@ fn uninstall_in(
             "passed"
         } else {
             "failed"
-        }
+        },
+        run_started.elapsed().as_millis()
     ));
     if !doc.verify_gone.is_passed() {
         warnings.push(format!(

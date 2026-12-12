@@ -15,6 +15,12 @@ pub const LEFTOVERS_SOME: &str = "Some";
 pub const LEFTOVERS_PROTECTED: &str = "Protected";
 /// The Leftovers chip of a part of another program with no forecast.
 pub const LEFTOVERS_SHARED: &str = "Shared";
+/// Shown on a program row and its details pane when its uninstaller finished and scheduled the
+/// rest of the removal for the next restart, until the program leaves the installed list.
+pub const REMOVAL_FINISHES_AFTER_RESTART: &str = "Removal finishes after restart";
+/// Short status chip in the Expected leftovers column for a program whose removal finishes after a
+/// restart (fits the fixed column width without clipping).
+pub const PENDING_REBOOT_CHIP: &str = "Pending restart";
 
 /// The page's title.
 pub const TITLE: &str = "Programs";

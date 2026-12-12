@@ -49,6 +49,7 @@ impl Handler for ProgressProbe {
             phase: "scan".into(),
             done: 1,
             total: None,
+            grace_wait_secs: None,
         };
         let note = match call {
             PipeCall::LeftoversScan(_) => ServerNotification::ScanProgress(progress),

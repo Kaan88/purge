@@ -77,6 +77,7 @@ pub fn run<H: Handler>(
         phase: "restore".to_owned(),
         done: 0,
         total: Some(preview.put_back.len() as u64),
+        grace_wait_secs: None,
     }));
     let result = backend.undo(&preview).map_err(BackendError::into_error)?;
     value!(&result)

@@ -250,12 +250,22 @@ fn stamp(m: &Model, v: &mut View, pv: &UninstallPageView, now: std::time::Instan
             .map(|r| r.state)
             .unwrap_or(StepState::Pending)
     };
-    // The elapsed time counts from the uninstaller's start, not from the security prompt.
-    let running = state(UninstallStep::Run) == StepState::Active && !pv.awaiting_prompt;
-    match (running, s.run_since) {
+    // The elapsed time counts from the uninstaller's start, not from the security prompt. It
+    // keeps running unseen while the post-exit ARP wait shows its own countdown, so a run that
+    // becomes active again after leaving that wait continues its elapsed time (the stepper and
+    // the accessibility descriptions read `run_since` only while no ARP wait shows).
+    let started = state(UninstallStep::Run) == StepState::Active && !pv.awaiting_prompt;
+    match (started, s.run_since) {
         (true, None) => s.run_since = Some(now),
         (true, Some(_)) => {}
         (false, Some(_)) => s.run_since = None,
+        (false, None) => {}
+    }
+    let waiting_arp = state(UninstallStep::Run) == StepState::Active && pv.arp_wait_secs.is_some();
+    match (waiting_arp, s.wait_since) {
+        (true, None) => s.wait_since = Some(now),
+        (true, Some(_)) => {}
+        (false, Some(_)) => s.wait_since = None,
         (false, None) => {}
     }
     if s.gone_at.is_none() && state(UninstallStep::CheckGone) == StepState::Done {
@@ -509,12 +519,27 @@ fn stage_lines(m: &Model, v: &View, pv: &UninstallPageView) -> (Vec<Stage>, Vec<
     let lines = list
         .iter()
         .map(|s| {
-            if s.state == StageState::Busy
-                && s.kind == stages::StageKind::Step(UninstallStep::Run)
-                && let Some(since) = v.run.run_since
+            if s.state == StageState::Busy && s.kind == stages::StageKind::Step(UninstallStep::Run)
             {
-                let secs = since.elapsed().as_secs();
-                return format!("{:02}:{:02} elapsed", secs / 60, secs % 60);
+                if let Some(grace_secs) = pv.arp_wait_secs {
+                    if pv.stopping_wait {
+                        return strings::STOPPING_WAIT.to_owned();
+                    }
+                    let elapsed = v
+                        .run
+                        .wait_since
+                        .map_or(0, |since| since.elapsed().as_secs());
+                    let left = grace_secs.saturating_sub(elapsed);
+                    return format!(
+                        "Waiting for Windows \u{b7} {:02}:{:02} left",
+                        left / 60,
+                        left % 60
+                    );
+                }
+                if let Some(since) = v.run.run_since {
+                    let secs = since.elapsed().as_secs();
+                    return format!("{:02}:{:02} elapsed", secs / 60, secs % 60);
+                }
             }
             // Recorded: how many entries it read (mockup "412 entries read").
             if s.kind == stages::StageKind::Step(UninstallStep::Record)
@@ -570,8 +595,8 @@ fn stepper_card(
         &steps,
         stepper::Look::new(ui.hc),
     );
-    // The busy ring turns by itself; the elapsed time needs a frame each second.
-    if v.run.run_since.is_some() {
+    // The busy ring turns by itself; the elapsed time and wait countdown need a frame each second.
+    if v.run.run_since.is_some() || v.run.wait_since.is_some() {
         let next = ui.cx.now() + std::time::Duration::from_millis(1000);
         ui.cx.anim().wake_at(next);
     }
@@ -600,12 +625,17 @@ fn stepper_card(
             &name,
             false,
         );
-        // The ticking elapsed time stays out of the tree (it would change the description, and
-        // rebuild the tree, every second): the busy uninstaller is described by its state word.
-        let ticking = s.state == StageState::Busy
+        // The ticking elapsed/countdown time stays out of the tree (it would change the
+        // description, and rebuild the tree, every second).
+        let ticking_run = s.state == StageState::Busy
             && s.kind == stages::StageKind::Step(UninstallStep::Run)
             && v.run.run_since.is_some();
-        if ticking {
+        let ticking_wait = s.state == StageState::Busy
+            && s.kind == stages::StageKind::Step(UninstallStep::Run)
+            && pv.arp_wait_secs.is_some();
+        if ticking_wait {
+            ui.describe(s.detail.as_deref().unwrap_or(stages::RUN_DETAIL_WAITING));
+        } else if ticking_run {
             ui.describe(&words.sub_line(state_of(s.state)));
         } else {
             ui.describe(&lines[k]);
@@ -633,6 +663,9 @@ fn run_view(ui: &mut Ui, m: &Model, v: &mut View, pv: &UninstallPageView, r: Rec
     let side_w = if two { SIDE_W } else { r.w };
     let main_w = if two { r.w - SIDE_W - GAP } else { r.w };
     let mut y = r.y;
+    if let Some(h) = arp_wait_notice(ui, v, pv, r.x, y, main_w) {
+        y += h + GAP;
+    }
     if let Some(h) = running_notice(ui, pv, r.x, y, main_w) {
         y += h + GAP;
     }
@@ -648,6 +681,72 @@ fn run_view(ui: &mut Ui, m: &Model, v: &mut View, pv: &UninstallPageView, r: Rec
     let log_top = if two { y } else { sy };
     let log_h = (r.bottom() - log_top).max(150.0);
     log_card(ui, m, v, pv, Rect::new(r.x, log_top, main_w, log_h));
+}
+
+/// Post-exit ARP grace wait banner: shown once the uninstaller process tree has finished while
+/// Windows still lists the program, with a live countdown and "Stop waiting" to check what is left
+/// early (ArpStayed path; never cancels or kills the uninstaller).
+fn arp_wait_notice(
+    ui: &mut Ui,
+    v: &View,
+    pv: &UninstallPageView,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> Option<f32> {
+    let grace_secs = pv.arp_wait_secs?;
+    let pal = ui.pal;
+    let c =
+        mdshared_ui::infobar::severity_colors_with(Severity::Info, &pal, ui.hc, InfoFill::Fixed);
+    let bw = ui.small_button_w(strings::ACTION_STOP_WAITING, None);
+    let tw = (w - 12.0 - 26.0 - 12.0 - bw - 12.0).max(80.0);
+    let (drawn_text, a11y_text) = if pv.stopping_wait {
+        (
+            strings::WAIT_ARP_STOPPING.to_owned(),
+            strings::WAIT_ARP_STOPPING.to_owned(),
+        )
+    } else {
+        let elapsed = v
+            .run
+            .wait_since
+            .map_or(0, |since| since.elapsed().as_secs());
+        let left = grace_secs.saturating_sub(elapsed);
+        let tail = pv.stop_wait_note.unwrap_or(strings::WAIT_ARP_HINT);
+        (
+            format!(
+                "{} ({:02}:{:02} left). {tail}",
+                strings::WAIT_ARP_BANNER,
+                left / 60,
+                left % 60
+            ),
+            format!("{}. {tail}", strings::WAIT_ARP_BANNER),
+        )
+    };
+    let th =
+        ui.p.paragraph_height(Face::Ui, 13.0, tw, &drawn_text)
+            .max(18.0);
+    let r = Rect::new(x, y, w, (th + 18.0).max(44.0));
+    crate::paint::frame(ui.p, r, 5.0, c.fill, c.line);
+    let ink = if ui.hc { pal.text } else { c.ink };
+    ui.p.icon(glyph::CLOCK, 16.0, r.x + 20.0, r.y + 18.0, ink);
+    let tx = r.x + 12.0 + 26.0;
+    ui.p.paragraph(Face::Ui, 13.0, tx, r.y + 9.0, tw, &drawn_text, pal.text);
+    ui.reg(
+        id("ArpWaitText"),
+        Rect::new(tx, r.y + 9.0, tw, th),
+        Role::Text,
+        &a11y_text,
+        false,
+    );
+    ui.button(
+        id("StopWaitingButton"),
+        Rect::new(r.right() - 12.0 - bw, r.cy() - 13.0, bw, 26.0),
+        strings::ACTION_STOP_WAITING,
+        Style::Standard,
+        None,
+        !pv.stopping_wait,
+    );
+    Some(r.h)
 }
 
 /// "Firefox is still open…" as the mockup's warn notice (`.notice.warn`, the window glyph), with
@@ -698,11 +797,14 @@ fn command_card(ui: &mut Ui, m: &Model, pv: &UninstallPageView, r: Rect) -> f32 
     let run_row = pv.steps.iter().find(|s| s.step == UninstallStep::Run);
     let run = run_row.map_or(StepState::Pending, |s| s.state);
     // While the security prompt is up nothing runs: no "is running", no moving bar.
-    let running = run == StepState::Active && !pv.awaiting_prompt;
+    // Once the uninstaller exits and enters the post-exit ARP wait, it has already run.
+    let waiting_arp = run == StepState::Active && pv.arp_wait_secs.is_some();
+    let running = run == StepState::Active && !pv.awaiting_prompt && !waiting_arp;
     let x = r.x + PAD_X;
     let w = r.w - 2.0 * PAD_X;
     let title = match run {
         StepState::Active if running => "Command Purge is running",
+        StepState::Active if waiting_arp => "Command Purge ran",
         StepState::Active | StepState::Pending => "Command Purge will run",
         _ => "Command Purge ran",
     };
@@ -814,7 +916,7 @@ fn command_card(ui: &mut Ui, m: &Model, pv: &UninstallPageView, r: Rect) -> f32 
     y += well_h + 10.0;
     // The mockup's `.prog`: 3 high, the accent moving over the track while the uninstaller runs.
     let bar = Rect::new(x, y, w, 3.0);
-    if running {
+    if running || waiting_arp {
         ui.progress(id("StepProgress"), bar, None, title);
     } else {
         ui.p.rbox(bar, 1.5, pal.hover);

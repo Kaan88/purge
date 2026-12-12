@@ -68,8 +68,27 @@ pub fn consent_shown(code: &str) -> String {
 pub const CONFIRMED_GONE: &str = "Confirmed gone";
 /// Check step: not gone.
 pub const PARTS_REMAIN: &str = "Some parts remain";
+/// Check step: not gone yet because the uninstaller scheduled removal after a restart.
+pub const PARTS_REMAIN_REBOOT: &str = "Removal finishes after restart";
 /// Check step after a failed broker run, when the cleanup is forced.
 pub const NOT_CHECKED_FAILED: &str = "Not checked: the uninstaller failed";
+/// Post-exit ARP grace wait: action button to end the wait early.
+pub const ACTION_STOP_WAITING: &str = "Stop waiting";
+/// Post-exit ARP grace wait: stepper detail once "Stop waiting" was clicked.
+pub const STOPPING_WAIT: &str = "Stopping wait\u{2026}";
+/// Post-exit ARP grace wait: status line in the waiting banner.
+pub const WAIT_ARP_BANNER: &str =
+    "Uninstaller finished \u{b7} waiting for Windows to update its list";
+/// Post-exit ARP grace wait: hint beside "Stop waiting".
+pub const WAIT_ARP_HINT: &str = "You can stop waiting to check for leftovers now.";
+/// Post-exit ARP grace wait: text shown after "Stop waiting" is clicked.
+pub const WAIT_ARP_STOPPING: &str = "Stopping the wait and checking what is left\u{2026}";
+/// Post-exit ARP grace wait: plain line shown when `uninstall.stop_wait` could not stop the wait
+/// (send failure, older server error, or `stopped: false`).
+pub const STOP_WAIT_CONTINUED: &str = "Could not stop waiting; the wait continues.";
+/// Run log line when the server confirms "Stop waiting".
+pub const LOG_STOP_WAITING: &str =
+    "Stopped waiting for Windows to update the installed programs list.";
 /// Find step running.
 pub const LOOKING_FOR_LEFTOVERS: &str = "Looking for what it left";
 /// Ready step.
@@ -119,6 +138,10 @@ pub const WRONG_PART_TITLE: &str = "The wrong part was asked to run this.";
 pub const RESTART_TITLE: &str = "A restart is needed.";
 /// Bar: a restart.
 pub const RESTART_MESSAGE: &str = "The uninstaller asked Windows to finish after the next restart. Purge does not restart the PC.";
+/// Bar: the uninstaller exited with the ARP entry still present and scheduled removal for reboot.
+pub const REBOOT_FINISHES_TITLE: &str = "The uninstaller finishes after a restart.";
+/// Bar: reboot-pending removal message.
+pub const REBOOT_FINISHES_MESSAGE: &str = "Windows will finish removing this program after the next restart. Purge does not restart the PC, and checks what is left in forced mode meanwhile.";
 /// Bar: cancelled.
 pub const STOPPED_TITLE: &str = "Uninstall stopped.";
 /// Bar: cancelled.
@@ -474,6 +497,8 @@ pub fn run_subtitle(position: Option<(usize, usize)>, cancelled: bool, elevated:
 
 /// The Queue card's line for the program running now, by its step.
 pub const NOW_RECORDING: &str = "Recording what it registered";
+/// The uninstaller exited and Purge waits for Windows to update its installed list.
+pub const NOW_WAITING_WINDOWS: &str = "Waiting for Windows";
 /// The program's leftovers are scanned.
 pub const NOW_SCANNING: &str = "Scanning for leftovers";
 /// The scan is in.

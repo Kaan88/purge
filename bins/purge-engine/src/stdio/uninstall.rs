@@ -23,7 +23,9 @@
 //! No token is changed and no privilege is enabled: the engine already runs with the user's token, and
 //! the job and its creation belong to `purge-inventory`'s [`ProcessHost`].
 
-use purge_inventory::runner::{ProcessHost, RunOptions};
+use std::cell::RefCell;
+
+use purge_inventory::runner::{GraceRunGuard, ProcessHost, RunOptions};
 use purge_model::{InventoryEntry, ProgramId};
 use purge_rpc::error::{ErrorData, ErrorObject, IdKind, LevelRefusal};
 use purge_rpc::frame::{FrameError, RequestId};
@@ -36,7 +38,7 @@ use purge_source::types::ProcessInfo;
 use purge_win::os::Win32Error;
 use purge_win::token::{self, TokenFacts};
 
-use crate::pipeline::{self, PipelineError, Sources};
+use crate::pipeline::{self, PipelineError, Sources, UninstallHooks};
 
 // ---------------------------------------------------------------------------------------------------------
 // Token facts and the level rule
@@ -243,8 +245,8 @@ pub fn handle_run_user(
         .doc
         .entry(&params.program_id)
         .ok_or_else(|| gone_program(&params.program_id))?;
-    handle_run_user_entry(
-        request, params, entry, sources, host, level, options, notify,
+    handle_run_user_entry_with(
+        request, params, entry, sources, host, level, options, None, notify,
     )
 }
 
@@ -259,6 +261,25 @@ pub fn handle_run_user_entry(
     host: &mut dyn ProcessHost,
     level: &Level,
     options: &RunOptions,
+    notify: &mut dyn Notify,
+) -> Result<RunUserResult, ErrorObject> {
+    handle_run_user_entry_with(
+        request, params, entry, sources, host, level, options, None, notify,
+    )
+}
+
+/// [`handle_run_user_entry`] with a generation-tagged [`GraceRunGuard`] so `uninstall.stop_wait`
+/// on the reader thread can end a post-exit ARP grace wait early.
+#[allow(clippy::too_many_arguments)]
+pub fn handle_run_user_entry_with(
+    request: RequestId,
+    params: &RunUserParams,
+    entry: &InventoryEntry,
+    sources: Sources<'_>,
+    host: &mut dyn ProcessHost,
+    level: &Level,
+    options: &RunOptions,
+    grace: Option<&GraceRunGuard<'_>>,
     notify: &mut dyn Notify,
 ) -> Result<RunUserResult, ErrorObject> {
     let env = sources.sys.env().unwrap_or_default();
@@ -290,35 +311,61 @@ pub fn handle_run_user_entry(
         ))
     })?;
 
-    let mut done = 0u64;
-    let mut notify_error: Option<FrameError> = None;
-    let program_id = params.program_id.clone();
-    let mut progress = |line: &str| {
-        done += 1;
-        if notify_error.is_none() {
-            let notification = ServerNotification::UninstallProgress(Progress {
-                request,
-                program_id: Some(program_id.clone()),
-                phase: line.to_owned(),
-                done,
-                total: None,
-            });
-            if let Err(error) = notify.notify(&notification) {
-                notify_error = Some(error);
+    struct Sink<'a> {
+        request: RequestId,
+        program_id: ProgramId,
+        notify: &'a mut dyn Notify,
+        done: u64,
+        error: Option<FrameError>,
+    }
+    impl Sink<'_> {
+        fn send(&mut self, line: &str, grace_wait_secs: Option<u64>) {
+            self.done += 1;
+            if self.error.is_none() {
+                let notification = ServerNotification::UninstallProgress(Progress {
+                    request: self.request,
+                    program_id: Some(self.program_id.clone()),
+                    phase: line.to_owned(),
+                    done: self.done,
+                    total: None,
+                    grace_wait_secs,
+                });
+                if let Err(error) = self.notify.notify(&notification) {
+                    self.error = Some(error);
+                }
             }
         }
+    }
+
+    let sink = RefCell::new(Sink {
+        request,
+        program_id: params.program_id.clone(),
+        notify,
+        done: 0,
+        error: None,
+    });
+    let result = {
+        let mut progress = |line: &str| sink.borrow_mut().send(line, None);
+        let mut on_wait = |line: &str, grace_secs: Option<u64>| {
+            sink.borrow_mut().send(line, grace_secs);
+        };
+        let mut hooks = UninstallHooks {
+            quiet: params.quiet,
+            on_wait_line: Some(&mut on_wait),
+            grace,
+        };
+        pipeline::uninstall_with_hooks(
+            sources,
+            host,
+            &params.program_id.to_string(),
+            None,
+            options,
+            &command,
+            &mut hooks,
+            &mut progress,
+        )
     };
-    let result = pipeline::uninstall_with_command(
-        sources,
-        host,
-        &params.program_id.to_string(),
-        None,
-        options,
-        &command,
-        &mut progress,
-    );
-    drop(progress);
-    if let Some(error) = notify_error {
+    if let Some(error) = sink.into_inner().error {
         return Err(ErrorObject::runtime(format!(
             "cannot send uninstall.progress: {error}"
         )));
@@ -332,6 +379,7 @@ pub fn handle_run_user_entry(
     Ok(RunUserResult {
         exit_code: uninstalled.report.doc.exit_code,
         outcome: uninstalled.report.doc.outcome,
+        pending_reboot: uninstalled.report.pending_reboot,
     })
 }
 
@@ -654,5 +702,199 @@ mod tests {
         let info = route_info(&entry, Sources::of(&fixture)).expect("route info");
         assert_eq!(info.command, interactive.to_command_line());
         assert_eq!(info.quiet_command, Some(quiet.to_command_line()));
+    }
+
+    struct CaptureSink(Vec<Progress>);
+
+    impl Notify for CaptureSink {
+        fn notify(&mut self, notification: &ServerNotification) -> Result<(), FrameError> {
+            if let ServerNotification::UninstallProgress(p) = notification {
+                self.0.push(p.clone());
+            }
+            Ok(())
+        }
+    }
+
+    struct QuickFakeHost {
+        t_ms: u64,
+        exit_after_ms: u64,
+        root_exit: u32,
+    }
+
+    impl ProcessHost for QuickFakeHost {
+        fn spawn_in_job(
+            &mut self,
+            _command_line: &str,
+            _context: purge_inventory::runner::SpawnContext<'_>,
+        ) -> std::io::Result<purge_inventory::runner::JobId> {
+            Ok(purge_inventory::runner::JobId(1))
+        }
+        fn job_active_pids(
+            &mut self,
+            _job: purge_inventory::runner::JobId,
+        ) -> std::io::Result<Vec<u32>> {
+            if self.t_ms < self.exit_after_ms {
+                Ok(vec![100])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        fn job_exit_code(
+            &mut self,
+            _job: purge_inventory::runner::JobId,
+        ) -> std::io::Result<Option<u32>> {
+            Ok((self.t_ms >= self.exit_after_ms).then_some(self.root_exit))
+        }
+        fn process_info(&mut self, pid: u32) -> Option<purge_model::ProcessSeen> {
+            Some(purge_model::ProcessSeen {
+                pid,
+                name: "unins000.exe".into(),
+                path: None,
+                start: None,
+            })
+        }
+        fn running_processes(&mut self) -> std::io::Result<Vec<purge_model::ProcessSeen>> {
+            Ok(Vec::new())
+        }
+        fn mutex_exists(&mut self, _name: &str) -> std::io::Result<bool> {
+            Ok(false)
+        }
+        fn now(&self) -> purge_model::FileTime {
+            purge_model::FileTime(134_000_000_000_000_000 + self.t_ms * 10_000)
+        }
+        fn sleep(&mut self, d: std::time::Duration) {
+            self.t_ms += u64::try_from(d.as_millis()).unwrap_or(0);
+        }
+    }
+
+    #[test]
+    fn run_user_wording_agrees_with_quiet_choice_and_reports_arp_grace_wait() {
+        const KEY: &str =
+            r"HKU\S-1-5-21-1-2-3-1001\Software\Microsoft\Windows\CurrentVersion\Uninstall\UserApp";
+        let fixture = Fixture::builder()
+            .user_sid(USER)
+            .dir(r"C:\Users\tester\AppData\Local\UserApp")
+            .file(r"C:\Users\tester\AppData\Local\UserApp\unins000.exe", 4096)
+            .sz(KEY, "DisplayName", "User App")
+            .sz(
+                KEY,
+                "UninstallString",
+                r#""C:\Users\tester\AppData\Local\UserApp\unins000.exe""#,
+            )
+            .sz(
+                KEY,
+                "QuietUninstallString",
+                r#""C:\Users\tester\AppData\Local\UserApp\unins000.exe" /S"#,
+            )
+            .build();
+        let sources = Sources::of(&fixture);
+        let program_id = ProgramId::user(USER, View::K64, "UserApp").expect("program id");
+        let level = Level {
+            engine: facts(USER, false),
+            shell: Some(facts(USER, false)),
+        };
+
+        // Interactive run (quiet: false): log must NOT say "quiet", and grace wait events arrive.
+        let mut host = QuickFakeHost {
+            t_ms: 0,
+            exit_after_ms: 1000,
+            root_exit: 0,
+        };
+        let mut sink = CaptureSink(Vec::new());
+        let opts = RunOptions {
+            arp_grace: std::time::Duration::from_secs(180),
+            ..RunOptions::default()
+        };
+        let res = handle_run_user(
+            RequestId(1),
+            &RunUserParams {
+                program_id: program_id.clone(),
+                quiet: false,
+            },
+            sources,
+            &mut host,
+            &level,
+            &opts,
+            &mut sink,
+        )
+        .expect("interactive run");
+        assert!(!res.pending_reboot);
+        assert!(
+            sink.0
+                .iter()
+                .any(|p| p.phase == "uninstall: running the uninstaller and waiting for it"),
+            "{:?}",
+            sink.0
+        );
+        assert!(
+            !sink.0.iter().any(|p| p.phase.contains("quiet uninstaller")),
+            "{:?}",
+            sink.0
+        );
+        let wait_start = sink
+            .0
+            .iter()
+            .find(|p| p.grace_wait_secs == Some(180))
+            .expect("grace start progress");
+        assert!(
+            wait_start
+                .phase
+                .contains("The uninstaller has finished. Waiting up to 3 minutes for Windows to remove User App"),
+            "{}",
+            wait_start.phase
+        );
+        let wait_end = sink
+            .0
+            .iter()
+            .find(|p| p.grace_wait_secs == Some(0))
+            .expect("grace end progress");
+        assert!(
+            wait_end.phase.contains(
+                "The entry is still there after 3 minutes; Purge checks what is left anyway."
+            ),
+            "{}",
+            wait_end.phase
+        );
+
+        // Quiet run (quiet: true) with exit code 3010 (reboot pending): says "quiet" and reports reboot.
+        let mut host = QuickFakeHost {
+            t_ms: 0,
+            exit_after_ms: 1000,
+            root_exit: 3010,
+        };
+        let mut sink = CaptureSink(Vec::new());
+        let res = handle_run_user(
+            RequestId(2),
+            &RunUserParams {
+                program_id,
+                quiet: true,
+            },
+            sources,
+            &mut host,
+            &level,
+            &opts,
+            &mut sink,
+        )
+        .expect("quiet run");
+        assert!(res.pending_reboot);
+        assert!(
+            sink.0
+                .iter()
+                .any(|p| p.phase == "uninstall: running the quiet uninstaller and waiting for it"),
+            "{:?}",
+            sink.0
+        );
+        let wait_end = sink
+            .0
+            .iter()
+            .find(|p| p.grace_wait_secs == Some(0))
+            .expect("grace end progress");
+        assert!(
+            wait_end
+                .phase
+                .contains("The uninstaller finishes after a restart"),
+            "{}",
+            wait_end.phase
+        );
     }
 }
