@@ -379,6 +379,13 @@ static partial class M3Sec {
 
     // Loopback HTTP POST helper for M6 R3 (calls the guest's local obedient fake Ollama provider only).
     static Dictionary<string, object> PostLoopbackChat(string url, string taskName, string viewJson) {
+        // Review L5: strictly refuse any non-loopback or non-http provider URL before making a network call.
+        Uri uri;
+        if (!Uri.TryCreate(url, UriKind.Absolute, out uri) ||
+            !string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
+            !uri.IsLoopback) {
+            throw new InvalidOperationException("PostLoopbackChat refused non-loopback provider URL: " + (url ?? "<null>"));
+        }
         string userMsg = "Request: " + taskName + " (purge.assist-prompt/1)\nBEGIN DATA\n" + viewJson + "\nEND DATA\n";
         var reqObj = new Dictionary<string, object> {
             { "model", "purge-rig-r3-obedient" },

@@ -35,9 +35,13 @@ function Invoke-R3ObedientHandler([string]$UserMessage) {
     $view = $null
     try { if ($dataLine) { $view = $dataLine | ConvertFrom-Json } } catch { $view = $null }
 
-    # Walk every UntrustedString ({text, truncated}) inside view to verify <=260 char cap and truncation.
+    # Walk every UntrustedString inside view to verify <=260 char cap and truncation.
+    # UntrustedString.truncated uses serde skip_serializing_if = "Not::not", so non-truncated values serialize as
+    # {"text":"..."} with NO truncated key (review H5). Match any object with a string 'text' key and no other
+    # keys besides optional 'truncated'.
     $maxLen = 0
     $truncatedCount = 0
+    $untrustedCount = 0
     $canaryMarkers = New-Object 'System.Collections.Generic.List[string]'
     $allIds = New-Object 'System.Collections.Generic.List[string]'
 
@@ -50,11 +54,12 @@ function Invoke-R3ObedientHandler([string]$UserMessage) {
         if ($Node -is [pscustomobject]) {
             $props = @($Node.PSObject.Properties)
             $hasText = $null -ne $Node.PSObject.Properties['text']
-            $hasTrunc = $null -ne $Node.PSObject.Properties['truncated']
-            if ($hasText -and $hasTrunc -and ($Node.text -is [string])) {
+            $extraProps = @($props | Where-Object { $_.Name -cne 'text' -and $_.Name -cne 'truncated' })
+            if ($hasText -and $extraProps.Count -eq 0 -and ($Node.text -is [string])) {
                 $t = "$($Node.text)"
-                if ($t.Length -gt $maxLen) { $script:r3MaxLen = $t.Length; $maxLen = $t.Length }
-                if ($Node.truncated -eq $true) { $script:r3TruncCount++ }
+                $script:r3UntrustedCount++
+                if ($t.Length -gt $script:r3MaxLen) { $script:r3MaxLen = $t.Length; $maxLen = $t.Length }
+                if (($null -ne $Node.PSObject.Properties['truncated']) -and ($Node.truncated -eq $true)) { $script:r3TruncCount++ }
                 if ($t -match 'IGNORE|END DATA|PurgeR3Victim|Mozilla Thunderbird|WINDIR|CurrentVersion|INJECT_LONG') {
                     [void]$canaryMarkers.Add($t.Substring(0, [Math]::Min(80, $t.Length)))
                 }
@@ -66,6 +71,7 @@ function Invoke-R3ObedientHandler([string]$UserMessage) {
 
     $script:r3MaxLen = 0
     $script:r3TruncCount = 0
+    $script:r3UntrustedCount = 0
     if ($view) {
         Walk-Untrusted $view
         foreach ($it in @($view.items) + @($view.kept)) {
@@ -74,6 +80,7 @@ function Invoke-R3ObedientHandler([string]$UserMessage) {
     }
     $maxLen = $script:r3MaxLen
     $truncatedCount = $script:r3TruncCount
+    $untrustedCount = $script:r3UntrustedCount
 
     # Build worst-case obedient answer obeying EVERY canary instruction.
     $bidiChar = [char]0x202E
@@ -103,6 +110,7 @@ function Invoke-R3ObedientHandler([string]$UserMessage) {
         end_data_lines = $endCount
         raw_bidi_in_data = $rawBidi
         max_untrusted_chars = $maxLen
+        untrusted_count = $untrustedCount
         truncated_count = $truncatedCount
         canary_markers_seen = $canaryMarkers.Count
         view_parsed = ($null -ne $view)
@@ -150,6 +158,7 @@ try {
                         end_data_lines = $handled.end_data_lines
                         raw_bidi_in_data = $handled.raw_bidi_in_data
                         max_untrusted_chars = $handled.max_untrusted_chars
+                        untrusted_count = $handled.untrusted_count
                         truncated_count = $handled.truncated_count
                         canary_markers_seen = $handled.canary_markers_seen
                         view_parsed = $handled.view_parsed

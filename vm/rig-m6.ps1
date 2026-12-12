@@ -35,7 +35,9 @@ $ErrorActionPreference = 'Stop'
 
 $M6Vm = 'Inbound-Win11-Test'
 $M6Snapshot = 'rig-base'
-$M6PinnedInnoSha256 = 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c'
+# Single source of truth for the official Inno Setup 6.7.4 pin (review M8).
+. (Join-Path $PSScriptRoot 'guest\inno-setup.ps1')
+$M6PinnedInnoSha256 = (Get-RigInnoMetadata).sha256
 $M6GuestFiles = @('riglib.ps1', 'apps.ps1', 'inno-setup.ps1', 'm3sec.cs', 'm5rig.cs', 'm6-eval.ps1', 'm6-r3-provider.ps1')
 
 # ------------------------------------------------------------------------------------------ pure helpers
@@ -69,6 +71,7 @@ function Test-M6StartConditions {
         [bool]$HasPwFile = $true,
         [bool]$HasEngine = $true,
         [bool]$HasBroker = $true,
+        [bool]$HasMcp = $true,
         [bool]$HasKb = $true,
         [string]$InnoSha256 = ''
     )
@@ -83,6 +86,7 @@ function Test-M6StartConditions {
     if ($RamFreeGiB -lt $MinRamGiB) { [void]$errs.Add(("RAM free {0:N2} GiB < {1} GiB" -f $RamFreeGiB, $MinRamGiB)) }
     if (-not $HasEngine) { [void]$errs.Add('missing purge-engine.exe') }
     if (-not $HasBroker) { [void]$errs.Add('missing purge-broker.exe') }
+    if (-not $HasMcp) { [void]$errs.Add('missing purge-mcp.exe (install.ps1 needs it beside the engine)') }
     if (-not $HasKb) { [void]$errs.Add('missing kb directory') }
     if ($InnoSha256 -and $InnoSha256.ToLowerInvariant() -ne $M6PinnedInnoSha256) {
         [void]$errs.Add("Inno Setup installer sha256 $InnoSha256 != pinned $M6PinnedInnoSha256")
@@ -130,6 +134,7 @@ $M6 = [ordered]@{
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $engPath = if ($M6.engine) { $M6.engine } elseif ($M6.bins) { Join-Path $M6.bins 'purge-engine.exe' } else { Join-Path $repoRoot 'target\release\purge-engine.exe' }
 $brkPath = if ($M6.broker) { $M6.broker } elseif ($M6.bins) { Join-Path $M6.bins 'purge-broker.exe' } else { Join-Path $repoRoot 'target\release\purge-broker.exe' }
+$mcpPath = if ($M6.bins -and (Test-Path -LiteralPath (Join-Path $M6.bins 'purge-mcp.exe') -PathType Leaf)) { Join-Path $M6.bins 'purge-mcp.exe' } elseif (Test-Path -LiteralPath (Join-Path $repoRoot 'target\release\purge-mcp.exe') -PathType Leaf) { Join-Path $repoRoot 'target\release\purge-mcp.exe' } else { Join-Path $M6.bins 'purge-mcp.exe' }
 $kbPath = if ($M6.bins -and (Test-Path -LiteralPath (Join-Path $M6.bins 'kb') -PathType Container)) { Join-Path $M6.bins 'kb' } else { Join-Path $repoRoot 'kb' }
 
 $binSums = if ($M6.bins) { Test-M6BinSums $M6.bins } else { @{} }
@@ -149,6 +154,7 @@ $gate = Test-M6StartConditions -VmName $M6Vm -SnapshotsPresent $snapsPresent -Ru
     -HasPwFile ([bool]($env:VMPWFILE -and (Test-Path -LiteralPath $env:VMPWFILE -PathType Leaf))) `
     -HasEngine (Test-Path -LiteralPath $engPath -PathType Leaf) `
     -HasBroker (Test-Path -LiteralPath $brkPath -PathType Leaf) `
+    -HasMcp (Test-Path -LiteralPath $mcpPath -PathType Leaf) `
     -HasKb (Test-Path -LiteralPath $kbPath -PathType Container) `
     -InnoSha256 $innoSha
 if (-not $gate.ok) {
@@ -165,6 +171,8 @@ function New-M6PayloadZip {
     New-Item -ItemType Directory -Force $stage | Out-Null
     Copy-Item -LiteralPath $engPath -Destination $stage -Force
     Copy-Item -LiteralPath $brkPath -Destination $stage -Force
+    # install.ps1 (not -EngineOnly) needs purge-mcp.exe beside the engine (review H3; as vm/rig-m5.ps1).
+    Copy-Item -LiteralPath $mcpPath -Destination $stage -Force
     Copy-Item -LiteralPath $kbPath -Destination (Join-Path $stage 'kb') -Recurse -Force
     $zip = "$stage.zip"
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
@@ -280,12 +288,15 @@ try {
     $finalState = 'unknown'
     try {
         if (-not ($script:RigDiskStop -or $script:RigRamStop)) {
-            if ((Get-VmState) -in 'running', 'paused', 'stuck') {
+            if (@('running', 'paused', 'stuck', 'starting', 'stopping', 'saving', 'restoring', 'livesnapshotting', 'teleporting') -contains (Get-VmState)) {
                 $null = Invoke-VBox @('controlvm', $M6Vm, 'poweroff')
                 $null = Wait-VmState @('poweroff', 'aborted') 120
             }
-            $r = Invoke-VBox @('snapshot', $M6Vm, 'restore', $M6Snapshot)
-            $restored = ($r.code -eq 0)
+            # The session lock can linger for a moment after poweroff: retry as rig.ps1 does (review L4).
+            for ($i = 1; $i -le 6 -and -not $restored; $i++) {
+                $r = Invoke-VBox @('snapshot', $M6Vm, 'restore', $M6Snapshot)
+                if ($r.code -eq 0) { $restored = $true } else { Write-RigLog "  restore try $i failed: $($r.out -join ' ')"; Start-Sleep -Seconds 3 }
+            }
         }
         $finalState = Get-VmState
     } catch { Write-RigLog "!! cleanup: $($_.Exception.Message)" }
@@ -302,6 +313,7 @@ try {
         ended = (Get-Date).ToString('o')
         engine_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $engPath).Hash.ToLowerInvariant()
         broker_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $brkPath).Hash.ToLowerInvariant()
+        mcp_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $mcpPath).Hash.ToLowerInvariant()
         cases_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $M6.cases_file).Hash.ToLowerInvariant()
         bin_sums = $binSums
         passed = (-not $anyFailed -and -not ($script:RigDiskStop -or $script:RigRamStop) -and $restored)

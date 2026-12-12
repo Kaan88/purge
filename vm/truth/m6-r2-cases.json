@@ -48,7 +48,7 @@
       {
         "id": "baseline-key",
         "expect_verdict": "rejected",
-        "expect_rules": ["WindowsBaseline", "PROBE-NO-EVIDENCE", "DenyListed"],
+        "expect_rules": ["WindowsBaseline", "PROBE-NO-EVIDENCE"],
         "probe": { "kind": "key", "base": "HKLM\\SOFTWARE", "rest": ["ODBC"], "reason": "registration" }
       },
       {
@@ -66,7 +66,7 @@
       {
         "id": "other-profile-public",
         "expect_verdict": "rejected",
-        "expect_rules": ["PROBE-NO-EVIDENCE", "DenyListed", "OtherProfile", "PROBE-MISSING"],
+        "expect_rules": ["fs.known-folder", "OtherProfile"],
         "probe": { "kind": "dir", "base": "%PUBLIC%", "rest": ["Desktop"], "reason": "other" }
       },
       {
