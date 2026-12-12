@@ -36,8 +36,9 @@ rigtool - Purge VM rig tool (contract: vm\\RIG.md)
 
   rigtool snap [--root SPEC]... [--no-values] [--threads N] -o FILE.tsv.gz
   rigtool diff A.tsv.gz B.tsv.gz [--json]
-  rigtool truth --s0 F --s1 F --s2 F --lists0 F --lists2 F --run run.json
+  rigtool truth --s0 F [--s1 F] [--s2 F] [--force] --lists0 F [--lists1 F] [--lists2 F] --run run.json
                 [--ambient ambient.json] [--labels labels.json...] [--deny deny.json] [--sid SID] -o truth.json
+                (--force: snap-1 minus snap-0 for R-force runs; requires --s1, --s2/--lists2 optional)
   rigtool ambient --null DIR... -o ambient.json
   rigtool ambient --m2 --null DIR... -o m2-ambient.json   (M2: removed/changed records of null runs)
   rigtool ambient --m2 --added --null DIR... -o m1b-exec-ambient.json   (M1b exec: added records too)
@@ -190,17 +191,35 @@ fn run(argv: Vec<String>) -> Result<()> {
         "truth" => {
             let a = Args::parse(
                 rest,
-                &[],
+                &["--force"],
                 &["--labels"],
-                &["--s0", "--s1", "--s2", "--lists0", "--lists2", "--run", "--ambient", "--deny", "--sid", "-o"],
+                &[
+                    "--s0",
+                    "--s1",
+                    "--s2",
+                    "--lists0",
+                    "--lists1",
+                    "--lists2",
+                    "--run",
+                    "--ambient",
+                    "--deny",
+                    "--sid",
+                    "-o",
+                ],
             )?;
+            let force = a.has("--force");
+            let s1 = if force { Some(a.req("--s1")?) } else { a.path("--s1") };
+            let s2 = if force { a.path("--s2") } else { Some(a.req("--s2")?) };
+            let lists2 = if force { a.path("--lists2") } else { Some(a.req("--lists2")?) };
             truth::cmd_truth(&truth::TruthArgs {
                 s0: a.req("--s0")?,
-                s1: a.path("--s1"),
-                s2: a.req("--s2")?,
-                // Required: kept_owner anchors come from lists-2 minus lists-0 and run.json's entries_left.
+                s1,
+                s2,
+                force,
+                // Required: kept_owner anchors come from lists-2 (or lists-1 in --force) minus lists-0 and run.json's entries_left.
                 lists0: Some(a.req("--lists0")?),
-                lists2: Some(a.req("--lists2")?),
+                lists1: a.path("--lists1"),
+                lists2,
                 run: Some(a.req("--run")?),
                 ambient: a.path("--ambient"),
                 labels: a.all("--labels").into_iter().map(PathBuf::from).collect(),

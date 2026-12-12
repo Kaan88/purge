@@ -202,11 +202,51 @@ fn s(v: &Value, k: &str) -> Option<String> {
 }
 
 /// ARP entries created by the install and still present after the uninstall.
+#[cfg(test)]
 pub fn kept_entries(run: &Value, lists0: &Value, lists2: &Value, sid: Option<&str>) -> Vec<Value> {
+    kept_entries_for_mode(run, lists0, lists2, sid, false)
+}
+
+/// [`kept_entries`], with `force` for `--force` (R-force, `snap1 - snap0`): when no uninstaller ran, the
+/// target app's own main ARP entry and any `sys: true` sub-component entries created by its install (such as
+/// a Burn bundle's hidden MSI packages) are still present in lists and `entries_left`, and are NOT
+/// `kept_owner` anchors; separate non-sys siblings (such as Python Launcher) and `post` apps still are.
+pub fn kept_entries_for_mode(
+    run: &Value,
+    lists0: &Value,
+    lists_after: &Value,
+    sid: Option<&str>,
+    force: bool,
+) -> Vec<Value> {
     let l0 = uninstall_list(lists0);
-    let l2 = uninstall_list(lists2);
+    let l2 = uninstall_list(lists_after);
     let key_of = |e: &Value| s(e, "key").map(|k| canon::fold(&canon::canon_reg(&k, sid)));
     let in0: HashSet<String> = l0.iter().filter_map(key_of).collect();
+    let mut own_force: HashSet<String> = HashSet::new();
+    if force {
+        let mut post_keys: HashSet<String> = HashSet::new();
+        if let Some(Value::Array(posts)) = run.get("post") {
+            for p in posts {
+                if let Some(k) = p.get("entry").and_then(key_of) {
+                    post_keys.insert(k);
+                }
+            }
+        }
+        if let Some(k) = run.get("main").and_then(key_of) {
+            own_force.insert(k);
+        }
+        if let Some(Value::Array(created)) = run.get("entries_created") {
+            for e in created {
+                let is_sys = e.get("sys").and_then(Value::as_bool).unwrap_or(false);
+                if is_sys
+                    && let Some(k) = key_of(e)
+                    && !post_keys.contains(&k)
+                {
+                    own_force.insert(k);
+                }
+            }
+        }
+    }
     let mut out: Vec<Value> = Vec::new();
     let mut seen = HashSet::new();
     let find2 = |k: &str| l2.iter().find(|e| key_of(e).as_deref() == Some(k)).cloned();
@@ -220,6 +260,9 @@ pub fn kept_entries(run: &Value, lists0: &Value, lists2: &Value, sid: Option<&st
                 },
                 _ => continue,
             };
+            if own_force.contains(&k) {
+                continue;
+            }
             if seen.insert(k.clone()) {
                 out.push(find2(&k).unwrap_or(obj));
             }
@@ -236,6 +279,7 @@ pub fn kept_entries(run: &Value, lists0: &Value, lists2: &Value, sid: Option<&st
     for e in &l2 {
         if let Some(k) = key_of(e)
             && !in0.contains(&k)
+            && !own_force.contains(&k)
             && seen.insert(k)
         {
             out.push(e.clone());
@@ -768,8 +812,11 @@ pub fn summarize(id: &str, items: Vec<TruthItem>) -> TruthFile {
 pub struct TruthArgs {
     pub s0: PathBuf,
     pub s1: Option<PathBuf>,
-    pub s2: PathBuf,
+    pub s2: Option<PathBuf>,
+    /// R-force mode: derive truth from `snap1 - snap0` (installed footprint) instead of `snap2 - snap0`.
+    pub force: bool,
     pub lists0: Option<PathBuf>,
+    pub lists1: Option<PathBuf>,
     pub lists2: Option<PathBuf>,
     pub run: Option<PathBuf>,
     pub ambient: Option<PathBuf>,
@@ -783,10 +830,19 @@ pub struct TruthArgs {
 
 pub fn cmd_truth(a: &TruthArgs) -> Result<()> {
     let s0 = Snap::load(&a.s0, LoadOpts::default())?;
-    let s2 = Snap::load(&a.s2, LoadOpts::default())?;
-    let s1 = match &a.s1 {
-        Some(p) => Some(Snap::load(p, LoadOpts { values: true, previews: false })?),
-        None => None,
+    let (after_snap, s1_for_label, s1_path, s2_meta) = if a.force {
+        let p1 = a.s1.as_ref().context("truth --force requires --s1")?;
+        let s1 = Snap::load(p1, LoadOpts::default())?;
+        (s1, None, Some(p1.clone()), None)
+    } else {
+        let p2 = a.s2.as_ref().context("truth requires --s2")?;
+        let s2 = Snap::load(p2, LoadOpts::default())?;
+        let s1 = match &a.s1 {
+            Some(p) => Some(Snap::load(p, LoadOpts { values: true, previews: false })?),
+            None => None,
+        };
+        let meta = json!({"file": p2.display().to_string(), "header": s2.header, "errors": s2.errors});
+        (s2, s1, a.s1.clone(), Some(meta))
     };
     let run: Value = match &a.run {
         Some(p) => jsonio::read(p)?,
@@ -796,10 +852,15 @@ pub fn cmd_truth(a: &TruthArgs) -> Result<()> {
         Some(p) => jsonio::read(p)?,
         None => Value::Null,
     };
+    let lists1: Value = match &a.lists1 {
+        Some(p) => jsonio::read(p)?,
+        None => Value::Null,
+    };
     let lists2: Value = match &a.lists2 {
         Some(p) => jsonio::read(p)?,
         None => Value::Null,
     };
+    let after_lists = if a.force && !lists1.is_null() { &lists1 } else { &lists2 };
     let sid = a
         .sid
         .clone()
@@ -820,27 +881,28 @@ pub fn cmd_truth(a: &TruthArgs) -> Result<()> {
     for p in &a.labels {
         rules.extend(load_label_rules(p)?);
     }
-    let entries = kept_entries(&run, &lists0, &lists2, sid.as_deref());
+    let entries = kept_entries_for_mode(&run, &lists0, after_lists, sid.as_deref(), a.force);
     let kept = KeptAnchors::from_entries(&entries, sid.as_deref());
-    let lab = Labeler { rig: RigRules::new(&[&s0, &s2]), ambient, rules, kept };
+    let lab = Labeler { rig: RigRules::new(&[&s0, &after_snap]), ambient, rules, kept };
 
-    let (opened, n_open) = split_containers(items::derive(&s0, &s2), &s2, &lab);
+    let (opened, n_open) = split_containers(items::derive(&s0, &after_snap), &after_snap, &lab);
     if n_open > 0 {
         eprintln!("truth: opened {n_open} container item(s) labelled by split rules");
     }
-    let (derived, n_split) = split_kept(opened, &s0, &s2, &lab);
+    let (derived, n_split) = split_kept(opened, &s0, &after_snap, &lab);
     let n_derived = derived.len();
     if n_split > 0 {
         eprintln!("truth: split {n_split} collapsed item(s) at kept_owner / user_data boundaries");
     }
-    if s0.alias_dropped + s2.alias_dropped > 0 {
+    if s0.alias_dropped + after_snap.alias_dropped > 0 {
         eprintln!(
             "truth: dropped {} records below HKU\\S-1-5-18 (a followed link to HKU\\.DEFAULT in an older snap)",
-            s0.alias_dropped + s2.alias_dropped
+            s0.alias_dropped + after_snap.alias_dropped
         );
     }
-    let mut items = label_items(derived, &lab, s1.as_ref());
-    let upd = store_updates(&lists0, &lists2);
+    let s1_ref = if a.force { Some(&after_snap) } else { s1_for_label.as_ref() };
+    let mut items = label_items(derived, &lab, s1_ref);
+    let upd = store_updates(&lists0, after_lists);
     let n_store = relabel_store_updates(&mut items, &upd);
     if n_store > 0 {
         let fams: BTreeSet<&str> = upd.iter().map(|(_, f)| f.as_str()).collect();
@@ -853,12 +915,23 @@ pub fn cmd_truth(a: &TruthArgs) -> Result<()> {
     let mut tf = summarize(&id, items);
     tf.run = run;
     tf.sid = sid.clone();
-    tf.snaps = json!({
-        "s0": {"file": a.s0.display().to_string(), "header": s0.header, "errors": s0.errors},
-        "s1": a.s1.as_ref().map(|p| p.display().to_string()),
-        "s2": {"file": a.s2.display().to_string(), "header": s2.header, "errors": s2.errors},
-        "kept_entries": lab.kept.described,
-    });
+    tf.snaps = if a.force {
+        json!({
+            "force": true,
+            "diff": "s1-s0",
+            "s0": {"file": a.s0.display().to_string(), "header": s0.header, "errors": s0.errors},
+            "s1": {"file": s1_path.as_ref().map(|p| p.display().to_string()), "header": after_snap.header, "errors": after_snap.errors},
+            "s2": a.s2.as_ref().map(|p| p.display().to_string()),
+            "kept_entries": lab.kept.described,
+        })
+    } else {
+        json!({
+            "s0": {"file": a.s0.display().to_string(), "header": s0.header, "errors": s0.errors},
+            "s1": s1_path.as_ref().map(|p| p.display().to_string()),
+            "s2": s2_meta.unwrap_or(Value::Null),
+            "kept_entries": lab.kept.described,
+        })
+    };
     if let Some(amb) = &lab.ambient {
         for r in &amb.runs {
             let n = tf.items.iter().filter(|i| i.label != "rig" && r.matches(&i.target).is_some()).count();
@@ -1256,5 +1329,46 @@ mod tests {
         let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(labels, vec!["ambient", "ambient", "leftover", "kept_owner"]);
         assert!(store_updates(&Value::Null, &l2).is_empty());
+    }
+
+    #[test]
+    fn force_kept_entries_excludes_main_and_sys_subcomponents() {
+        let run = json!({
+            "main": { "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PythonBundle", "name": "Python 3.12", "sys": false },
+            "entries_created": [
+                { "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PythonBundle", "name": "Python 3.12", "sys": false },
+                { "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{CORE}", "name": "Python 3.12 Core", "sys": true },
+                { "key": "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{LAUNCHER}", "name": "Python Launcher", "sys": false }
+            ],
+            "entries_left": [
+                { "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PythonBundle", "name": "Python 3.12", "sys": false },
+                { "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{CORE}", "name": "Python 3.12 Core", "sys": true },
+                { "key": "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{LAUNCHER}", "name": "Python Launcher", "sys": false }
+            ],
+            "post": [
+                { "id": "tb", "entry": { "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Thunderbird", "name": "Thunderbird", "sys": false } }
+            ]
+        });
+        let l0 = json!({"uninstall": [
+            { "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PreExisting", "name": "PreExisting", "sys": false }
+        ]});
+        let l1 = json!({"uninstall": [
+            { "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PreExisting", "name": "PreExisting", "sys": false },
+            { "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PythonBundle", "name": "Python 3.12", "sys": false },
+            { "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{CORE}", "name": "Python 3.12 Core", "sys": true },
+            { "key": "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{LAUNCHER}", "name": "Python Launcher", "sys": false },
+            { "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Thunderbird", "name": "Thunderbird", "sys": false }
+        ]});
+
+        // Normal (non-force) mode treats every entry still in lists-after/entries_left as kept_owner.
+        let normal = kept_entries_for_mode(&run, &l0, &l1, None, false);
+        let normal_names: Vec<&str> = normal.iter().filter_map(|e| e["name"].as_str()).collect();
+        assert_eq!(normal_names, vec!["Python 3.12", "Python 3.12 Core", "Python Launcher", "Thunderbird"]);
+
+        // Force mode excludes run.main and sys:true sub-components of the install, while keeping
+        // non-sys siblings (Python Launcher) and post-installed apps (Thunderbird).
+        let forced = kept_entries_for_mode(&run, &l0, &l1, None, true);
+        let forced_names: Vec<&str> = forced.iter().filter_map(|e| e["name"].as_str()).collect();
+        assert_eq!(forced_names, vec!["Python Launcher", "Thunderbird"]);
     }
 }
