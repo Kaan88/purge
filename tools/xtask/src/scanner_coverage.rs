@@ -34,11 +34,13 @@
 //! `purge-scan`'s own unit tests compare the same two lists.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use purge_guard::containers::all_value_containers;
 use purge_scan::catalog::{self, ScannerMeta};
 use purge_scan::framework::{RootSpec, RootSpecKind};
+use serde::Serialize;
 
 /// One default capture root of `rigtool snap`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -446,6 +448,121 @@ pub fn run() -> Result<bool> {
     Ok(ok)
 }
 
+/// The schema of `cargo xtask scanner-roots --json`.
+pub const SCANNER_ROOTS_SCHEMA: &str = "purge.scanner-roots/1";
+
+/// One declared root of a scanner, with its rig-spelling expansions for `rigtool score`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExportedRoot {
+    /// `"reg"` or `"fs"`.
+    pub kind: &'static str,
+    /// The pattern as the scanner declares it.
+    pub pattern: &'static str,
+    /// Optional depth limit (`None` = recursive).
+    pub depth: Option<u32>,
+    /// Concrete rig-spelling locations from [`expand`].
+    pub expanded: Vec<String>,
+}
+
+/// One scanner entry in `purge.scanner-roots/1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExportedScanner {
+    /// The catalog id.
+    pub id: &'static str,
+    /// Whether the scanner takes targets from scan input rather than fixed roots.
+    pub directed: bool,
+    /// Whether the scanner is in `purge_policy::band::UNVALIDATED_SCANNERS`.
+    pub unvalidated: bool,
+    /// The declared capture roots.
+    pub roots: Vec<ExportedRoot>,
+}
+
+/// The JSON document emitted by `cargo xtask scanner-roots --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScannerRootsDoc {
+    /// Always `purge.scanner-roots/1`.
+    pub schema: &'static str,
+    /// Every id currently in `purge_policy::band::UNVALIDATED_SCANNERS` (scanners and M4 locations).
+    pub unvalidated: Vec<&'static str>,
+    /// Every catalog scanner in catalog order.
+    pub scanners: Vec<ExportedScanner>,
+}
+
+/// Builds the `purge.scanner-roots/1` document from `catalog::metadata()`.
+pub fn scanner_roots_doc() -> Result<ScannerRootsDoc> {
+    let mut scanners = Vec::new();
+    for meta in catalog::metadata() {
+        let mut roots = Vec::with_capacity(meta.captured_roots.len());
+        for root in &meta.captured_roots {
+            let expanded = expand(root).ok_or_else(|| {
+                anyhow!(
+                    "scanner-roots: {}: root {:?} has no known prefix or token",
+                    meta.id,
+                    root.pattern
+                )
+            })?;
+            roots.push(ExportedRoot {
+                kind: match root.kind {
+                    RootSpecKind::Reg => "reg",
+                    RootSpecKind::Fs => "fs",
+                },
+                pattern: root.pattern,
+                depth: root.depth,
+                expanded,
+            });
+        }
+        scanners.push(ExportedScanner {
+            id: meta.id,
+            directed: meta.directed,
+            unvalidated: purge_policy::band::is_unvalidated_scanner(meta.id),
+            roots,
+        });
+    }
+    Ok(ScannerRootsDoc {
+        schema: SCANNER_ROOTS_SCHEMA,
+        unvalidated: purge_policy::band::UNVALIDATED_SCANNERS.to_vec(),
+        scanners,
+    })
+}
+
+const SCANNER_ROOTS_USAGE: &str = "usage: cargo xtask scanner-roots --json [-o <path>]";
+
+/// Runs `cargo xtask scanner-roots --json [-o <path>]`.
+pub fn run_export(args: &[String]) -> Result<bool> {
+    let mut json = false;
+    let mut out: Option<PathBuf> = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--json" => json = true,
+            "-o" | "--out" => {
+                let p = it
+                    .next()
+                    .ok_or_else(|| anyhow!("{a} needs a path\n{SCANNER_ROOTS_USAGE}"))?;
+                out = Some(PathBuf::from(p));
+            }
+            _ => bail!("unknown argument {a}\n{SCANNER_ROOTS_USAGE}"),
+        }
+    }
+    if !json {
+        bail!("scanner-roots requires --json\n{SCANNER_ROOTS_USAGE}");
+    }
+    let doc = scanner_roots_doc()?;
+    let text = serde_json::to_string_pretty(&doc)? + "\n";
+    match out {
+        Some(path) => {
+            std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+            eprintln!(
+                "scanner-roots: wrote {} scanner(s) -> {}",
+                doc.scanners.len(),
+                path.display()
+            );
+        }
+        None => print!("{text}"),
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,6 +829,40 @@ mod tests {
             metas.len() >= MIN_SCANNERS && roots >= MIN_ROOTS,
             "{} {roots}",
             metas.len()
+        );
+    }
+
+    #[test]
+    fn scanner_roots_export_covers_catalog_and_expansions() {
+        let doc = scanner_roots_doc().unwrap();
+        assert_eq!(doc.schema, SCANNER_ROOTS_SCHEMA);
+        assert_eq!(doc.scanners.len(), catalog::SCANNER_IDS.len());
+        assert!(doc.unvalidated.contains(&"FS-PREFETCH"));
+        assert!(doc.unvalidated.contains(&"REG-PRIVACY/M4"));
+        let prefetch = doc
+            .scanners
+            .iter()
+            .find(|s| s.id == "FS-PREFETCH")
+            .expect("FS-PREFETCH in catalog");
+        assert!(prefetch.unvalidated);
+        assert!(!prefetch.directed);
+        assert!(
+            prefetch
+                .roots
+                .iter()
+                .any(|r| r.kind == "fs" && r.expanded.iter().any(|e| e == r"C:\Windows\Prefetch"))
+        );
+        let reg_sw = doc
+            .scanners
+            .iter()
+            .find(|s| s.id == "REG-SOFTWARE")
+            .expect("REG-SOFTWARE in catalog");
+        assert!(!reg_sw.unvalidated);
+        assert!(
+            reg_sw
+                .roots
+                .iter()
+                .all(|r| !r.expanded.is_empty() && r.kind == "reg")
         );
     }
 }

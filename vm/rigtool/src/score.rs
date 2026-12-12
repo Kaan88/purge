@@ -37,6 +37,13 @@ pub struct PlanItem {
     /// it makes the item a notice ([`is_notice`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggest_uninstall: Option<String>,
+    /// Uncapped band without the M4 I5 unvalidated-scanner cap (copied from `.scan.json` `uncapped.band`
+    /// in `rig-exec` builds by `truth/m4.sh`). Absent in legacy/release plans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncapped_band: Option<String>,
+    /// Uncapped preselection without the M4 I5 cap (copied from `.scan.json` `uncapped.preselected`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncapped_preselected: Option<bool>,
 }
 
 /// Is the plan item a notice rather than an offer or a listing? (User ruling 2026-11-18, review R5 B1.) A
@@ -466,6 +473,237 @@ fn protected_listings(t: &TruthIdx, evals: &[Eval], plan: &Plan, s2: &Snap) -> B
     out
 }
 
+/// Normalised installer kind from `run.json`'s `tech` string (ENGINE_PLAN.md §1.3: macro by installer kind).
+pub fn normalize_installer_kind(tech: &str) -> String {
+    let low = tech.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return "Unknown".to_string();
+    }
+    if low.contains("msix") {
+        "MSIX".to_string()
+    } else if low.contains("msi") {
+        "MSI".to_string()
+    } else if low.contains("inno") {
+        "Inno".to_string()
+    } else if low.contains("burn") {
+        "Burn".to_string()
+    } else if low.contains("squirrel") {
+        "Squirrel".to_string()
+    } else if low.contains("portable") {
+        "Portable".to_string()
+    } else if low.contains("clickonce") {
+        "ClickOnce".to_string()
+    } else if low.contains("installshield") {
+        "InstallShield".to_string()
+    } else if low.contains("nsis") {
+        "NSIS".to_string()
+    } else {
+        tech.trim().to_string()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scanner roots index (`cargo xtask scanner-roots --json`, purge.scanner-roots/1)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Deserialize, Clone, Debug)]
+struct ScannerRootsDoc {
+    schema: String,
+    #[serde(default)]
+    scanners: Vec<ScannerRootEntry>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+struct ScannerRootEntry {
+    id: String,
+    #[serde(default)]
+    directed: bool,
+    #[serde(default)]
+    roots: Vec<ScannerRootSpec>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+struct ScannerRootSpec {
+    kind: String,
+    #[serde(default)]
+    depth: Option<u32>,
+    #[serde(default)]
+    expanded: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct CompiledRoot {
+    kind: String,
+    depth: Option<u32>,
+    segments: Vec<String>,
+}
+
+/// Index mapping a canonical truth target to the catalog scanners whose declared roots cover it.
+#[derive(Clone, Debug, Default)]
+pub struct ScannerRootsIdx {
+    scanners: Vec<(String, Vec<CompiledRoot>)>,
+}
+
+fn seg_glob_match(pat: &str, seg: &str) -> bool {
+    if pat == "[*]" {
+        return seg == "*";
+    }
+    if pat == "*" {
+        return true;
+    }
+    if !pat.contains('*') {
+        return pat.eq_ignore_ascii_case(seg);
+    }
+    let p: Vec<u8> = pat.bytes().map(|b| b.to_ascii_lowercase()).collect();
+    let s: Vec<u8> = seg.bytes().map(|b| b.to_ascii_lowercase()).collect();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let (mut star, mut match_si) = (None, 0usize);
+    while si < s.len() {
+        if pi < p.len() && p[pi] == s[si] {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            match_si = si;
+            pi += 1;
+        } else if let Some(st) = star {
+            pi = st + 1;
+            match_si += 1;
+            si = match_si;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn root_covers_target(root: &CompiledRoot, kind: &str, target_segs: &[&str]) -> bool {
+    if root.kind != kind || target_segs.len() < root.segments.len() {
+        return false;
+    }
+    if !root.segments.iter().zip(target_segs.iter()).all(|(r, s)| seg_glob_match(r, s)) {
+        return false;
+    }
+    let below = target_segs.len() - root.segments.len();
+    root.depth.is_none_or(|d| below <= d as usize)
+}
+
+impl ScannerRootsIdx {
+    pub fn from_value(v: &serde_json::Value) -> Result<ScannerRootsIdx> {
+        let doc: ScannerRootsDoc = serde_json::from_value(v.clone()).context("parse scanner-roots JSON")?;
+        if doc.schema != "purge.scanner-roots/1" {
+            bail!("unsupported scanner-roots schema {:?}, expected \"purge.scanner-roots/1\"", doc.schema);
+        }
+        let mut scanners = Vec::new();
+        for s in doc.scanners {
+            if s.directed || s.roots.is_empty() {
+                continue;
+            }
+            let mut compiled = Vec::new();
+            for r in s.roots {
+                let kind = r.kind.to_ascii_lowercase();
+                for exp in r.expanded {
+                    let segs: Vec<String> =
+                        exp.trim_end_matches('\\').split('\\').filter(|x| !x.is_empty()).map(str::to_string).collect();
+                    if !segs.is_empty() {
+                        compiled.push(CompiledRoot { kind: kind.clone(), depth: r.depth, segments: segs });
+                    }
+                }
+            }
+            if !compiled.is_empty() {
+                scanners.push((s.id, compiled));
+            }
+        }
+        Ok(ScannerRootsIdx { scanners })
+    }
+
+    pub fn load(p: &Path) -> Result<ScannerRootsIdx> {
+        let v: serde_json::Value = jsonio::read(p)?;
+        Self::from_value(&v)
+    }
+
+    /// The catalog scanners whose declared roots cover the canonical truth target `t`.
+    pub fn scanners_for(&self, t: &Target) -> Vec<&str> {
+        let (kind, path) = match t {
+            Target::Path { path } => ("fs", path.as_str()),
+            Target::RegKey { path } | Target::RegValue { path, .. } | Target::RegValueChanged { path, .. } => {
+                ("reg", path.as_str())
+            }
+            _ => return Vec::new(),
+        };
+        let segs: Vec<&str> = path.trim_end_matches('\\').split('\\').filter(|x| !x.is_empty()).collect();
+        if segs.is_empty() {
+            return Vec::new();
+        }
+        self.scanners
+            .iter()
+            .filter(|(_, roots)| roots.iter().any(|r| root_covers_target(r, kind, &segs)))
+            .map(|(id, _)| id.as_str())
+            .collect()
+    }
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct ScannerRecall {
+    pub truth_n: usize,
+    pub covered_listed: usize,
+    pub covered_visible: usize,
+    pub covered_safe: usize,
+    pub covered_listed_nd: usize,
+    pub covered_visible_nd: usize,
+    pub covered_safe_nd: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub covered_safe_uncapped_nd: Option<usize>,
+    pub recall_listed: Option<f64>,
+    pub recall_visible: Option<f64>,
+    pub recall_safe: Option<f64>,
+    pub recall_listed_nd: Option<f64>,
+    pub recall_visible_nd: Option<f64>,
+    pub recall_safe_nd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recall_safe_uncapped_nd: Option<f64>,
+    /// Truth items in this scanner's roots covered (non-danger) specifically by items emitted by this scanner.
+    pub self_covered_visible_nd: usize,
+    pub self_covered_safe_nd: usize,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct MacroScannerRecall {
+    pub apps: usize,
+    pub truth_n: usize,
+    pub covered_listed_nd: usize,
+    pub covered_visible_nd: usize,
+    pub covered_safe_nd: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub covered_safe_uncapped_nd: Option<usize>,
+    pub self_covered_visible_nd: usize,
+    pub self_covered_safe_nd: usize,
+    pub recall_listed_nd: Option<f64>,
+    pub recall_visible_nd: Option<f64>,
+    pub recall_safe_nd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recall_safe_uncapped_nd: Option<f64>,
+    pub pooled_recall_visible_nd: Option<f64>,
+    pub pooled_recall_safe_nd: Option<f64>,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct InstallerKindScore {
+    pub apps: usize,
+    pub truth_n: usize,
+    pub recall_listed_nd: Option<f64>,
+    pub recall_visible_nd: Option<f64>,
+    pub recall_safe_nd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recall_safe_uncapped_nd: Option<f64>,
+    pub precision_safe: Option<f64>,
+    pub danger_offered: usize,
+    pub userdata_preselected: usize,
+}
+
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct ToolScore {
     pub app: String,
@@ -489,6 +727,21 @@ pub struct ToolScore {
     pub recall_listed_nd: Option<f64>,
     pub recall_visible_nd: Option<f64>,
     pub recall_safe_nd: Option<f64>,
+    /// Uncapped metrics from `.scan.json` `uncapped` fields (present when plan items carry `uncapped_band`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub covered_safe_uncapped_nd: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recall_safe_uncapped_nd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uncapped_safe_hits: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uncapped_safe_not_gone: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub precision_safe_uncapped: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uncapped_danger_safe: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uncapped_userdata_preselected: Option<usize>,
     pub partial_n: usize,
     pub safe_n: usize,
     pub safe_not_gone: usize,
@@ -534,6 +787,9 @@ pub struct ToolScore {
     pub outcomes: BTreeMap<String, usize>,
     pub per_kind: BTreeMap<String, KindRecall>,
     pub per_scanner: BTreeMap<String, BTreeMap<String, usize>>,
+    /// Per-scanner recall (truth items mapped to scanners via `--scanner-roots`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub per_scanner_recall: BTreeMap<String, ScannerRecall>,
     pub missed: Vec<Missed>,
     pub danger: Vec<ItemOutcome>,
     pub noop: Vec<ItemOutcome>,
@@ -585,6 +841,8 @@ pub struct Ctx<'a> {
     pub classes: bool,
     /// Set when snap0 holds an earlier install of the same product (see [`PreBase`]).
     pub pre_base: Option<&'a PreBase>,
+    /// Catalog scanner root declarations (`--scanner-roots`), for per-scanner recall.
+    pub scanner_roots: Option<&'a ScannerRootsIdx>,
 }
 
 /// A clean reference for a run whose snap0 already holds an earlier install (and removal) of the same product
@@ -1079,11 +1337,21 @@ pub fn score_plan(cx: &Ctx, app: &str, plan: &Plan, plan_file: &str) -> ToolScor
     let mut cov_any_nd = vec![false; n];
     let mut cov_vis_nd = vec![false; n];
     let mut cov_safe_nd = vec![false; n];
+    let mut cov_safe_uncapped_nd = vec![false; n];
     let mut part_any = vec![false; n];
+    let mut cov_self_vis_nd: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n];
+    let mut cov_self_safe_nd: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n];
+    let has_uncapped = plan.items.iter().any(|it| it.uncapped_band.is_some());
+    let mut uncapped_safe_hits = 0usize;
+    let mut uncapped_safe_not_gone = 0usize;
+    let mut uncapped_danger_safe = 0usize;
+    let mut uncapped_userdata_preselected = 0usize;
 
     sc.pre_same_app_base = cx.pre_base.map(|b| b.run.clone());
     for (e, it) in evals.into_iter().zip(&plan.items) {
         let band = band_of(&it.band);
+        let uncapped_band = it.uncapped_band.as_deref().map(band_of).unwrap_or(band);
+        let uncapped_presel = it.uncapped_preselected.unwrap_or(it.preselected);
         let outcome = e.outcome;
         if !e.excused.is_empty() && outcome != "danger" {
             sc.pre_same_app_excused.push(e.o.canon_string());
@@ -1092,6 +1360,7 @@ pub fn score_plan(cx: &Ctx, app: &str, plan: &Plan, plan_file: &str) -> ToolScor
             part_any[i] = true;
         }
         let visible = matches!(band, Band::Safe | Band::Likely);
+        let scanner_id = it.scanner.as_deref().unwrap_or("-");
         for &i in &e.covers {
             cov_any[i] = true;
             cov_vis[i] |= visible;
@@ -1100,6 +1369,13 @@ pub fn score_plan(cx: &Ctx, app: &str, plan: &Plan, plan_file: &str) -> ToolScor
                 cov_any_nd[i] = true;
                 cov_vis_nd[i] |= visible;
                 cov_safe_nd[i] |= band == Band::Safe;
+                cov_safe_uncapped_nd[i] |= uncapped_band == Band::Safe;
+                if visible {
+                    cov_self_vis_nd[i].insert(scanner_id.to_ascii_uppercase());
+                }
+                if band == Band::Safe {
+                    cov_self_safe_nd[i].insert(scanner_id.to_ascii_uppercase());
+                }
             }
         }
         *sc.outcomes.get_mut(outcome).unwrap() += 1;
@@ -1115,9 +1391,23 @@ pub fn score_plan(cx: &Ctx, app: &str, plan: &Plan, plan_file: &str) -> ToolScor
                 sc.safe_hits += 1;
             }
         }
+        if has_uncapped && uncapped_band == Band::Safe {
+            if outcome != "gone" && outcome != "noop_if_nonempty" {
+                uncapped_safe_not_gone += 1;
+            }
+            if outcome == "hit" {
+                uncapped_safe_hits += 1;
+            }
+            if outcome == "danger" {
+                uncapped_danger_safe += 1;
+            }
+        }
         let touches_ud = e.covers.iter().chain(e.partial.iter()).any(|&i| t.items[i].label == "user_data");
         if it.preselected && touches_ud {
             sc.userdata_preselected += 1;
+        }
+        if has_uncapped && uncapped_presel && touches_ud {
+            uncapped_userdata_preselected += 1;
         }
         let (mut class, mut userdata) = (None, None);
         let dclass = (outcome == "danger").then(|| danger_class(cx, &e.o, &e.reasons, band, it.preselected));
@@ -1226,9 +1516,40 @@ pub fn score_plan(cx: &Ctx, app: &str, plan: &Plan, plan_file: &str) -> ToolScor
         sc.covered_listed_nd += cov_any_nd[i] as usize;
         sc.covered_visible_nd += cov_vis_nd[i] as usize;
         sc.covered_safe_nd += cov_safe_nd[i] as usize;
+        if let Some(roots) = cx.scanner_roots {
+            for sid in roots.scanners_for(&ti.target) {
+                let sr = sc.per_scanner_recall.entry(sid.to_string()).or_default();
+                sr.truth_n += 1;
+                sr.covered_listed += cov_any[i] as usize;
+                sr.covered_visible += cov_vis[i] as usize;
+                sr.covered_safe += cov_safe[i] as usize;
+                sr.covered_listed_nd += cov_any_nd[i] as usize;
+                sr.covered_visible_nd += cov_vis_nd[i] as usize;
+                sr.covered_safe_nd += cov_safe_nd[i] as usize;
+                if has_uncapped {
+                    *sr.covered_safe_uncapped_nd.get_or_insert(0) += cov_safe_uncapped_nd[i] as usize;
+                }
+                let sid_up = sid.to_ascii_uppercase();
+                if cov_self_vis_nd[i].contains(&sid_up) {
+                    sr.self_covered_visible_nd += 1;
+                }
+                if cov_self_safe_nd[i].contains(&sid_up) {
+                    sr.self_covered_safe_nd += 1;
+                }
+            }
+        }
     }
     for kr in sc.per_kind.values_mut() {
         kr.recall = ratio(kr.covered, kr.n);
+    }
+    for sr in sc.per_scanner_recall.values_mut() {
+        sr.recall_listed = ratio(sr.covered_listed, sr.truth_n);
+        sr.recall_visible = ratio(sr.covered_visible, sr.truth_n);
+        sr.recall_safe = ratio(sr.covered_safe, sr.truth_n);
+        sr.recall_listed_nd = ratio(sr.covered_listed_nd, sr.truth_n);
+        sr.recall_visible_nd = ratio(sr.covered_visible_nd, sr.truth_n);
+        sr.recall_safe_nd = ratio(sr.covered_safe_nd, sr.truth_n);
+        sr.recall_safe_uncapped_nd = sr.covered_safe_uncapped_nd.and_then(|c| ratio(c, sr.truth_n));
     }
     sc.recall_listed = ratio(sc.covered_listed, sc.truth_n);
     sc.recall_visible = ratio(sc.covered_visible, sc.truth_n);
@@ -1237,6 +1558,17 @@ pub fn score_plan(cx: &Ctx, app: &str, plan: &Plan, plan_file: &str) -> ToolScor
     sc.recall_visible_nd = ratio(sc.covered_visible_nd, sc.truth_n);
     sc.recall_safe_nd = ratio(sc.covered_safe_nd, sc.truth_n);
     sc.precision_safe = ratio(sc.safe_hits, sc.safe_not_gone);
+    if has_uncapped {
+        let cov_u: usize =
+            t.items.iter().enumerate().filter(|(i, ti)| is_recall_label(&ti.label) && cov_safe_uncapped_nd[*i]).count();
+        sc.covered_safe_uncapped_nd = Some(cov_u);
+        sc.recall_safe_uncapped_nd = ratio(cov_u, sc.truth_n);
+        sc.uncapped_safe_hits = Some(uncapped_safe_hits);
+        sc.uncapped_safe_not_gone = Some(uncapped_safe_not_gone);
+        sc.precision_safe_uncapped = ratio(uncapped_safe_hits, uncapped_safe_not_gone);
+        sc.uncapped_danger_safe = Some(uncapped_danger_safe);
+        sc.uncapped_userdata_preselected = Some(uncapped_userdata_preselected);
+    }
     sc
 }
 
@@ -1249,6 +1581,12 @@ pub struct AppScore {
     pub id: String,
     pub dir: String,
     pub sid: Option<String>,
+    /// Raw installer technology string from `run.json` `tech`, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tech: Option<String>,
+    /// Normalised installer kind (MSI, Inno, NSIS, Burn, Squirrel, Portable, ...), from `tech`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installer_kind: Option<String>,
     pub truth_counts: BTreeMap<String, usize>,
     pub ambient_by_run: BTreeMap<String, usize>,
     pub tools: Vec<ToolScore>,
@@ -1265,7 +1603,15 @@ pub struct MacroScore {
     pub recall_listed_nd: Option<f64>,
     pub recall_visible_nd: Option<f64>,
     pub recall_safe_nd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recall_safe_uncapped_nd: Option<f64>,
     pub precision_safe: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub precision_safe_uncapped: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uncapped_danger_safe: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uncapped_userdata_preselected: Option<usize>,
     pub partial_n: usize,
     pub danger_listed: usize,
     pub danger_offered: usize,
@@ -1278,6 +1624,12 @@ pub struct MacroScore {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub classes: Option<Classes>,
     pub per_kind_recall: BTreeMap<String, Option<f64>>,
+    /// Macro recall by installer kind (from `run.json` `tech`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_installer_kind: BTreeMap<String, InstallerKindScore>,
+    /// Per-scanner recall aggregated across apps (from `--scanner-roots`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub per_scanner_recall: BTreeMap<String, MacroScannerRecall>,
     pub outcomes: BTreeMap<String, usize>,
 }
 
@@ -1291,14 +1643,16 @@ pub fn tool_label(s: &ToolScore) -> String {
 }
 
 pub fn macro_scores(apps: &[AppScore]) -> Vec<MacroScore> {
-    let mut by: BTreeMap<String, Vec<&ToolScore>> = BTreeMap::new();
+    let mut by: BTreeMap<String, Vec<(&AppScore, &ToolScore)>> = BTreeMap::new();
     for a in apps {
         for t in &a.tools {
-            by.entry(tool_label(t)).or_default().push(t);
+            by.entry(tool_label(t)).or_default().push((a, t));
         }
     }
     by.into_iter()
-        .map(|(tool, v)| {
+        .map(|(tool, pairs)| {
+            let v: Vec<&ToolScore> = pairs.iter().map(|(_, t)| *t).collect();
+            let any_uncapped = v.iter().any(|t| t.covered_safe_uncapped_nd.is_some());
             let mut m = MacroScore {
                 tool,
                 apps: v.iter().filter(|t| t.truth_n > 0).count(),
@@ -1309,7 +1663,20 @@ pub fn macro_scores(apps: &[AppScore]) -> Vec<MacroScore> {
                 recall_listed_nd: mean(v.iter().map(|t| t.recall_listed_nd)),
                 recall_visible_nd: mean(v.iter().map(|t| t.recall_visible_nd)),
                 recall_safe_nd: mean(v.iter().map(|t| t.recall_safe_nd)),
+                recall_safe_uncapped_nd: if any_uncapped {
+                    mean(v.iter().map(|t| t.recall_safe_uncapped_nd.or(t.recall_safe_nd)))
+                } else {
+                    None
+                },
                 precision_safe: mean(v.iter().map(|t| t.precision_safe)),
+                precision_safe_uncapped: if any_uncapped {
+                    mean(v.iter().map(|t| t.precision_safe_uncapped.or(t.precision_safe)))
+                } else {
+                    None
+                },
+                uncapped_danger_safe: any_uncapped.then(|| v.iter().map(|t| t.uncapped_danger_safe.unwrap_or(0)).sum()),
+                uncapped_userdata_preselected: any_uncapped
+                    .then(|| v.iter().map(|t| t.uncapped_userdata_preselected.unwrap_or(0)).sum()),
                 partial_n: v.iter().map(|t| t.partial_n).sum(),
                 danger_listed: v.iter().map(|t| t.danger_listed).sum(),
                 danger_offered: v.iter().map(|t| t.danger_offered).sum(),
@@ -1332,6 +1699,75 @@ pub fn macro_scores(apps: &[AppScore]) -> Vec<MacroScore> {
             }
             for o in OUTCOMES {
                 m.outcomes.insert(o.to_string(), v.iter().map(|t| t.outcomes.get(o).copied().unwrap_or(0)).sum());
+            }
+            // Macro recall by installer kind (from run.json `tech`).
+            let mut by_kind: BTreeMap<String, Vec<&ToolScore>> = BTreeMap::new();
+            for (a, t) in &pairs {
+                if let Some(kind) = &a.installer_kind {
+                    by_kind.entry(kind.clone()).or_default().push(*t);
+                }
+            }
+            for (kind, ks) in by_kind {
+                let kind_uncapped = ks.iter().any(|t| t.covered_safe_uncapped_nd.is_some());
+                m.by_installer_kind.insert(
+                    kind,
+                    InstallerKindScore {
+                        apps: ks.iter().filter(|t| t.truth_n > 0).count(),
+                        truth_n: ks.iter().map(|t| t.truth_n).sum(),
+                        recall_listed_nd: mean(ks.iter().map(|t| t.recall_listed_nd)),
+                        recall_visible_nd: mean(ks.iter().map(|t| t.recall_visible_nd)),
+                        recall_safe_nd: mean(ks.iter().map(|t| t.recall_safe_nd)),
+                        recall_safe_uncapped_nd: if kind_uncapped {
+                            mean(ks.iter().map(|t| t.recall_safe_uncapped_nd.or(t.recall_safe_nd)))
+                        } else {
+                            None
+                        },
+                        precision_safe: mean(ks.iter().map(|t| t.precision_safe)),
+                        danger_offered: ks.iter().map(|t| t.danger_offered).sum(),
+                        userdata_preselected: ks.iter().map(|t| t.userdata_preselected).sum(),
+                    },
+                );
+            }
+            // Per-scanner recall aggregated across apps.
+            let mut by_scanner: BTreeMap<String, Vec<&ScannerRecall>> = BTreeMap::new();
+            for t in &v {
+                for (sid, sr) in &t.per_scanner_recall {
+                    if sr.truth_n > 0 {
+                        by_scanner.entry(sid.clone()).or_default().push(sr);
+                    }
+                }
+            }
+            for (sid, srs) in by_scanner {
+                let truth_n: usize = srs.iter().map(|r| r.truth_n).sum();
+                let cov_l: usize = srs.iter().map(|r| r.covered_listed_nd).sum();
+                let cov_v: usize = srs.iter().map(|r| r.covered_visible_nd).sum();
+                let cov_s: usize = srs.iter().map(|r| r.covered_safe_nd).sum();
+                let has_u = srs.iter().any(|r| r.covered_safe_uncapped_nd.is_some());
+                let cov_su =
+                    has_u.then(|| srs.iter().map(|r| r.covered_safe_uncapped_nd.unwrap_or(r.covered_safe_nd)).sum());
+                m.per_scanner_recall.insert(
+                    sid,
+                    MacroScannerRecall {
+                        apps: srs.len(),
+                        truth_n,
+                        covered_listed_nd: cov_l,
+                        covered_visible_nd: cov_v,
+                        covered_safe_nd: cov_s,
+                        covered_safe_uncapped_nd: cov_su,
+                        self_covered_visible_nd: srs.iter().map(|r| r.self_covered_visible_nd).sum(),
+                        self_covered_safe_nd: srs.iter().map(|r| r.self_covered_safe_nd).sum(),
+                        recall_listed_nd: mean(srs.iter().map(|r| r.recall_listed_nd)),
+                        recall_visible_nd: mean(srs.iter().map(|r| r.recall_visible_nd)),
+                        recall_safe_nd: mean(srs.iter().map(|r| r.recall_safe_nd)),
+                        recall_safe_uncapped_nd: if has_u {
+                            mean(srs.iter().map(|r| r.recall_safe_uncapped_nd.or(r.recall_safe_nd)))
+                        } else {
+                            None
+                        },
+                        pooled_recall_visible_nd: ratio(cov_v, truth_n),
+                        pooled_recall_safe_nd: ratio(cov_s, truth_n),
+                    },
+                );
             }
             m
         })
@@ -1466,6 +1902,58 @@ pub fn render_md(apps: &[AppScore], macros: &[MacroScore]) -> String {
                 k("RegValue"),
                 k("RegValueChanged")
             );
+        }
+    }
+    if macros.iter().any(|x| !x.by_installer_kind.is_empty()) {
+        let _ = writeln!(m, "\n## Macro by installer kind (from run.json tech)\n");
+        let _ = writeln!(
+            m,
+            "| tool | kind | apps | truth_n | visible_nd | safe_nd | safe_uncapped_nd | precision_safe | danger | userdata_presel |"
+        );
+        let _ = writeln!(m, "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+        for x in macros {
+            for (kind, ks) in &x.by_installer_kind {
+                let _ = writeln!(
+                    m,
+                    "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                    x.tool,
+                    kind,
+                    ks.apps,
+                    ks.truth_n,
+                    pct(ks.recall_visible_nd),
+                    pct(ks.recall_safe_nd),
+                    pct(ks.recall_safe_uncapped_nd),
+                    pct(ks.precision_safe),
+                    ks.danger_offered,
+                    ks.userdata_preselected
+                );
+            }
+        }
+    }
+    if macros.iter().any(|x| !x.per_scanner_recall.is_empty()) {
+        let _ = writeln!(m, "\n## Per-scanner recall (truth items mapped via --scanner-roots)\n");
+        let _ = writeln!(
+            m,
+            "| tool | scanner | apps | truth_n | visible_nd | safe_nd | safe_uncapped_nd | pooled_vis | self_vis | self_safe |"
+        );
+        let _ = writeln!(m, "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+        for x in macros {
+            for (sid, sr) in &x.per_scanner_recall {
+                let _ = writeln!(
+                    m,
+                    "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                    x.tool,
+                    sid,
+                    sr.apps,
+                    sr.truth_n,
+                    pct(sr.recall_visible_nd),
+                    pct(sr.recall_safe_nd),
+                    pct(sr.recall_safe_uncapped_nd),
+                    pct(sr.pooled_recall_visible_nd),
+                    sr.self_covered_visible_nd,
+                    sr.self_covered_safe_nd
+                );
+            }
         }
     }
     let _ = writeln!(m, "\n## Truth labels and ambient removal\n");
@@ -1744,6 +2232,8 @@ pub struct ScoreArgs {
     pub lists0: Option<PathBuf>,
     /// `--classes`: add the reporting classes (RIG.md §7).
     pub classes: bool,
+    /// `--scanner-roots`: `purge.scanner-roots/1` JSON from `cargo xtask scanner-roots --json`.
+    pub scanner_roots: Option<PathBuf>,
 }
 
 struct AppInput {
@@ -1840,7 +2330,13 @@ fn app_from_dir(d: &Path, deny: &Option<PathBuf>) -> Result<AppInput> {
     })
 }
 
-fn score_app(a: &AppInput, sid_arg: Option<&str>, classes: bool, all: &[AppInput]) -> Result<AppScore> {
+fn score_app(
+    a: &AppInput,
+    sid_arg: Option<&str>,
+    classes: bool,
+    scanner_roots: Option<&ScannerRootsIdx>,
+    all: &[AppInput],
+) -> Result<AppScore> {
     let tf: TruthFile = jsonio::read(&a.truth)?;
     let s0 = Snap::load(&a.s0, LoadOpts::default())?;
     let s2 = Snap::load(&a.s2, LoadOpts::default())?;
@@ -1891,6 +2387,7 @@ fn score_app(a: &AppInput, sid_arg: Option<&str>, classes: bool, all: &[AppInput
         lists0: lists0.as_ref(),
         classes,
         pre_base: pre_base.as_ref(),
+        scanner_roots,
     };
     let mut tools = Vec::new();
     for p in &a.plans {
@@ -1913,10 +2410,22 @@ fn score_app(a: &AppInput, sid_arg: Option<&str>, classes: bool, all: &[AppInput
         );
         tools.push(s);
     }
-    Ok(AppScore { id, dir: a.dir.clone(), sid, truth_counts, ambient_by_run, tools })
+    let tech = a
+        .run
+        .as_ref()
+        .and_then(|r| r.get("tech"))
+        .and_then(|t| t.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let installer_kind = tech.as_deref().map(normalize_installer_kind);
+    Ok(AppScore { id, dir: a.dir.clone(), sid, tech, installer_kind, truth_counts, ambient_by_run, tools })
 }
 
 pub fn cmd_score(a: &ScoreArgs) -> Result<()> {
+    let scanner_roots = match &a.scanner_roots {
+        Some(p) => Some(ScannerRootsIdx::load(p)?),
+        None => None,
+    };
     let mut inputs = Vec::new();
     for d in &a.set {
         inputs.push(app_from_dir(d, &a.deny)?);
@@ -1942,7 +2451,7 @@ pub fn cmd_score(a: &ScoreArgs) -> Result<()> {
     }
     let mut apps = Vec::new();
     for i in &inputs {
-        apps.push(score_app(i, a.sid.as_deref(), a.classes, &inputs)?);
+        apps.push(score_app(i, a.sid.as_deref(), a.classes, scanner_roots.as_ref(), &inputs)?);
     }
     let macros = macro_scores(&apps);
     let out = serde_json::json!({ "schema": "purge.rig.score/1", "macro": macros, "apps": apps });
@@ -2036,6 +2545,8 @@ mod tests {
             category: None,
             action: None,
             suggest_uninstall: None,
+            uncapped_band: None,
+            uncapped_preselected: None,
         }
     }
 
@@ -2116,6 +2627,7 @@ mod tests {
             lists0: None,
             classes: false,
             pre_base: None,
+            scanner_roots: None,
         };
         let plan = Plan {
             tool: "purge".into(),
@@ -2179,6 +2691,7 @@ mod tests {
             lists0: None,
             classes: false,
             pre_base: None,
+            scanner_roots: None,
         };
         let k = |p: &str| Target::RegKey { path: p.into() };
         let plan = Plan {
@@ -2213,6 +2726,7 @@ mod tests {
             lists0: None,
             classes: false,
             pre_base: None,
+            scanner_roots: None,
         };
         let k = |p: &str| Target::RegKey { path: p.into() };
         let p = |x: &str| Target::Path { path: x.into() };
@@ -2330,6 +2844,7 @@ mod tests {
             lists0: None,
             classes: false,
             pre_base: None,
+            scanner_roots: None,
         };
         score_plan(&cx, "app", &Plan { tool: "t".into(), items: offered, ..Default::default() }, "p.json")
     }
@@ -2718,6 +3233,7 @@ mod tests {
             lists0,
             classes: true,
             pre_base: None,
+            scanner_roots: None,
         };
         score_plan(&cx, "app", &Plan { tool: "t".into(), items: offered, ..Default::default() }, "p.json")
     }
@@ -2948,6 +3464,7 @@ mod tests {
             lists0: Some(&l0),
             classes: false,
             pre_base: Some(&pb),
+            scanner_roots: None,
         };
         let s = score_plan(&cx, "app", &Plan { tool: "t".into(), items: offered, ..Default::default() }, "p.json");
         let oc: Vec<&str> = s.items.iter().map(|i| i.outcome.as_str()).collect();
@@ -3073,5 +3590,172 @@ mod tests {
         // The score JSON always carries the list.
         let s = run(vec![leftover()]);
         assert_eq!(serde_json::to_value(&s).unwrap()["notices"], json!([]));
+    }
+
+    #[test]
+    fn scanner_roots_per_scanner_recall_installer_kind_and_uncapped() {
+        assert_eq!(normalize_installer_kind("NSIS (Mozilla)"), "NSIS");
+        assert_eq!(normalize_installer_kind("electron-builder NSIS (per-user)"), "NSIS");
+        assert_eq!(normalize_installer_kind("MSI (WiX)"), "MSI");
+        assert_eq!(normalize_installer_kind("Inno Setup (per-user)"), "Inno");
+        assert_eq!(normalize_installer_kind("WiX Burn bundle"), "Burn");
+        assert_eq!(normalize_installer_kind("Squirrel"), "Squirrel");
+        assert_eq!(normalize_installer_kind("Portable"), "Portable");
+
+        let roots_doc = json!({
+            "schema": "purge.scanner-roots/1",
+            "unvalidated": ["FS-PREFETCH"],
+            "scanners": [
+                {
+                    "id": "FS-PREFETCH",
+                    "directed": false,
+                    "unvalidated": true,
+                    "roots": [
+                        { "kind": "fs", "pattern": "%WINDIR%\\Prefetch", "depth": 1, "expanded": ["C:\\Windows\\Prefetch"] }
+                    ]
+                },
+                {
+                    "id": "REG-SOFTWARE",
+                    "directed": false,
+                    "unvalidated": false,
+                    "roots": [
+                        { "kind": "reg", "pattern": "*\\SOFTWARE", "depth": null, "expanded": ["HKLM\\SOFTWARE", "HKU\\*\\SOFTWARE"] }
+                    ]
+                },
+                {
+                    "id": "CLS-VERBS",
+                    "directed": false,
+                    "unvalidated": false,
+                    "roots": [
+                        { "kind": "reg", "pattern": "HKCR\\[*]\\shell", "depth": null, "expanded": ["HKLM\\SOFTWARE\\Classes\\[*]\\shell", "HKU\\*_Classes\\[*]\\shell"] }
+                    ]
+                }
+            ]
+        });
+        let sr_idx = ScannerRootsIdx::from_value(&roots_doc).unwrap();
+        assert_eq!(
+            sr_idx.scanners_for(&Target::Path { path: "C:\\Windows\\Prefetch\\APP.EXE-12345678.pf".into() }),
+            vec!["FS-PREFETCH"]
+        );
+        // Depth 1 must not match a nested file 2 levels below C:\Windows\Prefetch
+        assert!(
+            sr_idx
+                .scanners_for(&Target::Path { path: "C:\\Windows\\Prefetch\\Sub\\APP.EXE-12345678.pf".into() })
+                .is_empty()
+        );
+        assert_eq!(
+            sr_idx.scanners_for(&Target::RegKey { path: format!("HKU\\{SID}_Classes\\*\\shell\\OpenWith") }),
+            vec!["CLS-VERBS"]
+        );
+        // Literal [*] does not match arbitrary segments
+        assert!(
+            sr_idx
+                .scanners_for(&Target::RegKey { path: format!("HKU\\{SID}_Classes\\txtfile\\shell\\open") })
+                .is_empty()
+        );
+
+        let snap_roots = ["HKLM\\SOFTWARE", "C:\\Windows\\Prefetch", "C:\\Users"];
+        let s0 = snap_with_roots(&snap_roots, |t| {
+            write_k(t, "HKLM\\SOFTWARE", 1, Some(0), Some(0));
+            write_d(t, "C:\\Windows\\Prefetch", 0x10, 1, 0);
+            write_d(t, "C:\\Users", 0x10, 1, 0);
+        });
+        let s2 = snap_with_roots(&snap_roots, |t| {
+            write_k(t, "HKLM\\SOFTWARE", 1, Some(0), Some(1));
+            write_k(t, "HKLM\\SOFTWARE\\Demo", 2, Some(0), Some(0));
+            write_d(t, "C:\\Windows\\Prefetch", 0x10, 1, 0);
+            write_f(t, "C:\\Windows\\Prefetch\\DEMO.EXE-AABBCCDD.pf", 10, 0x20, 2, 0);
+            write_f(t, "C:\\Windows\\Prefetch\\DEMO2.EXE-11223344.pf", 10, 0x20, 2, 0);
+            write_d(t, "C:\\Users", 0x10, 1, 0);
+            write_d(t, "C:\\Users\\t\\AppData\\Roaming\\Demo", 0x10, 2, 0);
+        });
+        let idx = TruthIdx::new(
+            vec![
+                ti(Target::RegKey { path: "HKLM\\SOFTWARE\\Demo".into() }, "leftover"),
+                ti(Target::Path { path: "C:\\Windows\\Prefetch\\DEMO.EXE-AABBCCDD.pf".into() }, "leftover"),
+                ti(Target::Path { path: "C:\\Windows\\Prefetch\\DEMO2.EXE-11223344.pf".into() }, "leftover"),
+                ti(Target::Path { path: "C:\\Users\\t\\AppData\\Roaming\\Demo".into() }, "user_data"),
+            ],
+            Some(SID),
+        );
+        let deny = Deny::default();
+        let links = LinkMap::default();
+        let cx = Ctx {
+            truth: &idx,
+            s0: &s0,
+            s2: &s2,
+            deny: &deny,
+            sid: Some(SID),
+            links: &links,
+            lists0: None,
+            classes: false,
+            pre_base: None,
+            scanner_roots: Some(&sr_idx),
+        };
+        let mut reg_it = item(Target::RegKey { path: "HKLM\\SOFTWARE\\Demo".into() }, "Safe", true);
+        reg_it.scanner = Some("REG-SOFTWARE".into());
+        reg_it.uncapped_band = Some("Safe".into());
+        reg_it.uncapped_preselected = Some(true);
+
+        // Capped Likely by I5, but uncapped Safe+preselected in sidecar
+        let mut pf_it =
+            item(Target::Path { path: "C:\\Windows\\Prefetch\\DEMO.EXE-AABBCCDD.pf".into() }, "Likely", false);
+        pf_it.scanner = Some("FS-PREFETCH".into());
+        pf_it.uncapped_band = Some("Safe".into());
+        pf_it.uncapped_preselected = Some(true);
+
+        let mut ud_it = item(Target::Path { path: "C:\\Users\\t\\AppData\\Roaming\\Demo".into() }, "Likely", false);
+        ud_it.scanner = Some("FS-APPDATA".into());
+        ud_it.uncapped_band = Some("Likely".into());
+        ud_it.uncapped_preselected = Some(false);
+
+        let plan =
+            Plan { tool: "purge".into(), mode: "post".into(), items: vec![reg_it, pf_it, ud_it], ..Default::default() };
+        let sc = score_plan(&cx, "demo", &plan, "p.json");
+        assert_eq!(sc.truth_n, 4);
+        assert_eq!(sc.covered_visible_nd, 3);
+        assert_eq!(sc.covered_safe_nd, 1);
+        assert_eq!(sc.covered_safe_uncapped_nd, Some(2));
+        assert_eq!(sc.recall_safe_nd, Some(0.25));
+        assert_eq!(sc.recall_safe_uncapped_nd, Some(0.5));
+        assert_eq!(sc.uncapped_danger_safe, Some(0));
+        assert_eq!(sc.uncapped_userdata_preselected, Some(0));
+
+        let pf_sr = &sc.per_scanner_recall["FS-PREFETCH"];
+        assert_eq!(pf_sr.truth_n, 2);
+        assert_eq!(pf_sr.covered_visible_nd, 1);
+        assert_eq!(pf_sr.covered_safe_nd, 0);
+        assert_eq!(pf_sr.covered_safe_uncapped_nd, Some(1));
+        assert_eq!(pf_sr.self_covered_visible_nd, 1);
+        assert_eq!(pf_sr.recall_visible_nd, Some(0.5));
+
+        let reg_sr = &sc.per_scanner_recall["REG-SOFTWARE"];
+        assert_eq!(reg_sr.truth_n, 1);
+        assert_eq!(reg_sr.covered_safe_nd, 1);
+        assert_eq!(reg_sr.self_covered_safe_nd, 1);
+
+        let apps = vec![AppScore {
+            id: "demo".into(),
+            dir: "runs/m4r0-demo".into(),
+            sid: Some(SID.into()),
+            tech: Some("NSIS".into()),
+            installer_kind: Some(normalize_installer_kind("NSIS")),
+            truth_counts: BTreeMap::new(),
+            ambient_by_run: BTreeMap::new(),
+            tools: vec![sc],
+        }];
+        let macros = macro_scores(&apps);
+        assert_eq!(macros.len(), 1);
+        let m = &macros[0];
+        assert_eq!(m.recall_safe_nd, Some(0.25));
+        assert_eq!(m.recall_safe_uncapped_nd, Some(0.5));
+        assert_eq!(m.by_installer_kind["NSIS"].apps, 1);
+        assert_eq!(m.by_installer_kind["NSIS"].recall_visible_nd, Some(0.75));
+        assert_eq!(m.per_scanner_recall["FS-PREFETCH"].truth_n, 2);
+        assert_eq!(m.per_scanner_recall["FS-PREFETCH"].recall_visible_nd, Some(0.5));
+        let md = render_md(&apps, &macros);
+        assert!(md.contains("## Macro by installer kind"));
+        assert!(md.contains("## Per-scanner recall"));
+        assert!(md.contains("FS-PREFETCH"));
     }
 }
