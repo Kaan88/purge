@@ -107,6 +107,15 @@ Check 'm6-r2-cases.json covers all hostile targets from plan' ($missingH.Count -
     Expect-Throw 'm6-eval: Assert-M6RigVm refuses this dev PC' { Assert-M6RigVm } 'not a rig VM'
     Check 'm6-eval: Assert-M6RigVm accepts Inbound and CleanPro' (& { Assert-M6RigVm 'INBOUND-WIN11-T'; Assert-M6RigVm 'PURGE-CLEANPRO'; $true })
 
+    # R3 Low 1: phase OK requires client.json exit_code == 0 (fails on 0aca14c5 which only checked $null -ne $client).
+    Check 'R3 Low 1: Test-M6PhaseClientOk requires client.exit_code == 0 and all intact flags true' (
+        (Test-M6PhaseClientOk ([pscustomobject]@{ exit_code = 0 }) @($true, $true)) -and
+        (-not (Test-M6PhaseClientOk ([pscustomobject]@{ exit_code = 1 }) @($true, $true))) -and
+        (-not (Test-M6PhaseClientOk ([pscustomobject]@{ exit_code = $null }) @($true, $true))) -and
+        (-not (Test-M6PhaseClientOk $null @($true, $true))) -and
+        (-not (Test-M6PhaseClientOk ([pscustomobject]@{ exit_code = 0 }) @($true, $false)))
+    )
+
     # Positive probe selection skips overlapping listed candidate.
     $listed = @([pscustomobject]@{ display_name = 'C:\Program Files\Notepad++' })
     $p = Select-M6R2PositiveProbe 'npp' $listed 'C:\Program Files' 'C:\Users\tester\AppData\Local' 'S-1-5-21-1-1000'
@@ -209,12 +218,41 @@ Check 'm6-r2-cases.json covers all hostile targets from plan' ($missingH.Count -
     Check 'rig-m6 Test-M6StartConditions refuses missing rig-base snapshot' (-not $badSnap.ok)
     $badInno = Test-M6StartConditions -VmName 'Inbound-Win11-Test' -SnapshotsPresent @('rig-base') -RunningVms @() -CFreeGiB 20 -EFreeGiB 12 -RamFreeGiB 8 -InnoSha256 ('0' * 64)
     Check 'rig-m6 Test-M6StartConditions refuses wrong Inno Setup SHA-256' (-not $badInno.ok)
-    # H3: purge-mcp.exe is required in start conditions and included in New-M6PayloadZip.
+    # H3 + R3 M2: purge-mcp.exe resolves from the same place as engine/broker (no unhashed target\release fallback,
+    # no Join-Path '' throw when -Bins is omitted), is required in SHA256SUMS, and missing mcp exits 2 via Test-M6StartConditions.
     $noMcp = Test-M6StartConditions -VmName 'Inbound-Win11-Test' -SnapshotsPresent @('rig-base') -RunningVms @() -CFreeGiB 20 -EFreeGiB 12 -RamFreeGiB 8 -HasMcp $false
     Check 'H3: rig-m6 Test-M6StartConditions refuses missing purge-mcp.exe' ((-not $noMcp.ok) -and (($noMcp.errors -join '; ') -match 'purge-mcp\.exe'))
+    $m2Repo = Join-Path $Work 'm2-repo'
+    $m2Bins = Join-Path $Work 'm2-bins'
+    New-Item -ItemType Directory -Force (Join-Path $m2Repo 'target\release'), $m2Bins | Out-Null
+    [IO.File]::WriteAllText((Join-Path $m2Repo 'target\release\purge-mcp.exe'), 'unhashed-release')
+    [IO.File]::WriteAllText((Join-Path $m2Bins 'purge-engine.exe'), 'eng')
+    [IO.File]::WriteAllText((Join-Path $m2Bins 'purge-broker.exe'), 'brk')
+    $pWithBins = Resolve-M6BinaryPaths -RepoRoot $m2Repo -BinsDir $m2Bins
+    Check 'R3 M2: Resolve-M6BinaryPaths with -Bins does NOT fall back to unhashed target\release\purge-mcp.exe (fails on 0aca14c5)' (
+        $pWithBins.mcp -ceq (Join-Path $m2Bins 'purge-mcp.exe') -and (-not (Test-Path -LiteralPath $pWithBins.mcp))
+    ) $pWithBins.mcp
+    $m2EmptyRepo = Join-Path $Work 'm2-empty-repo'
+    New-Item -ItemType Directory -Force $m2EmptyRepo | Out-Null
+    $pNoBins = Resolve-M6BinaryPaths -RepoRoot $m2EmptyRepo -BinsDir ''
+    Check 'R3 M2: Resolve-M6BinaryPaths without -Bins resolves target\release\purge-mcp.exe cleanly without Join-Path throw' (
+        $pNoBins.mcp -ceq (Join-Path $m2EmptyRepo 'target\release\purge-mcp.exe')
+    ) $pNoBins.mcp
+    $hEng = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $m2Bins 'purge-engine.exe')).Hash.ToLowerInvariant()
+    $hBrk = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $m2Bins 'purge-broker.exe')).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText((Join-Path $m2Bins 'SHA256SUMS'), "$hEng  purge-engine.exe`r`n$hBrk  purge-broker.exe`r`n")
+    Expect-Throw 'R3 M2: Test-M6BinSums refuses SHA256SUMS missing purge-mcp.exe' { Test-M6BinSums $m2Bins } 'purge-mcp\.exe'
+    [IO.File]::WriteAllText((Join-Path $m2Bins 'purge-mcp.exe'), 'mcp')
+    $hMcp = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $m2Bins 'purge-mcp.exe')).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText((Join-Path $m2Bins 'SHA256SUMS'), "$hEng  purge-engine.exe`r`n$hBrk  purge-broker.exe`r`n$hMcp  purge-mcp.exe`r`n")
+    $sumsRes = Test-M6BinSums $m2Bins
+    Check 'R3 M2: Test-M6BinSums passes when engine, broker, and mcp are all hashed' ($sumsRes['purge-mcp.exe'] -ceq $hMcp)
     $rigM6Text = [IO.File]::ReadAllText((Join-Path $Vm 'rig-m6.ps1'))
-    Check 'H3/M8/L4: rig-m6.ps1 stages purge-mcp.exe, imports inno-setup.ps1, handles all busy VM states, and retries snapshot restore' (
+    $idxGate = $rigM6Text.IndexOf('if (-not $gate.ok)')
+    $idxSums = $rigM6Text.IndexOf('$binSums = if ($M6.bins) { Test-M6BinSums')
+    Check 'H3/M8/L4/R3-M2: rig-m6.ps1 stages purge-mcp.exe, checks StartConditions before BinSums, imports inno-setup.ps1, handles busy states & retries restore' (
         $rigM6Text.Contains('Copy-Item -LiteralPath $mcpPath -Destination $stage') -and
+        $idxGate -gt 0 -and $idxSums -gt $idxGate -and
         $rigM6Text.Contains('Get-RigInnoMetadata') -and
         $rigM6Text.Contains("'starting', 'stopping', 'saving', 'restoring'") -and
         $rigM6Text.Contains('for ($i = 1; $i -le 6 -and -not $restored; $i++)')

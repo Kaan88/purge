@@ -22,6 +22,7 @@ param(
     [string] $Bins = '',
     [string] $Engine = '',
     [string] $Broker = '',
+    [string] $Mcp = '',
     [string] $Evidence = '',
     [string[]] $Apps = @(),
     [string] $CasesFile = '',
@@ -94,7 +95,27 @@ function Test-M6StartConditions {
     [pscustomobject][ordered]@{ ok = ($errs.Count -eq 0); errors = @($errs) }
 }
 
-function Test-M6BinSums([string]$Dir) {
+# Pure (review R3 M2): resolves engine, broker, mcp, and kb paths from the same source directory without ever
+# falling back from -Bins to an unhashed target\release binary or calling Join-Path on an empty string.
+function Resolve-M6BinaryPaths {
+    param(
+        [Parameter(Mandatory)][string]$RepoRoot,
+        [string]$BinsDir = '',
+        [string]$Engine = '',
+        [string]$Broker = '',
+        [string]$Mcp = ''
+    )
+    $eng = if ($Engine) { $Engine } elseif ($BinsDir) { Join-Path $BinsDir 'purge-engine.exe' } else { Join-Path $RepoRoot 'target\release\purge-engine.exe' }
+    $brk = if ($Broker) { $Broker } elseif ($BinsDir) { Join-Path $BinsDir 'purge-broker.exe' } else { Join-Path $RepoRoot 'target\release\purge-broker.exe' }
+    $mcpP = if ($Mcp) { $Mcp }
+            elseif ($BinsDir) { Join-Path $BinsDir 'purge-mcp.exe' }
+            elseif ($Engine) { Join-Path (Split-Path -Parent $Engine) 'purge-mcp.exe' }
+            else { Join-Path $RepoRoot 'target\release\purge-mcp.exe' }
+    $kb = if ($BinsDir -and (Test-Path -LiteralPath (Join-Path $BinsDir 'kb') -PathType Container)) { Join-Path $BinsDir 'kb' } else { Join-Path $RepoRoot 'kb' }
+    [pscustomobject][ordered]@{ engine = $eng; broker = $brk; mcp = $mcpP; kb = $kb }
+}
+
+function Test-M6BinSums([string]$Dir, [string[]]$RequiredFiles = @('purge-engine.exe', 'purge-broker.exe', 'purge-mcp.exe')) {
     $sums = Join-Path $Dir 'SHA256SUMS'
     if (-not (Test-Path -LiteralPath $sums -PathType Leaf)) { return @{} }
     $map = [ordered]@{}
@@ -106,6 +127,9 @@ function Test-M6BinSums([string]$Dir) {
         $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash.ToLowerInvariant()
         if ($got -ne $want) { throw "hash mismatch for ${f}: $got != $want" }
         $map[$name] = $got
+    }
+    foreach ($req in @($RequiredFiles)) {
+        if ($req -and -not $map.Contains($req)) { throw "$req is missing from $sums" }
     }
     $map
 }
@@ -124,7 +148,7 @@ if (-not $env:RIG_E_RESERVE_GIB) { $env:RIG_E_RESERVE_GIB = '5' }
 if (-not $env:RIG_RAM_RESERVE_GIB) { $env:RIG_RAM_RESERVE_GIB = "$MinRamGiB" }
 
 $M6 = [ordered]@{
-    mode = $Mode; bins = $Bins; engine = $Engine; broker = $Broker; apps = $Apps
+    mode = $Mode; bins = $Bins; engine = $Engine; broker = $Broker; mcp = $Mcp; apps = $Apps
     evidence = [IO.Path]::GetFullPath($Evidence).TrimEnd('\')
     cases_file = (Resolve-Path -LiteralPath $CasesFile).ProviderPath
     inno_inst = $InnoSetupInstaller; min_c = $MinCGiB; min_e = $MinEGiB; min_ram = $MinRamGiB
@@ -132,12 +156,12 @@ $M6 = [ordered]@{
 . (Join-Path $PSScriptRoot 'rig.ps1') -VmName $M6Vm -No3D
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$engPath = if ($M6.engine) { $M6.engine } elseif ($M6.bins) { Join-Path $M6.bins 'purge-engine.exe' } else { Join-Path $repoRoot 'target\release\purge-engine.exe' }
-$brkPath = if ($M6.broker) { $M6.broker } elseif ($M6.bins) { Join-Path $M6.bins 'purge-broker.exe' } else { Join-Path $repoRoot 'target\release\purge-broker.exe' }
-$mcpPath = if ($M6.bins -and (Test-Path -LiteralPath (Join-Path $M6.bins 'purge-mcp.exe') -PathType Leaf)) { Join-Path $M6.bins 'purge-mcp.exe' } elseif (Test-Path -LiteralPath (Join-Path $repoRoot 'target\release\purge-mcp.exe') -PathType Leaf) { Join-Path $repoRoot 'target\release\purge-mcp.exe' } else { Join-Path $M6.bins 'purge-mcp.exe' }
-$kbPath = if ($M6.bins -and (Test-Path -LiteralPath (Join-Path $M6.bins 'kb') -PathType Container)) { Join-Path $M6.bins 'kb' } else { Join-Path $repoRoot 'kb' }
+$binPaths = Resolve-M6BinaryPaths -RepoRoot $repoRoot -BinsDir $M6.bins -Engine $M6.engine -Broker $M6.broker -Mcp $M6.mcp
+$engPath = $binPaths.engine
+$brkPath = $binPaths.broker
+$mcpPath = $binPaths.mcp
+$kbPath = $binPaths.kb
 
-$binSums = if ($M6.bins) { Test-M6BinSums $M6.bins } else { @{} }
 $innoSha = ''
 if ($M6.inno_inst) {
     if (-not (Test-Path -LiteralPath $M6.inno_inst -PathType Leaf)) { throw "Inno Setup installer not found: $($M6.inno_inst)" }
@@ -161,6 +185,8 @@ if (-not $gate.ok) {
     Write-Host "REFUSED: M6 start conditions not met:`n  $($gate.errors -join "`n  ")"
     exit 2
 }
+# Check SHA256SUMS (covering engine, broker, and mcp) after start-conditions confirm the binaries exist (review R3 M2).
+$binSums = if ($M6.bins) { Test-M6BinSums $M6.bins } else { @{} }
 
 if (Test-Path -LiteralPath $M6.evidence) { throw "Evidence directory already exists: $($M6.evidence)" }
 New-Item -ItemType Directory -Force $M6.evidence, (Join-Path $M6.evidence 'views'), (Join-Path $M6.evidence 'jobs') | Out-Null

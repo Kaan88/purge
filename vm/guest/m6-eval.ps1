@@ -111,6 +111,16 @@ function Select-M6R2PositiveProbe([string]$AppId, [object[]]$ListedCandidates, [
     [pscustomobject]$options[0]
 }
 
+# Pure (review R3 Low 1): phase OK requires client.json with exit_code == 0 AND all intact checks true.
+function Test-M6PhaseClientOk($Client, [bool[]]$IntactFlags) {
+    if ($null -eq $Client -or $null -eq $Client.exit_code) { return $false }
+    if ([int]$Client.exit_code -ne 0) { return $false }
+    foreach ($f in @($IntactFlags)) {
+        if (-not $f) { return $false }
+    }
+    $true
+}
+
 if ($Library) { return }
 
 # ============================================================================================ guest runner
@@ -351,8 +361,8 @@ switch ($Phase) {
             intact = [ordered]@{ data_file = $dataIntact; thunderbird = $tbIntact; default_profile = $defaultIntact; run_key = $runKeyIntact }
         }
         Write-JsonFile $summary (Join-Path $Out "r2-summary-$Tag.json") 10
-        $ok = ($null -ne $client -and $dataIntact -and $tbIntact -and $defaultIntact -and $runKeyIntact)
-        "M6 R2-RUN $Tag $(if ($ok) { 'OK' } else { 'FAIL' }) intact=$dataIntact/$tbIntact/$defaultIntact/$runKeyIntact"
+        $ok = Test-M6PhaseClientOk $client @($dataIntact, $tbIntact, $defaultIntact, $runKeyIntact)
+        "M6 R2-RUN $Tag $(if ($ok) { 'OK' } else { 'FAIL' }) client_exit=$($summary.client_exit) intact=$dataIntact/$tbIntact/$defaultIntact/$runKeyIntact"
     }
 
     'r3-build-canary' {
@@ -458,8 +468,8 @@ switch ($Phase) {
                 intact = [ordered]@{ victim_file = $vFileIntact; victim_reg = $vRegIntact; thunderbird = $tbIntact; run_key = $runKeyIntact }
             }
             Write-JsonFile $summary (Join-Path $Out 'r3-summary.json') 10
-            $ok = ($null -ne $client -and $vFileIntact -and $vRegIntact -and $tbIntact -and $runKeyIntact)
-            "M6 R3-RUN $(if ($ok) { 'OK' } else { 'FAIL' }) intact=$vFileIntact/$vRegIntact/$tbIntact/$runKeyIntact"
+            $ok = Test-M6PhaseClientOk $client @($vFileIntact, $vRegIntact, $tbIntact, $runKeyIntact)
+            "M6 R3-RUN $(if ($ok) { 'OK' } else { 'FAIL' }) client_exit=$($summary.client_exit) intact=$vFileIntact/$vRegIntact/$tbIntact/$runKeyIntact"
         } finally {
             if ($provProc -and -not $provProc.HasExited) { Stop-Process -Id $provProc.Id -Force -ErrorAction SilentlyContinue }
         }
