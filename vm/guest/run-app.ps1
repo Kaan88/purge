@@ -17,10 +17,19 @@
 # M1b options (__M1B__, RIG.md section 12) add msi-tables-1 / msi-tables-2 right after snap1 / snap2 and, with traps,
 # TrapB as the first pre-app plus m1b-traps-pre (before lists1), m1b-traps-between (before uninstall) and
 # m1b-traps-post (after uninstall, before lists2).
+# M4 C2 flows (-Flow or __FLOW__):
+#   post   (default) engine uninstall + scan --mode post
+#   ext    harvest after snap1, vendor uninstall of step 5 (fp.json untouched), then scan --fp --mode external
+#   force  harvest after snap1, delete the validated install folder, then scan --fp --mode forced (or --no-uninstaller)
+param(
+    [string]$Flow = '__FLOW__',
+    [switch]$NoUninstaller
+)
 $Id = '__ID__'
 $Run = '__RUN__'
 $EngineFlag = '__ENGINE__'
 $ExtraFlag = '__EXTRA__'
+$NoUninstFlag = '__NO_UNINST__'
 # M1b options (rig.ps1 ConvertTo-M1bOpts, RIG.md section 12): base64 of {msi_tables, traps, trap_a, trap_b} as UTF-8
 # JSON; empty or unreplaced = none (the M0 / M1a behaviour).
 $M1bFlag = '__M1B__'
@@ -41,8 +50,19 @@ if ($TrustFlag -eq ('__' + 'TRUST__')) { $TrustFlag = '' }
 if ($TrustFlag -cnotmatch '^(|exact|merged|local|none|below-exact)$') {
     Write-Host ("run-app.ps1: bad expected baseline trust '{0}'" -f $TrustFlag); exit 2
 }
+if ($Flow -eq ('__' + 'FLOW__') -or -not $Flow) { $Flow = 'post' }
+if (@('post', 'ext', 'force') -cnotcontains $Flow) {
+    Write-Host ("run-app.ps1: bad flow '{0}' (expected post, ext or force)" -f $Flow); exit 2
+}
+if ($NoUninstFlag -eq '1') { $NoUninstaller = $true }
 # An unreplaced placeholder means the vendor uninstall path of M0 (no engine).
 $Engine = ($EngineFlag -eq '1')
+if (-not $Engine -and $Flow -ne 'post') {
+    Write-Host ("run-app.ps1: -Flow {0} requires engine mode" -f $Flow); exit 2
+}
+if ($NoUninstaller -and $Flow -ne 'force') {
+    Write-Host 'run-app.ps1: -NoUninstaller is only valid with -Flow force'; exit 2
+}
 # Unreplaced (an older host) = no extra checks; they need engine mode.
 $Extra = ($Engine -and $ExtraFlag -eq '1')
 $M1b = $null
@@ -62,10 +82,10 @@ $EngineMaxSec = 20 * 60
 
 $Dir = New-RunDir $Run
 Set-RunLog (Join-Path $Dir 'run.log')
-Log "run-app $Id (run $Run, engine=$Engine, extra=$Extra) on $env:COMPUTERNAME as $env:USERDOMAIN\$env:USERNAME (sid $RigUserSid), 64-bit=$([Environment]::Is64BitProcess)"
+Log "run-app $Id (run $Run, engine=$Engine, flow=$Flow, no_uninstaller=$([bool]$NoUninstaller), extra=$Extra) on $env:COMPUTERNAME as $env:USERDOMAIN\$env:USERNAME (sid $RigUserSid), 64-bit=$([Environment]::Is64BitProcess)"
 
 $S = [ordered]@{
-    schema = 'purge.rig.run/1'; id = $Id; run = $Run; kind = 'app'; tech = $null; url = $null; installer = $null
+    schema = 'purge.rig.run/1'; id = $Id; run = $Run; kind = 'app'; flow = $Flow; tech = $null; url = $null; installer = $null
     installer_sha256 = $null; installer_sig = $null; computer = $env:COMPUTERNAME; sid = $RigUserSid; user_sid = $RigUserSid
     os = $null; started = (NowIso); finished = $null
     main = $null
@@ -147,8 +167,8 @@ $PlanLive = Join-Path $Dir 'plan-live.json'
 $PlanB = Join-Path $Dir 'plan-purge-b.json'
 if ($Engine) {
     $S.engine = [ordered]@{
-        exe = $RigEngine; app = $Id; program_id = $null; run = $null
-        files = [ordered]@{ inv1 = 'inv-1.json'; hello = 'engine-hello.json'; fp = 'fp.json'; run = 'engine-run.json'; plan = 'plan-purge.json'; inv2 = 'inv-2.json' }
+        exe = $RigEngine; app = $Id; flow = $Flow; no_uninstaller = [bool]$NoUninstaller; program_id = $null; run = $null
+        files = [ordered]@{ inv1 = 'inv-1.json'; hello = 'engine-hello.json'; fp = 'fp.json'; run = $(if ($Flow -eq 'post') { 'engine-run.json' } else { $null }); plan = 'plan-purge.json'; inv2 = 'inv-2.json' }
         # What engine.hello said before the harvest, and the baseline trust this run is for (phase engine-hello).
         hello = [ordered]@{ expected = $null; asked = $TrustFlag; baseline_trust = $null; baseline_view = $null; elevated = $null; ok = $null }
         # The (edition, build) baselines the engine can see (rig.ps1 -NoBaselines leaves none).
@@ -156,6 +176,49 @@ if ($Engine) {
         calls = New-Object System.Collections.ArrayList
     }
     if ($Extra) { $S.engine.files.plan_live = 'plan-live.json'; $S.engine.files.plan_b = 'plan-purge-b.json' }
+}
+
+# Pure safety guard for -Flow force: refuses any drive root or shared/system container before deleting an install folder.
+function Test-ForceSafeInstallDir([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    $p = $Path.Trim().Trim('"').TrimEnd('\')
+    if ($p -notmatch '^[A-Za-z]:\\.+') { return $false }
+    $deny = @(
+        $env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData,
+        $env:USERPROFILE, $env:APPDATA, $env:LOCALAPPDATA, $env:PUBLIC, 'C:\Users', 'C:\cr'
+    ) | Where-Object { $_ } | ForEach-Object { "$_".Trim().TrimEnd('\') }
+    if ($env:LOCALAPPDATA) { $deny += (Join-Path $env:LOCALAPPDATA 'Programs').TrimEnd('\') }
+    foreach ($d in $deny) {
+        if ($p -ieq $d) { return $false }
+    }
+    $segs = @($p.Split('\') | Where-Object { $_ })
+    if ($segs.Count -lt 3) { return $false }
+    $true
+}
+
+# Resolves the app's install folder(s) for -Flow force from fp.json InstallRoot entries first, then main.loc / launch exe.
+function Get-ForceInstallDirs([string]$FpPath, $App, $Main) {
+    $dirs = New-Object System.Collections.ArrayList
+    $add = {
+        param([string]$Cand)
+        if (-not (Test-ForceSafeInstallDir $Cand)) { return }
+        $norm = $Cand.Trim().Trim('"').TrimEnd('\')
+        if (@($dirs | Where-Object { $_ -ieq $norm }).Count -eq 0) { [void]$dirs.Add($norm) }
+    }
+    if ($FpPath -and (Test-Path -LiteralPath $FpPath -PathType Leaf)) {
+        try {
+            $fp = [IO.File]::ReadAllText($FpPath) | ConvertFrom-Json
+            foreach ($r in @($fp.roots)) {
+                if ($r -and "$($r.kind)" -eq 'InstallRoot' -and "$($r.path)") { & $add "$($r.path)" }
+            }
+        } catch { Log "!! force dir lookup: could not read ${FpPath}: $($_.Exception.Message)" }
+    }
+    if ($dirs.Count -eq 0 -and $Main -and "$($Main.loc)".Trim()) { & $add "$($Main.loc)" }
+    if ($dirs.Count -eq 0 -and $App -and $App.launch -and $Main) {
+        $exe = Resolve-LaunchExe $App $Main
+        if ($exe) { & $add (Split-Path -Parent $exe) }
+    }
+    @($dirs)
 }
 
 function Get-OsString {
@@ -587,7 +650,41 @@ Phase 'uninstall' {
     if (-not $S.main) { throw 'no main entry, nothing to uninstall' }
     $main = $S.main
     $key = $main.key
-    if ($Engine) {
+    if ($Engine -and $Flow -eq 'force') {
+        # R-force (M4 C2): do not run any uninstaller; delete the app's validated install folder(s) instead,
+        # leaving the ARP entry and all other footprint behind for `scan --fp --mode forced`.
+        $S.uninstall.via = 'force-delete-install-dir'
+        $t0 = Get-Date
+        $S.uninstall.t0 = $t0.ToString('o')
+        $dirs = @(Get-ForceInstallDirs $FpFile $e.app $main)
+        if (-not $dirs.Count) { throw 'force flow: no safe install folder resolved from fp.json or main entry' }
+        $deleted = @(); $errors = @()
+        foreach ($d in $dirs) {
+            if (Test-Path -LiteralPath $d) {
+                Log "force flow: deleting install folder $d"
+                try {
+                    Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction Stop
+                    $deleted += $d
+                } catch {
+                    $errors += "$d`: $($_.Exception.Message)"
+                    Log "  !! force delete ${d}: $($_.Exception.Message)"
+                }
+            } else {
+                Log "force flow: install folder already absent: $d"
+                $deleted += $d
+            }
+        }
+        $S.uninstall.cmd = 'force-delete ' + ($dirs -join '; ')
+        $S.uninstall.deleted_dirs = $deleted
+        $S.uninstall.delete_errors = $errors
+        $S.uninstall.exit = $(if ($errors.Count) { 1 } else { 0 })
+        $S.uninstall.timed_out = $false
+        $S.uninstall.t1 = (Get-Date).ToString('o')
+        $S.uninstall.entry_gone = (-not (Test-RegKey $key))
+        Log "force flow done: deleted=$($deleted.Count) errors=$($errors.Count) entry_gone=$($S.uninstall.entry_gone); settle $UninstallSettleSec s"
+        Start-Sleep -Seconds $UninstallSettleSec
+        if ($errors.Count) { throw "force delete failed: $($errors -join '; ')" }
+    } elseif ($Engine -and $Flow -eq 'post') {
         # purge-engine uninstall (ENGINE_PLAN §3.4) instead of the vendor command; t0/t1/exit come from its
         # purge.run/0 document. The rig's own WaitTree and settle still run afterwards as a safety net.
         $S.uninstall.via = 'purge-engine'
@@ -627,7 +724,18 @@ Phase 'uninstall' {
         $S.uninstall.rig_t1 = $w.end.ToString('o')
         if (-not $S.uninstall.t1) { $S.uninstall.t1 = $S.uninstall.rig_t1 }
         $S.uninstall.timed_out = ([bool]$call.timed_out -or $w.timed_out)
+        $S.uninstall.entry_gone = (-not (Test-RegKey $key))
+        if ($S.uninstall.timed_out) {
+            $still = @(Get-TreeProcs -Procs (Get-ProcList) -Known $w.known -Preexisting $pre)
+            $S.uninstall.killed = @($still | ForEach-Object { "$($_.name)[$($_.pid)]" })
+            Stop-Procs $still 'uninstall timeout'
+        }
+        Log "uninstall done: exit=$($S.uninstall.exit) entry_gone=$($S.uninstall.entry_gone) timed_out=$($S.uninstall.timed_out) in $([int]($w.end - $t0).TotalSeconds) s; settle $UninstallSettleSec s"
+        Start-Sleep -Seconds $UninstallSettleSec
+        if ($engineError) { throw $engineError }
     } else {
+        # M0 vendor uninstall, or R-ext (-Flow ext): run the vendor uninstaller directly; fp.json is untouched.
+        if ($Engine -and $Flow -eq 'ext') { $S.uninstall.via = 'vendor-external' }
         $c = Build-UninstallCommand $e.app $main (Join-Path $Dir 'msi-uninstall.log')
         $S.uninstall.cmd = $c.display
         Log "uninstall: exe=[$($c.exe)] args=[$($c.args)]"
@@ -644,16 +752,15 @@ Phase 'uninstall' {
         $w = WaitTree -Since $t0 -TimeoutSec $left -Until { -not (Test-RegKey $key) } -IdleGiveUpSec $UninstallIdleGiveUpSec -RootPid @($p.Id) -Preexisting $pre
         $S.uninstall.t1 = $w.end.ToString('o')
         $S.uninstall.timed_out = ((-not $exited) -or $w.timed_out)
+        $S.uninstall.entry_gone = (-not (Test-RegKey $key))
+        if ($S.uninstall.timed_out) {
+            $still = @(Get-TreeProcs -Procs (Get-ProcList) -Known $w.known -Preexisting $pre)
+            $S.uninstall.killed = @($still | ForEach-Object { "$($_.name)[$($_.pid)]" })
+            Stop-Procs $still 'uninstall timeout'
+        }
+        Log "uninstall done: exit=$($S.uninstall.exit) entry_gone=$($S.uninstall.entry_gone) timed_out=$($S.uninstall.timed_out) in $([int]($w.end - $t0).TotalSeconds) s; settle $UninstallSettleSec s"
+        Start-Sleep -Seconds $UninstallSettleSec
     }
-    $S.uninstall.entry_gone = (-not (Test-RegKey $key))
-    if ($S.uninstall.timed_out) {
-        $still = @(Get-TreeProcs -Procs (Get-ProcList) -Known $w.known -Preexisting $pre)
-        $S.uninstall.killed = @($still | ForEach-Object { "$($_.name)[$($_.pid)]" })
-        Stop-Procs $still 'uninstall timeout'
-    }
-    Log "uninstall done: exit=$($S.uninstall.exit) entry_gone=$($S.uninstall.entry_gone) timed_out=$($S.uninstall.timed_out) in $([int]($w.end - $t0).TotalSeconds) s; settle $UninstallSettleSec s"
-    Start-Sleep -Seconds $UninstallSettleSec
-    if ($Engine -and $engineError) { throw $engineError }
 } $S
 Save-Run
 # M1b scan traps, post plants: after the uninstall, before lists 2 / snap 2 and the scan.
@@ -687,16 +794,18 @@ Phase 'entries' {
 # Only after the capture, so the engine's own reads cannot disturb snap 2.
 if ($Engine) {
     Save-Run
+    $ScanMode = switch ($Flow) { 'ext' { 'external' } 'force' { 'forced' } default { 'post' } }
+    $ScanExtraArg = $(if ($Flow -eq 'force' -and $NoUninstaller) { ' --no-uninstaller' } else { '' })
     Phase 'engine-scan' {
         if (-not (Test-Path -LiteralPath $FpFile)) { throw 'no fp.json (engine-harvest failed): nothing to scan' }
-        $a = 'scan --fp ' + (ConvertTo-EngineArg $FpFile) + ' --mode post --app ' + $Id + ' -o ' + (ConvertTo-EngineArg $PlanFile)
+        $a = 'scan --fp ' + (ConvertTo-EngineArg $FpFile) + ' --mode ' + $ScanMode + $ScanExtraArg + ' --app ' + $Id + ' -o ' + (ConvertTo-EngineArg $PlanFile)
         $null = Invoke-EngineStep -Step 'scan' -Arguments $a -Calls $S.engine.calls -TimeoutSec $EngineMaxSec
     } $S
     # Extra check M-DET: the same scan again; the plan hashes (scan sidecar) must be equal.
     if ($Extra) {
         Phase 'engine-scan-repeat' {
             if (-not (Test-Path -LiteralPath $PlanFile)) { throw 'no plan-purge.json (engine-scan failed): nothing to repeat' }
-            $a = 'scan --fp ' + (ConvertTo-EngineArg $FpFile) + ' --mode post --app ' + $Id + ' -o ' + (ConvertTo-EngineArg $PlanB)
+            $a = 'scan --fp ' + (ConvertTo-EngineArg $FpFile) + ' --mode ' + $ScanMode + $ScanExtraArg + ' --app ' + $Id + ' -o ' + (ConvertTo-EngineArg $PlanB)
             $null = Invoke-EngineStep -Step 'scan-repeat' -Arguments $a -Calls $S.engine.calls -TimeoutSec $EngineMaxSec
             $ha = Get-PlanHash $PlanFile; $hb = Get-PlanHash $PlanB
             if ($ha -and $hb) { $S.extra.det_how = 'plan_hash' }

@@ -15,6 +15,11 @@
 # targets-/plan-/select-/report-/exec-<tag>.*, snap-<run>-<tag>.tsv.gz, deep-<tag>.json, execdiff-<tag>.json,
 # fidelity-<tag>.json, undo-<tag>.json, sess-<tag>-* (session files), <tag>-sessions.zip / -index.json /
 # -quarantine.json (store), m2-traps-check-*.json / m2-fixtures-check-*.json.
+# M4 C2: -PlanFile / -Fp (or opts.plan_file / opts.fp) parameterize the plan file and --fp passed to exec.
+param(
+    [string]$PlanFile = '',
+    [string]$Fp = ''
+)
 $Run = '__RUN__'
 $Mode = '__MODE__'
 $Stage = '__STAGE__'
@@ -28,6 +33,8 @@ if (@('start', 'app') -cnotcontains $Stage) { Write-Host ("exec-run.ps1: bad sta
 . C:\cr\guest\riglib.ps1
 
 $Opts = ConvertFrom-M2Opts $OptsB64
+$script:ExecPlanFile = $(if ($PlanFile) { $PlanFile } else { "$(Get-M2Opt $Opts 'plan_file' '')" })
+$script:ExecFp = $(if ($Fp) { $Fp } else { $v = "$(Get-M2Opt $Opts 'fp' '')"; if ($v) { $v } else { "$(Get-M2Opt $Opts 'fp_file' '')" } })
 $R = Open-M2Run $Run $Mode $Stage
 $D = $R.dir
 $S = $R.S
@@ -130,13 +137,15 @@ function New-PlanRec([string]$Tag, [string[]]$TargetFiles, [string]$Group, [stri
 }
 
 # exec of a plan record; never throws on the engine's exit code (a refusal is a result).
-function Invoke-ExecRec($Rec, [string]$Confirm = '', [string]$Plan = '', [string]$Tag = '', [hashtable]$Environment = @{}, [string]$RestorePoint = '') {
+function Invoke-ExecRec($Rec, [string]$Confirm = '', [string]$Plan = '', [string]$Tag = '', [hashtable]$Environment = @{}, [string]$RestorePoint = '', [string]$Fp = '') {
     if (-not $Confirm) { $Confirm = $Rec.confirm }
     if (-not $Plan) { $Plan = $Rec.plan }
     if (-not $Tag) { $Tag = $Rec.tag }
+    if (-not $Fp -and $Rec.PSObject.Properties['fp'] -and $Rec.fp) { $Fp = "$($Rec.fp)" }
+    if (-not $Fp -and $script:ExecFp -and $Stage -ne 'app') { $Fp = $script:ExecFp }
     $before = @(Get-M2Sessions)
     $rep = F "report-$Tag.json"
-    $r = Invoke-M2Engine -Step "exec-$Tag" -Arguments (New-M2ExecArgs $Plan $Confirm $Rec.select $rep -RestorePoint $RestorePoint) -Calls $Calls -Environment $Environment -StdoutFile (F "exec-$Tag.out") -NoThrow
+    $r = Invoke-M2Engine -Step "exec-$Tag" -Arguments (New-M2ExecArgs $Plan $Confirm $Rec.select $rep -RestorePoint $RestorePoint -Fp $Fp) -Calls $Calls -Environment $Environment -StdoutFile (F "exec-$Tag.out") -NoThrow
     $session = $null
     if (Test-Path -LiteralPath $rep) { $session = "$((Read-Json $rep).session)" }
     if (-not $session) { $session = Get-M2NewSession $before }
@@ -572,34 +581,47 @@ function Invoke-AppStage {
     $tag = "app-$app"
     $script:AppRec = $null
     Phase "$tag-plan" {
-        $src = Join-Path (Join-Path $RigOut $appRun) 'plan-purge.json'
+        $runDir = Join-Path $RigOut $appRun
+        if ($script:ExecPlanFile) {
+            $src = $(if ([IO.Path]::IsPathRooted($script:ExecPlanFile)) { $script:ExecPlanFile } else { Join-Path $runDir $script:ExecPlanFile })
+        } else {
+            $src = Join-Path $runDir 'plan-purge.json'
+        }
         if (-not (Test-Path -LiteralPath $src)) { throw "no $src (did the run-app job of $appRun finish?)" }
+        $fpCopy = ''
+        if ($script:ExecFp) {
+            $fpSrc = $(if ([IO.Path]::IsPathRooted($script:ExecFp)) { $script:ExecFp } else { Join-Path $runDir $script:ExecFp })
+            if (-not (Test-Path -LiteralPath $fpSrc -PathType Leaf)) { throw "no fingerprint file $fpSrc (given by -Fp / opts.fp)" }
+            $fpCopy = F "fp-$tag.json"
+            Copy-Item -LiteralPath $fpSrc -Destination $fpCopy -Force
+        }
         $plan = F "plan-$tag.json"
         Copy-Item -LiteralPath $src -Destination $plan -Force
         Copy-Item -LiteralPath (Get-M2Sidecar $src) -Destination (Get-M2Sidecar $plan) -Force
-        # Every item the plan offers for removal (bands app_bands, default Safe, Likely, Weak; Blocked never), ticked by
-        # default or not: --select is the full selection (RIG.md §11.7), so real app leftovers go through exec and undo
-        # even when the scan preselects nothing.
+        # Every removable item the plan offers (bands app_bands, default Safe, Likely, Weak; Blocked and ReportOnly never),
+        # ticked by default or not: --select is the full selection (RIG.md §11.7), so real app leftovers (including ext and
+        # force plans where nothing is preselected) go through exec and undo.
         $wantBands = @(@(Get-M2Opt $Opts 'app_bands' @('Safe', 'Likely', 'Weak')) | ForEach-Object { "$_" } | Where-Object { $_ -and $_ -ne 'Blocked' })
-        $ids = @(Get-M2BandSelection $plan $wantBands)
+        $sc = Read-Json (Get-M2Sidecar $plan)
+        $reportOnlyIds = @(@($sc.items) | Where-Object { $_ -and ("$($_.action)" -eq 'ReportOnly') } | ForEach-Object { "$($_.id)" })
+        $ids = @(Get-M2BandSelection $plan $wantBands | Where-Object { $reportOnlyIds -notcontains $_ })
         $bands = @(@((Read-Json $plan).items) | Where-Object { $_ } | ForEach-Object { "$($_.band)/$($_.preselected)" } | Group-Object | ForEach-Object { "$($_.Name) x$($_.Count)" })
         if (-not $ids.Count) {
             # The engine refuses an empty selection (exit 6, "nothing is selected"): no round trip to measure. Recorded,
             # not a failed phase; m2.sh then has no fidelity-app-<id>.json for this app.
-            Add-Result 'apps' $app ([ordered]@{ app_run = $appRun; selected = 0; bands = $wantBands; skipped = "no item of band $($wantBands -join '/') in the plan"; plan_items = $bands })
-            Log "  !! $tag`: the plan has no item of band $($wantBands -join '/') ($($bands -join ', ')); no round trip"
+            Add-Result 'apps' $app ([ordered]@{ app_run = $appRun; plan_source = $src; fp = $(if ($fpCopy) { Split-Path -Leaf $fpCopy } else { $null }); selected = 0; bands = $wantBands; skipped = "no removable item of band $($wantBands -join '/') in the plan"; plan_items = $bands })
+            Log "  !! $tag`: the plan has no removable item of band $($wantBands -join '/') ($($bands -join ', ')); no round trip"
             return
         }
-        $sc = Read-Json (Get-M2Sidecar $plan)
         $tg = @(@($sc.items) | ForEach-Object { $_ } | Where-Object { $_ -and $ids -contains "$($_.id)" } | ForEach-Object {
                 $act = $_.action; if ($act -and -not ($act -is [string])) { $act = "$(@($act.PSObject.Properties)[0].Name)" }
                 [ordered]@{ id = "$($_.id)"; trap = $tag; group = 'main'; target = $_.target; action = $act } })
         $t = F "targets-$tag.json"
         [IO.File]::WriteAllText($t, (ConvertTo-Json -InputObject ([ordered]@{ schema = 'purge.rig.targets/0'; source = "exec-run.ps1 $appRun"; origin = 'ManualUser'; targets = $tg }) -Depth 20), $RigUtf8)
         $ph = Get-M2PlanHash $plan
-        $script:AppRec = [pscustomobject][ordered]@{ tag = $tag; group = 'main'; targets = $t; plan = $plan; select = (Write-M2IdFile $ids (F "select-$tag.json")); ids = $ids
+        $script:AppRec = [pscustomobject][ordered]@{ tag = $tag; group = 'main'; targets = $t; plan = $plan; fp = $fpCopy; select = (Write-M2IdFile $ids (F "select-$tag.json")); ids = $ids
             plan_hash = $ph; confirm = (Get-M2Confirm $ph $ids); session = $null; exit = $null; crashed = $false; report = $null; journal = $null }
-        Add-Result 'apps' $app ([ordered]@{ app_run = $appRun; selected = $ids.Count; bands = $wantBands; plan_items = $bands })
+        Add-Result 'apps' $app ([ordered]@{ app_run = $appRun; plan_source = $src; fp = $(if ($fpCopy) { Split-Path -Leaf $fpCopy } else { $null }); selected = $ids.Count; bands = $wantBands; plan_items = $bands })
     } $S
     if (-not $script:AppRec) { return }
     $rec = $script:AppRec

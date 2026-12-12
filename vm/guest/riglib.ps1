@@ -1472,10 +1472,11 @@ function New-M2PlanArgs([string]$Targets, [string]$Out) {
     'plan from-targets ' + (ConvertTo-EngineArg $Targets) + ' -o ' + (ConvertTo-EngineArg $Out)
 }
 
-function New-M2ExecArgs([string]$Plan, [string]$Confirm, [string]$Select = '', [string]$Out = '', [switch]$AllowIrreversible, [string]$RestorePoint = '') {
+function New-M2ExecArgs([string]$Plan, [string]$Confirm, [string]$Select = '', [string]$Out = '', [switch]$AllowIrreversible, [string]$RestorePoint = '', [string]$Fp = '') {
     if ($RestorePoint -and @('off', 'high-risk', 'always') -notcontains $RestorePoint) { throw "bad --restore-point '$RestorePoint'" }
     $a = 'exec --plan ' + (ConvertTo-EngineArg $Plan) + ' --confirm ' + (ConvertTo-EngineArg $Confirm)
     if ($Select) { $a += ' --select ' + (ConvertTo-EngineArg $Select) }
+    if ($Fp) { $a += ' --fp ' + (ConvertTo-EngineArg $Fp) }
     if ($AllowIrreversible) { $a += ' --allow-irreversible' }
     if ($RestorePoint) { $a += ' --restore-point ' + $RestorePoint }
     if ($Out) { $a += ' -o ' + (ConvertTo-EngineArg $Out) }

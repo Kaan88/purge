@@ -117,7 +117,10 @@ param(
     # -Mode m3-elevated-ci (RIG.md section 18): forwarded to rig-m3-ci.ps1 as -AllowDirty and -Threads (prefixed,
     # as above, so rig-m3-ci.ps1, which dot-sources this file, keeps its own $AllowDirty and $Threads).
     [Alias('AllowDirty')] [switch] $M3AllowDirty,
-    [Alias('Threads')] [int] $M3Threads = 0
+    [Alias('Threads')] [int] $M3Threads = 0,
+    # M4 C2 scan flows for run-app.ps1 (post | ext | force) and optional rig-exec --no-uninstaller for force.
+    [ValidateSet('post', 'ext', 'force')] [Alias('Flow')] [string] $RunFlow = 'post',
+    [Alias('NoUninstaller')] [switch] $RunNoUninstaller
 )
 
 # Host platform: Windows (PowerShell 5.1 or 7) or Linux (pwsh 7, RIG.md §9). 5.1 has no $IsWindows.
@@ -689,18 +692,22 @@ function Test-RigTrustAnswer([string]$Expected, [string]$Actual) {
 function New-RunJobText {
     param([string]$Id = '', [int]$NullRun = 0, [string]$Run = '', [switch]$Engine, [switch]$Extra, [int]$NullWaitSec = 60, $M1b = $null,
           # __TRUST__: the baseline trust `engine.hello` must report in this run (see Invoke-Campaign -ExpectTrust).
-          [ValidateSet('', 'exact', 'merged', 'local', 'none', 'below-exact')][string]$ExpectTrust = '')
+          [ValidateSet('', 'exact', 'merged', 'local', 'none', 'below-exact')][string]$ExpectTrust = '',
+          [ValidateSet('post', 'ext', 'force')][string]$Flow = 'post',
+          [switch]$NoUninstaller)
     if ($Id) {
         if ($Id -cnotmatch '^[a-z0-9][a-z0-9_-]*$') { throw "bad app id '$Id' (lowercase letters, digits, _ and -)" }
         if (-not $Run) { $Run = $Id }
         if ($Run -cnotmatch '^[a-z0-9][a-z0-9_.-]*$') { throw "bad run name '$Run' (lowercase letters, digits, _, . and -)" }
         if ($Extra -and -not $Engine) { throw '-Extra (extra checks) needs -Engine' }
         if ($ExpectTrust -and -not $Engine) { throw '-ExpectTrust needs -Engine' }
+        if ($Flow -ne 'post' -and -not $Engine) { throw "-Flow $Flow needs -Engine" }
+        if ($NoUninstaller -and $Flow -ne 'force') { throw '-NoUninstaller is only valid with -Flow force' }
         $tpl = [IO.File]::ReadAllText((Join-Path $script:RigDir (HostPath 'guest\run-app.ps1')))
         # __M1B__ (RIG.md section 12): base64 of the M1b options as UTF-8 JSON (ConvertTo-M1bOpts); empty = none.
         $m1bText = ''
         if ($M1b) { $m1bText = [Convert]::ToBase64String((New-Object System.Text.UTF8Encoding($false)).GetBytes((ConvertTo-Json -InputObject (ConvertTo-M1bOpts $M1b) -Compress))) }
-        return $tpl.Replace('__ID__', $Id).Replace('__RUN__', $Run).Replace('__ENGINE__', $(if ($Engine) { '1' } else { '0' })).Replace('__EXTRA__', $(if ($Extra) { '1' } else { '0' })).Replace('__M1B__', $m1bText).Replace('__TRUST__', $ExpectTrust)
+        return $tpl.Replace('__ID__', $Id).Replace('__RUN__', $Run).Replace('__ENGINE__', $(if ($Engine) { '1' } else { '0' })).Replace('__EXTRA__', $(if ($Extra) { '1' } else { '0' })).Replace('__M1B__', $m1bText).Replace('__TRUST__', $ExpectTrust).Replace('__FLOW__', $Flow).Replace('__NO_UNINST__', $(if ($NoUninstaller) { '1' } else { '0' }))
     }
     if ($NullRun -lt 1) { throw 'give -Id or -Null n (n >= 1)' }
     if (-not $Run) { $Run = "null$NullRun" }
@@ -754,11 +761,13 @@ function Invoke-Run {
         [Parameter(ParameterSetName = 'app')][switch]$ExtraChecks,
         [Parameter(ParameterSetName = 'app')]$M1b = $null,
         [Parameter(ParameterSetName = 'app')][ValidateSet('', 'exact', 'merged', 'local', 'none', 'below-exact')][string]$ExpectTrust = '',
+        [Parameter(ParameterSetName = 'app')][ValidateSet('post', 'ext', 'force')][string]$Flow = 'post',
+        [Parameter(ParameterSetName = 'app')][switch]$NoUninstaller,
         [int]$TimeoutSec = 0
     )
     if ($PSCmdlet.ParameterSetName -eq 'app') {
         $run = Get-RunName -Id $Id -RunPrefix $RunPrefix -Engine:$Engine
-        $text = New-RunJobText -Id $Id -Run $run -Engine:$Engine -Extra:$ExtraChecks -M1b $M1b -ExpectTrust $ExpectTrust; $to = 5400
+        $text = New-RunJobText -Id $Id -Run $run -Engine:$Engine -Extra:$ExtraChecks -M1b $M1b -ExpectTrust $ExpectTrust -Flow $Flow -NoUninstaller:$NoUninstaller; $to = 5400
     } else {
         $run = Get-NullRunName -N $NullRun -RunPrefix $RunPrefix
         $text = New-RunJobText -NullRun $NullRun -Run $run -NullWaitSec $NullWaitSec; $to = 2400
@@ -908,10 +917,14 @@ function Invoke-Campaign {
           [ValidateSet('', 'exact', 'merged', 'local', 'none', 'below-exact')][string]$ExpectTrust = '',
           # BL-GATE R4: hide the VM's exact baseline (Push-Tools -HideExact; default trust below-exact), and/or create
           # the data root with the local baseline cache before each run (Initialize-RigDataRoot, null runs too).
-          [switch]$HideExact, [switch]$DataRoot)
+          [switch]$HideExact, [switch]$DataRoot,
+          [ValidateSet('post', 'ext', 'force')][string]$Flow = 'post',
+          [switch]$NoUninstaller)
     $useEngine = [bool]$Engine
     if ($ExpectTrust -and -not $useEngine) { throw '-ExpectTrust needs -Engine' }
     if (($HideExact -or $DataRoot) -and -not $useEngine) { throw '-HideExact and -DataRoot need -Engine' }
+    if ($Flow -ne 'post' -and -not $useEngine) { throw "-Flow $Flow needs -Engine" }
+    if ($NoUninstaller -and $Flow -ne 'force') { throw '-NoUninstaller is only valid with -Flow force' }
     if ($HideExact -and $NoBaselines) { throw '-HideExact and -NoBaselines exclude each other' }
     if ($HideExact) { $null = Get-RigExactBaseline; if (-not $ExpectTrust) { $ExpectTrust = 'below-exact' } }
     if ($M1b) { $null = ConvertTo-M1bOpts $M1b }   # checked before anything is moved or restored
@@ -942,7 +955,7 @@ function Invoke-Campaign {
                 $inst = @(); if ($p.id) { $inst = @(Get-CachedRunFiles -Id $p.id) }
                 Push-Tools -Engine $Engine -NoBaselines:$NoBaselines -Installers $inst -HideExact:$HideExact -ViewFile:$DataRoot
                 if ($DataRoot) { $null = Initialize-RigDataRoot -ExpectTrust $(if ($p.id) { $ExpectTrust } else { '' }) }
-                if ($p.id) { $res = Invoke-Run -Id $p.id -RunPrefix $RunPrefix -Engine:$useEngine -ExtraChecks:$ExtraChecks -M1b $M1b -ExpectTrust $ExpectTrust }
+                if ($p.id) { $res = Invoke-Run -Id $p.id -RunPrefix $RunPrefix -Engine:$useEngine -ExtraChecks:$ExtraChecks -M1b $M1b -ExpectTrust $ExpectTrust -Flow $Flow -NoUninstaller:$NoUninstaller }
                 else { $res = Invoke-Run -NullRun $p.null -RunPrefix $RunPrefix -NullWaitSec $NullWaitSec }
                 $rec.pulled = @($res.pulled).Count
                 $chk = Test-RunResult -Run $p.run -NotBefore $t
@@ -1929,5 +1942,5 @@ if ($MyInvocation.InvocationName -ne '.' -and $Mode -ne 'campaign') {
 } elseif ($MyInvocation.InvocationName -ne '.' -and ($Ids.Count -gt 0 -or $Nulls -gt 0)) {
     Invoke-Campaign -Ids $Ids -Nulls $Nulls -Snapshot $Snapshot -RunPrefix $RunPrefix -Engine $Engine -NullWaitSec $NullWaitSec -NullOrder $NullOrder `
                     -ExtraChecks:$ExtraChecks -NoBaselines:$NoBaselines -ExecutionEngine $ExecutionEngine -No3D:$No3D `
-                    -HideExact:$BlHideExact -DataRoot:$BlHideExact -ExpectTrust $BlExpectTrust
+                    -HideExact:$BlHideExact -DataRoot:$BlHideExact -ExpectTrust $BlExpectTrust -Flow $RunFlow -NoUninstaller:$RunNoUninstaller
 }
