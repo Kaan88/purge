@@ -32,7 +32,8 @@ param(
     [int] $RamReserveGiB = 6,
     [int] $MinEGiB = 8,
     [switch] $Require19GiB,
-    [int] $TimeoutHours = 10
+    [int] $TimeoutHours = 10,
+    [switch] $Detached
 )
 $ErrorActionPreference = 'Stop'
 
@@ -108,6 +109,22 @@ function Test-RigLauncherPath([string]$PathValue) {
     return (-not ($PathValue -match '[\r\n"%&|<>^!]' -or $PathValue.EndsWith('\')))
 }
 
+# Launches a launcher .cmd detached from Windows OpenSSH via Win32_Process.Create (never Start-Process,
+# whose children die when the OpenSSH session closes). Returns [pscustomobject]@{ pid; command_line }.
+function Start-RigDetachedProcess {
+    param([Parameter(Mandatory)][string]$LauncherPath)
+    if (-not (Test-RigLauncherPath $LauncherPath)) { throw "Unsupported launcher path: $LauncherPath" }
+    $cmdLine = 'cmd.exe /d /c ""{0}""' -f $LauncherPath
+    $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmdLine }
+    if ($res.ReturnValue -ne 0 -or [int]$res.ProcessId -le 0) {
+        throw ("Win32_Process.Create failed (return={0}) for: {1}" -f $res.ReturnValue, $cmdLine)
+    }
+    return [pscustomobject]@{
+        pid = [int]$res.ProcessId
+        command_line = $cmdLine
+    }
+}
+
 function Invoke-Preflight {
     $ok = $true
     $cFreeGiB = [math]::Round((Get-PSDrive C).Free / 1GB, 2)
@@ -173,8 +190,11 @@ function Invoke-Preflight {
 if ($MyInvocation.InvocationName -eq '.') { return }
 
 if ($Require19GiB -and $MinEGiB -lt 19) { $MinEGiB = 19 }
-if ($CReserveGiB -lt 1 -or $EReserveGiB -lt 1 -or $RamReserveGiB -lt 1 -or $TimeoutHours -lt 1) {
-    throw 'Reserves (CReserveGiB, EReserveGiB, RamReserveGiB) and TimeoutHours must be >= 1'
+if ($CReserveGiB -lt 1 -or $EReserveGiB -lt 1 -or $RamReserveGiB -lt 1) {
+    throw 'Reserves (CReserveGiB, EReserveGiB, RamReserveGiB) must be >= 1'
+}
+if ($TimeoutHours -lt 1 -or $TimeoutHours -gt 10) {
+    throw "TimeoutHours ($TimeoutHours) must be between 1 and 10"
 }
 if ($MinEGiB -lt $EReserveGiB) {
     throw "MinEGiB ($MinEGiB) must be >= EReserveGiB ($EReserveGiB)"
@@ -237,12 +257,15 @@ if (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue) {
     throw "Task already exists: $task"
 }
 
-# Look up the principal before writing anything so no launcher is left behind when it is missing.
-$principalTasks = @(Get-ScheduledTask -TaskName $PrincipalTask -ErrorAction Stop)
-if ($principalTasks.Count -ne 1 -or -not $principalTasks[0].Principal) {
-    throw "Expected exactly one task with a principal for $PrincipalTask (found $($principalTasks.Count))"
+# Look up the principal before writing anything (ScheduledTask mode only) so no launcher is left behind when it is missing.
+$principal = $null
+if (-not $Detached) {
+    $principalTasks = @(Get-ScheduledTask -TaskName $PrincipalTask -ErrorAction Stop)
+    if ($principalTasks.Count -ne 1 -or -not $principalTasks[0].Principal) {
+        throw "Expected exactly one task with a principal for $PrincipalTask (found $($principalTasks.Count))"
+    }
+    $principal = $principalTasks[0].Principal
 }
-$principal = $principalTasks[0].Principal
 
 if (-not (Test-Path -LiteralPath $PasswordFile -PathType Leaf)) {
     throw "VirtualBox password file not found: $PasswordFile"
@@ -272,6 +295,16 @@ if ($scorerPath) {
 }
 
 $lines | Set-Content -LiteralPath $launcher -Encoding ASCII
+if ($Detached) {
+    try {
+        $launched = Start-RigDetachedProcess -LauncherPath $launcher
+    } catch {
+        Remove-Item -LiteralPath $launcher -Force -ErrorAction SilentlyContinue
+        throw
+    }
+    [pscustomobject]@{ Mode = 'Detached(Win32_Process)'; RunName = $RunName; ProcessId = $launched.pid; Launcher = $launcher }
+    exit 0
+}
 try {
     $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument ('/d /c ""{0}""' -f $launcher)
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours $TimeoutHours)
