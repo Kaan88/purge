@@ -78,13 +78,46 @@ pub trait Extension: Send {
     ) -> Option<Result<Value, ErrorObject>>;
 }
 
+/// One program entry in [`StoredList`].
+///
+/// Extends [`ProgramRef`] with optional `publisher` and `upgrade_code` fields so `inventory.changes`
+/// can tell an in-place update (new MSI ProductCode, same UpgradeCode or same publisher + display
+/// name) from a removal outside Purge. Older stored lists without those fields still load.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredProgram {
+    program_id: ProgramId,
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publisher: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upgrade_code: Option<String>,
+}
+
+impl StoredProgram {
+    fn from_entry(entry: &InventoryEntry) -> Self {
+        Self {
+            program_id: entry.program_id.clone(),
+            name: entry.display_name.clone(),
+            publisher: entry.publisher.clone(),
+            upgrade_code: entry.upgrade_code.clone(),
+        }
+    }
+
+    fn as_ref(&self) -> ProgramRef {
+        ProgramRef {
+            program_id: self.program_id.clone(),
+            name: self.name.clone(),
+        }
+    }
+}
+
 /// The `programs.list` file `inventory.changes` compares against, under `%LOCALAPPDATA%\Purge`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredList {
     /// Always [`STORED_LIST_SCHEMA`].
     schema: String,
     /// The programs as the last `programs.list` sent them.
-    programs: Vec<ProgramRef>,
+    programs: Vec<StoredProgram>,
     /// Programs Purge has dealt with (`inventory.forget`): it uninstalled them, or the user checked or
     /// dismissed them. `inventory.changes` never lists them as gone. An id leaves the set when the
     /// program is installed again or the stored list no longer has it (see [`compare`]).
@@ -102,13 +135,77 @@ impl StoredList {
     }
 }
 
+fn normalized_upgrade_code(code: Option<&str>) -> Option<String> {
+    let trimmed = code?.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_ascii_uppercase())
+}
+
+fn publishers_compatible(a: Option<&str>, b: Option<&str>) -> bool {
+    let norm = |p: Option<&str>| {
+        p.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase)
+    };
+    match (norm(a), norm(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+fn is_version_token(raw: &str) -> bool {
+    let s = raw.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':'));
+    let s = match s.as_bytes() {
+        [b'v' | b'V', next, ..] if next.is_ascii_digit() => &s[1..],
+        _ => s,
+    };
+    let mut parts = s.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let Some(second) = parts.next() else {
+        return false;
+    };
+    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let valid_tail = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    };
+    if !second.as_bytes().first().is_some_and(u8::is_ascii_digit) || !valid_tail(second) {
+        return false;
+    }
+    parts.all(valid_tail)
+}
+
+fn is_separator_token(raw: &str) -> bool {
+    matches!(raw, "-" | "–" | "—" | "/" | "|")
+}
+
+fn normalized_display_name(name: &str) -> Option<String> {
+    let tokens: Vec<String> = name
+        .split_whitespace()
+        .filter(|tok| !is_version_token(tok) && !is_separator_token(tok))
+        .map(str::to_lowercase)
+        .collect();
+    (!tokens.is_empty()).then(|| tokens.join(" "))
+}
+
 /// `inventory.changes` of `current` against `stored`, and the handled ids still worth keeping: those
 /// the stored list still has and the inventory does not (a list stored later from rows read before the
 /// uninstall ended still masks them; once a list without them is stored, or the program is back, the
 /// id goes).
+///
+/// A stored entry that disappeared while a matching successor appeared in the same comparison is an
+/// in-place update (for example a Visual Studio or MSI upgrade with a new ProductCode), not a
+/// removal outside Purge, and is omitted from `disappeared`. Matching is one-to-one, first by
+/// MSI/Burn `upgrade_code`, then by compatible publisher and display name with version tokens
+/// removed.
 fn compare(
     stored: Option<&StoredList>,
-    current: &[ProgramRef],
+    current: &[StoredProgram],
 ) -> (InventoryChanges, Vec<ProgramId>) {
     let Some(list) = stored else {
         return (
@@ -120,16 +217,63 @@ fn compare(
         );
     };
     let present = |id: &ProgramId| current.iter().any(|c| &c.program_id == id);
-    let disappeared = list
+    let gone_candidates: Vec<&StoredProgram> = list
         .programs
         .iter()
         .filter(|p| !present(&p.program_id) && !list.handled.contains(&p.program_id))
-        .cloned()
         .collect();
-    let appeared = current
+    let appeared_entries: Vec<&StoredProgram> = current
         .iter()
         .filter(|p| !list.programs.iter().any(|s| s.program_id == p.program_id))
-        .cloned()
+        .collect();
+
+    let mut matched_gone = vec![false; gone_candidates.len()];
+    let mut matched_appeared = vec![false; appeared_entries.len()];
+
+    // Pass 1: same MSI/Burn UpgradeCode.
+    for (gi, gone) in gone_candidates.iter().enumerate() {
+        let Some(gone_code) = normalized_upgrade_code(gone.upgrade_code.as_deref()) else {
+            continue;
+        };
+        if let Some(ai) = appeared_entries.iter().enumerate().find_map(|(ai, app)| {
+            (!matched_appeared[ai]
+                && normalized_upgrade_code(app.upgrade_code.as_deref()).as_deref()
+                    == Some(gone_code.as_str()))
+            .then_some(ai)
+        }) {
+            matched_gone[gi] = true;
+            matched_appeared[ai] = true;
+        }
+    }
+
+    // Pass 2: compatible publisher and same display name once version-like tokens are removed.
+    for (gi, gone) in gone_candidates.iter().enumerate() {
+        if matched_gone[gi] {
+            continue;
+        }
+        let Some(gone_name) = normalized_display_name(&gone.name) else {
+            continue;
+        };
+        if let Some(ai) = appeared_entries.iter().enumerate().find_map(|(ai, app)| {
+            (!matched_appeared[ai]
+                && publishers_compatible(gone.publisher.as_deref(), app.publisher.as_deref())
+                && normalized_display_name(&app.name).as_deref() == Some(gone_name.as_str()))
+            .then_some(ai)
+        }) {
+            matched_gone[gi] = true;
+            matched_appeared[ai] = true;
+        }
+    }
+
+    let disappeared = gone_candidates
+        .into_iter()
+        .enumerate()
+        .filter(|(gi, _)| !matched_gone[*gi])
+        .map(|(_, p)| p.as_ref())
+        .collect();
+    let appeared = appeared_entries
+        .into_iter()
+        .map(StoredProgram::as_ref)
         .collect();
     let kept = list
         .handled
@@ -231,8 +375,8 @@ impl Cancellation {
 struct PendingList {
     /// The id of the request the patches belong to.
     id: RequestId,
-    /// The rows the reply sent, stored for the next `inventory.changes`.
-    rows: Vec<ProgramRow>,
+    /// The programs the reply sent, stored for the next `inventory.changes`.
+    programs: Vec<StoredProgram>,
 }
 
 /// A server over one machine's sources.
@@ -326,7 +470,12 @@ impl<'a> Server<'a> {
         if std::mem::replace(&mut self.listed, true) {
             self.inventory = None;
         }
-        let rows: Vec<ProgramRow> = self.inventory().entries.iter().map(row_of).collect();
+        let (rows, programs): (Vec<ProgramRow>, Vec<StoredProgram>) = self
+            .inventory()
+            .entries
+            .iter()
+            .map(|entry| (row_of(entry), StoredProgram::from_entry(entry)))
+            .unzip();
 
         let mut sent = 0u32;
         for batch in rows.chunks(ROWS_PER_BATCH) {
@@ -346,7 +495,7 @@ impl<'a> Server<'a> {
         // The reply leaves as soon as the raw rows are out: the UI paints its first frame from it, so
         // the patches (whose AppX package enumeration is slow) must not hold it back. [`after_reply`]
         // sends them right after the driver writes the reply.
-        self.pending_list = Some(PendingList { id, rows });
+        self.pending_list = Some(PendingList { id, programs });
         serde_json::to_value(Started { count: sent })
             .map_err(|e| ErrorObject::runtime(e.to_string()))
     }
@@ -381,7 +530,7 @@ impl<'a> Server<'a> {
             }
         }
         if !self.cancellation.cancelled() {
-            self.store_list(&pending.rows);
+            self.store_list(&pending.programs);
         }
         self.cancellation.end(pending.id);
         Ok(())
@@ -437,14 +586,11 @@ impl<'a> Server<'a> {
     }
 
     fn changes(&mut self) -> Result<Value, ErrorObject> {
-        let current: Vec<ProgramRef> = self
+        let current: Vec<StoredProgram> = self
             .inventory()
             .entries
             .iter()
-            .map(|entry| ProgramRef {
-                program_id: entry.program_id.clone(),
-                name: entry.display_name.clone(),
-            })
+            .map(StoredProgram::from_entry)
             .collect();
         let stored = self.read_stored()?;
         let (changes, kept) = compare(stored.as_ref(), &current);
@@ -649,7 +795,7 @@ impl<'a> Server<'a> {
 
     /// Writes the list for the next `inventory.changes`, keeping the handled set. A failure is not a
     /// list failure: the file is display-only state.
-    fn store_list(&self, rows: &[ProgramRow]) {
+    fn store_list(&self, programs: &[StoredProgram]) {
         let handled = self
             .read_stored()
             .ok()
@@ -658,13 +804,7 @@ impl<'a> Server<'a> {
             .unwrap_or_default();
         let list = StoredList {
             schema: STORED_LIST_SCHEMA.to_owned(),
-            programs: rows
-                .iter()
-                .map(|row| ProgramRef {
-                    program_id: row.program_id.clone(),
-                    name: row.name.clone(),
-                })
-                .collect(),
+            programs: programs.to_vec(),
             handled,
         };
         let _ = self.write_stored(&list);
@@ -1096,19 +1236,39 @@ mod tests {
         ProgramId::machine(purge_model::View::K64, key).unwrap()
     }
 
-    fn program(key: &str) -> ProgramRef {
-        ProgramRef {
+    fn program(key: &str) -> StoredProgram {
+        StoredProgram {
             program_id: id(key),
             name: key.to_owned(),
+            publisher: None,
+            upgrade_code: None,
+        }
+    }
+
+    fn full_program(
+        key: &str,
+        name: &str,
+        publisher: Option<&str>,
+        upgrade_code: Option<&str>,
+    ) -> StoredProgram {
+        StoredProgram {
+            program_id: id(key),
+            name: name.to_owned(),
+            publisher: publisher.map(str::to_owned),
+            upgrade_code: upgrade_code.map(str::to_owned),
+        }
+    }
+
+    fn stored_entries(programs: Vec<StoredProgram>, handled: &[&str]) -> StoredList {
+        StoredList {
+            schema: STORED_LIST_SCHEMA.to_owned(),
+            programs,
+            handled: handled.iter().map(|k| id(k)).collect(),
         }
     }
 
     fn stored(programs: &[&str], handled: &[&str]) -> StoredList {
-        StoredList {
-            schema: STORED_LIST_SCHEMA.to_owned(),
-            programs: programs.iter().map(|k| program(k)).collect(),
-            handled: handled.iter().map(|k| id(k)).collect(),
-        }
+        stored_entries(programs.iter().map(|k| program(k)).collect(), handled)
     }
 
     fn gone(changes: &InventoryChanges) -> Vec<String> {
@@ -1174,6 +1334,219 @@ mod tests {
         );
         let list: StoredList = serde_json::from_str(&text).unwrap();
         assert!(list.handled.is_empty());
-        assert!(!serde_json::to_string(&list).unwrap().contains("handled"));
+        assert!(list.programs[0].publisher.is_none());
+        assert!(list.programs[0].upgrade_code.is_none());
+        let serialized = serde_json::to_string(&list).unwrap();
+        assert!(!serialized.contains("handled"));
+        assert!(!serialized.contains("publisher"));
+        assert!(!serialized.contains("upgrade_code"));
+    }
+
+    #[test]
+    fn msi_upgrade_by_upgrade_code_is_not_listed_as_disappeared() {
+        let old = full_program(
+            "{11111111-1111-1111-1111-111111111111}",
+            "Acme Widget 1.0",
+            Some("Acme"),
+            Some("{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}"),
+        );
+        let new = full_program(
+            "{22222222-2222-2222-2222-222222222222}",
+            "Acme Widget Pro 2.0",
+            Some("Acme Corp"),
+            Some("{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}"),
+        );
+        let list = stored_entries(vec![old], &[]);
+        let (changes, kept) = compare(Some(&list), std::slice::from_ref(&new));
+        assert!(
+            gone(&changes).is_empty(),
+            "upgrade should not be disappeared"
+        );
+        assert_eq!(changes.appeared.len(), 1);
+        assert_eq!(changes.appeared[0].program_id, new.program_id);
+        assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn visual_studio_updates_by_name_and_publisher_are_not_listed_as_disappeared() {
+        let pub_ms = Some("Microsoft Corporation");
+        let old = vec![
+            full_program(
+                "old-vc-debug",
+                "Microsoft Visual C++ 2022 X64 Debug Runtime - 14.51.36247",
+                pub_ms,
+                None,
+            ),
+            full_program("old-vs-msi", "vs_communityx64msi", pub_ms, None),
+            full_program(
+                "old-dotnet-sdk",
+                "Microsoft .NET SDK 10.0.404 (x64) from Visual Studio",
+                pub_ms,
+                None,
+            ),
+            full_program(
+                "old-win-desktop",
+                "Microsoft Windows Desktop Targeting Pack - 10.0.15 (x64)",
+                pub_ms,
+                None,
+            ),
+            full_program(
+                "old-hostfxr",
+                "Microsoft .NET Host FX Resolver - 10.0.15 (x64)",
+                pub_ms,
+                None,
+            ),
+        ];
+        let new = vec![
+            full_program(
+                "new-vc-debug",
+                "Microsoft Visual C++ 2022 X64 Debug Runtime - 14.52.37000",
+                pub_ms,
+                None,
+            ),
+            full_program("new-vs-msi", "vs_communityx64msi", pub_ms, None),
+            full_program(
+                "new-dotnet-sdk",
+                "Microsoft .NET SDK 10.0.405 (x64) from Visual Studio",
+                pub_ms,
+                None,
+            ),
+            full_program(
+                "new-win-desktop",
+                "Microsoft Windows Desktop Targeting Pack - 10.0.16 (x64)",
+                pub_ms,
+                None,
+            ),
+            full_program(
+                "new-hostfxr",
+                "Microsoft .NET Host FX Resolver - 10.0.16 (x64)",
+                pub_ms,
+                None,
+            ),
+        ];
+        let list = stored_entries(old, &[]);
+        let (changes, _) = compare(Some(&list), &new);
+        assert!(
+            gone(&changes).is_empty(),
+            "expected no removals, got {:?}",
+            gone(&changes)
+        );
+        assert_eq!(changes.appeared.len(), 5);
+    }
+
+    #[test]
+    fn real_removal_is_still_listed_alongside_updates() {
+        let pub_ms = Some("Microsoft Corporation");
+        let old = vec![
+            full_program(
+                "old-sdk",
+                "Microsoft .NET SDK 10.0.404 (x64) from Visual Studio",
+                pub_ms,
+                None,
+            ),
+            full_program(
+                "removed-app",
+                "7-Zip 23.01 (x64)",
+                Some("Igor Pavlov"),
+                None,
+            ),
+        ];
+        let new = vec![full_program(
+            "new-sdk",
+            "Microsoft .NET SDK 10.0.405 (x64) from Visual Studio",
+            pub_ms,
+            None,
+        )];
+        let list = stored_entries(old, &[]);
+        let (changes, _) = compare(Some(&list), &new);
+        assert_eq!(gone(&changes), [id("removed-app").to_string()]);
+    }
+
+    #[test]
+    fn two_different_products_are_not_paired() {
+        let pub_ms = Some("Microsoft Corporation");
+        let old = vec![
+            // Different publisher
+            full_program("old-a", "Tool 1.0", Some("Acme"), None),
+            // Different architecture
+            full_program(
+                "old-x64",
+                "Microsoft .NET SDK 10.0.404 (x64) from Visual Studio",
+                pub_ms,
+                None,
+            ),
+            // Different product component
+            full_program(
+                "old-debug",
+                "Microsoft Visual C++ 2022 X64 Debug Runtime - 14.51.36247",
+                pub_ms,
+                None,
+            ),
+            // One-to-one: two old copies, only one successor
+            full_program("old-dup-1", "Foo 1.0", Some("FooCo"), None),
+            full_program("old-dup-2", "Foo 1.1", Some("FooCo"), None),
+        ];
+        let new = vec![
+            full_program("new-a", "Tool 2.0", Some("OtherCo"), None),
+            full_program(
+                "new-x86",
+                "Microsoft .NET SDK 10.0.405 (x86) from Visual Studio",
+                pub_ms,
+                None,
+            ),
+            full_program(
+                "new-min",
+                "Microsoft Visual C++ 2022 X64 Minimum Runtime - 14.52.37000",
+                pub_ms,
+                None,
+            ),
+            full_program("new-dup", "Foo 2.0", Some("FooCo"), None),
+        ];
+        let list = stored_entries(old, &[]);
+        let (changes, _) = compare(Some(&list), &new);
+        assert_eq!(
+            gone(&changes),
+            [
+                id("old-a").to_string(),
+                id("old-x64").to_string(),
+                id("old-debug").to_string(),
+                id("old-dup-2").to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn old_stored_list_without_upgrade_codes_falls_back_to_name_rule() {
+        let text = format!(
+            r#"{{"schema":"{STORED_LIST_SCHEMA}","programs":[{{"program_id":"HKLM|64|old-sdk","name":"Microsoft .NET SDK 10.0.404 (x64) from Visual Studio"}}]}}"#
+        );
+        let list: StoredList = serde_json::from_str(&text).unwrap();
+        let current = vec![full_program(
+            "new-sdk",
+            "Microsoft .NET SDK 10.0.405 (x64) from Visual Studio",
+            Some("Microsoft Corporation"),
+            Some("{11111111-2222-3333-4444-555555555555}"),
+        )];
+        let (changes, _) = compare(Some(&list), &current);
+        assert!(gone(&changes).is_empty());
+    }
+
+    #[test]
+    fn stored_list_schema_round_trip() {
+        let list = stored_entries(
+            vec![
+                full_program(
+                    "msi-app",
+                    "Acme 1.0",
+                    Some("Acme"),
+                    Some("{11111111-2222-3333-4444-555555555555}"),
+                ),
+                program("plain-app"),
+            ],
+            &["handled-app"],
+        );
+        let json = serde_json::to_string(&list).unwrap();
+        let back: StoredList = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, list);
     }
 }
