@@ -549,14 +549,62 @@ def evaluate(evid_dir, out_json, mode, expected_clean_apps, expected_dirty_apps,
         '; '.join((['missing: ' + ', '.join(clean_missing_score)] if clean_missing_score else []) + (['below 60%: ' + ', '.join(kind_low)] if kind_low else [])),
     )
 
-    # 10. RECALL_SCANNER: per-scanner recall exported by rigtool score --scanner-roots
+    # 10. RECALL_SCANNER: per-scanner recall exported by rigtool score --scanner-roots (merged across purge + purge/forced)
     per_scanner = {}
     if clean_score and isinstance(clean_score.get('macro'), list):
+        acc = {}
         for m in clean_score['macro']:
             if m.get('tool') in ('purge', 'purge/forced'):
                 for sid, sr in (m.get('per_scanner_recall') or {}).items():
-                    if sid not in per_scanner:
-                        per_scanner[sid] = sr
+                    if not isinstance(sr, dict):
+                        continue
+                    cur = acc.setdefault(sid, {
+                        'apps': 0, 'truth_n': 0,
+                        'covered_listed_nd': 0, 'covered_visible_nd': 0, 'covered_safe_nd': 0,
+                        'covered_safe_uncapped_nd': 0, 'has_uncapped': False,
+                        'self_covered_visible_nd': 0, 'self_covered_safe_nd': 0,
+                        'w_vis': 0.0, 'n_vis': 0, 'w_safe': 0.0, 'n_safe': 0, 'w_u': 0.0, 'n_u': 0,
+                    })
+                    n_apps = int(sr.get('apps') or 0)
+                    cur['apps'] += n_apps
+                    cur['truth_n'] += int(sr.get('truth_n') or 0)
+                    cur['covered_listed_nd'] += int(sr.get('covered_listed_nd') or 0)
+                    cur['covered_visible_nd'] += int(sr.get('covered_visible_nd') or 0)
+                    cur['covered_safe_nd'] += int(sr.get('covered_safe_nd') or 0)
+                    if sr.get('covered_safe_uncapped_nd') is not None:
+                        cur['has_uncapped'] = True
+                        cur['covered_safe_uncapped_nd'] += int(sr.get('covered_safe_uncapped_nd') or 0)
+                    cur['self_covered_visible_nd'] += int(sr.get('self_covered_visible_nd') or 0)
+                    cur['self_covered_safe_nd'] += int(sr.get('self_covered_safe_nd') or 0)
+                    if n_apps > 0 and sr.get('recall_visible_nd') is not None:
+                        cur['w_vis'] += float(sr['recall_visible_nd']) * n_apps
+                        cur['n_vis'] += n_apps
+                    if n_apps > 0 and sr.get('recall_safe_nd') is not None:
+                        cur['w_safe'] += float(sr['recall_safe_nd']) * n_apps
+                        cur['n_safe'] += n_apps
+                    if n_apps > 0 and sr.get('recall_safe_uncapped_nd') is not None:
+                        cur['w_u'] += float(sr['recall_safe_uncapped_nd']) * n_apps
+                        cur['n_u'] += n_apps
+        for sid, cur in sorted(acc.items()):
+            tn = cur['truth_n']
+            entry = {
+                'apps': cur['apps'],
+                'truth_n': tn,
+                'covered_listed_nd': cur['covered_listed_nd'],
+                'covered_visible_nd': cur['covered_visible_nd'],
+                'covered_safe_nd': cur['covered_safe_nd'],
+                'self_covered_visible_nd': cur['self_covered_visible_nd'],
+                'self_covered_safe_nd': cur['self_covered_safe_nd'],
+                'recall_visible_nd': (cur['w_vis'] / cur['n_vis']) if cur['n_vis'] > 0 else None,
+                'recall_safe_nd': (cur['w_safe'] / cur['n_safe']) if cur['n_safe'] > 0 else None,
+                'pooled_recall_visible_nd': (cur['covered_visible_nd'] / tn) if tn > 0 else None,
+                'pooled_recall_safe_nd': (cur['covered_safe_nd'] / tn) if tn > 0 else None,
+            }
+            if cur['has_uncapped']:
+                entry['covered_safe_uncapped_nd'] = cur['covered_safe_uncapped_nd']
+            if cur['n_u'] > 0:
+                entry['recall_safe_uncapped_nd'] = cur['w_u'] / cur['n_u']
+            per_scanner[sid] = entry
     scanner_pass = (not clean_missing_score) and len(per_scanner) > 0
     add_row(
         'RECALL_SCANNER', 'per-scanner recall',
@@ -769,12 +817,18 @@ def write_fixture(dest, clean_apps, dirty_apps, clean_prefix, dirty_prefix):
             }],
         })
     macro_sr = {
-        'FS-PREFETCH': {'apps': 10, 'truth_n': 15, 'recall_visible_nd': 0.95, 'recall_safe_nd': 0.0, 'recall_safe_uncapped_nd': 0.90, 'self_covered_visible_nd': 14},
-        'REG-SOFTWARE': {'apps': 20, 'truth_n': 40, 'recall_visible_nd': 0.98, 'recall_safe_nd': 0.90, 'recall_safe_uncapped_nd': 0.92, 'self_covered_visible_nd': 38},
+        'FS-PREFETCH': {'apps': 10, 'truth_n': 15, 'covered_visible_nd': 14, 'covered_safe_nd': 0, 'covered_safe_uncapped_nd': 14, 'recall_visible_nd': 0.95, 'recall_safe_nd': 0.0, 'recall_safe_uncapped_nd': 0.90, 'self_covered_visible_nd': 14, 'self_covered_safe_nd': 0},
+        'REG-SOFTWARE': {'apps': 20, 'truth_n': 40, 'covered_visible_nd': 39, 'covered_safe_nd': 36, 'covered_safe_uncapped_nd': 37, 'recall_visible_nd': 0.98, 'recall_safe_nd': 0.90, 'recall_safe_uncapped_nd': 0.92, 'self_covered_visible_nd': 38, 'self_covered_safe_nd': 36},
+    }
+    macro_sr_forced = {
+        'FS-PREFETCH': {'apps': 1, 'truth_n': 1, 'covered_visible_nd': 1, 'covered_safe_nd': 0, 'covered_safe_uncapped_nd': 0, 'recall_visible_nd': 1.0, 'recall_safe_nd': 0.0, 'recall_safe_uncapped_nd': 0.0, 'self_covered_visible_nd': 1, 'self_covered_safe_nd': 0},
     }
     wj(os.path.join(dest, 'score-clean.json'), {
         'schema': 'purge.rig.score/1',
-        'macro': [{'tool': 'purge', 'per_scanner_recall': macro_sr}],
+        'macro': [
+            {'tool': 'purge', 'per_scanner_recall': macro_sr},
+            {'tool': 'purge/forced', 'per_scanner_recall': macro_sr_forced},
+        ],
         'apps': clean_score_apps,
     })
     wj(os.path.join(dest, 'score-dirty.json'), {
@@ -841,7 +895,7 @@ def mutate_fixture(dest, name, clean_prefix, dirty_prefix):
                     a['tools'][0]['recall_visible_nd'] = 0.55
         edit('score-clean.json', fn)
     elif name == 'missing_scanner_recall':
-        edit('score-clean.json', lambda d: d['macro'][0].update(per_scanner_recall={}))
+        edit('score-clean.json', lambda d: [m.update(per_scanner_recall={}) for m in d['macro']])
     elif name == 'vcredist_offered':
         def fn(d):
             for a in d['apps']:
@@ -1005,6 +1059,8 @@ assert abs(d['recall_safe_capped'] - 0.80) < 1e-6
 assert abs(d['recall_safe_uncapped'] - 0.90) < 1e-6
 assert 'Squirrel' in d['by_installer_kind'] and 'Portable' in d['by_installer_kind']
 assert 'FS-PREFETCH' in d['per_scanner_recall']
+pf = d['per_scanner_recall']['FS-PREFETCH']
+assert pf['apps'] == 11 and pf['truth_n'] == 16 and pf['covered_visible_nd'] == 15 and pf['self_covered_visible_nd'] == 15, pf
 " "$tmp/fx.json"; then ok_ m4_sh_passes_on_valid_fixture; else no_ m4_sh_passes_on_valid_fixture "exit $rc: $(cat "$tmp/fx.out")"; fi
 
   # 3. Bad-run mutation controls

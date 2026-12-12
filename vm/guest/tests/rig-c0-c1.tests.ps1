@@ -59,6 +59,58 @@ foreach ($f in $targets) {
     Expect-Throw 'Start-RigDetachedProcess rejects metacharacters in launcher path' {
         Start-RigDetachedProcess -LauncherPath 'C:\purge-build\bad&cmd.cmd'
     }
+    Check 'rig-task.ps1 active-run guard checks Get-ActiveRigDetachedRuns' (
+        $taskText.Contains('Get-ActiveRigDetachedRuns -EvidenceRoot $EvidenceRoot')
+    )
+
+    # M1 live test: detached marker active-run guard + timeout watchdog kills hung process and cleans marker.
+    $wdTmp = Join-Path ([IO.Path]::GetTempPath()) ('rig-wd-test-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $wdTmp | Out-Null
+    $hungPid = 0
+    try {
+        # (a) Stale marker with non-existent PID is cleaned up and does not block.
+        $staleMarker = Join-Path $wdTmp '.active-stale.json'
+        [IO.File]::WriteAllText($staleMarker, (@{ run = 'stale'; pid = 99999999; started = (Get-Date).ToString('o') } | ConvertTo-Json))
+        $staleRes = @(Get-ActiveRigDetachedRuns -EvidenceRoot $wdTmp)
+        Check 'Get-ActiveRigDetachedRuns ignores and cleans stale dead-PID marker' (
+            $staleRes.Count -eq 0 -and (-not (Test-Path -LiteralPath $staleMarker))
+        )
+
+        # (b) Live detached process is seen by Get-ActiveRigDetachedRuns, then killed by watchdog at timeout.
+        $hangCmd = Join-Path $wdTmp 'hang.cmd'
+        $liveMarker = Join-Path $wdTmp '.active-live.json'
+        $timeoutLog = Join-Path $wdTmp 'live-timeout.log'
+        [IO.File]::WriteAllLines($hangCmd, [string[]]@('@echo off', 'ping -n 30 127.0.0.1 >nul'))
+        $launched = Start-RigDetachedProcess -LauncherPath $hangCmd
+        $hungPid = [int]$launched.pid
+        $procObj = Get-Process -Id $hungPid -ErrorAction SilentlyContinue
+        $startUtc = if ($procObj) { $procObj.StartTime.ToUniversalTime().ToString('o') } else { '' }
+        [IO.File]::WriteAllText($liveMarker, (@{ run = 'live'; pid = $hungPid; start_time_utc = $startUtc } | ConvertTo-Json))
+        $seenActive = @(Get-ActiveRigDetachedRuns -EvidenceRoot $wdTmp)
+        Check 'Get-ActiveRigDetachedRuns detects live detached process' (
+            $seenActive.Count -eq 1 -and [int]$seenActive[0].pid -eq $hungPid
+        ) "count=$($seenActive.Count) pid=$hungPid"
+
+        $wd = Start-RigDetachedWatchdog -TargetPid $hungPid -TimeoutSec 2 -MarkerPath $liveMarker -TimeoutLogPath $timeoutLog -PollMs 250
+        $deadline = (Get-Date).AddSeconds(15)
+        while ((Get-Date) -lt $deadline) {
+            $still = Get-Process -Id $hungPid -ErrorAction SilentlyContinue
+            if ((-not $still) -and (-not (Test-Path -LiteralPath $liveMarker))) { break }
+            Start-Sleep -Milliseconds 300
+        }
+        $stillAlive = [bool](Get-Process -Id $hungPid -ErrorAction SilentlyContinue)
+        $markerGone = (-not (Test-Path -LiteralPath $liveMarker))
+        $logOk = (Test-Path -LiteralPath $timeoutLog) -and ([IO.File]::ReadAllText($timeoutLog) -match 'DETACHED TIMEOUT')
+        Check 'Start-RigDetachedWatchdog kills hung process on timeout, writes timeout log, and removes marker' (
+            (-not $stillAlive) -and $markerGone -and $logOk -and $wd.watchdog_pid -gt 0
+        ) "alive=$stillAlive markerGone=$markerGone logOk=$logOk"
+    } finally {
+        if ($hungPid -gt 0 -and (Get-Process -Id $hungPid -ErrorAction SilentlyContinue)) {
+            $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+            try { & taskkill.exe /PID $hungPid /T /F 2>$null | Out-Null } finally { $ErrorActionPreference = $prevEap }
+        }
+        Remove-Item -LiteralPath $wdTmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # ------------------------------------------------------------------------ 3. C0 rig-c0-replay.ps1 evaluator
@@ -67,8 +119,8 @@ foreach ($f in $targets) {
     $ErrorActionPreference = 'Stop'
 
     $c0Text = [IO.File]::ReadAllText((Join-Path $Vm 'rig-c0-replay.ps1'))
-    Check 'rig-c0-replay.ps1 stages outside runs and reuses replay-diff plans' (
-        $c0Text.Contains('M1B_REPLAY_STAGE') -and $c0Text.Contains("M1B_REPLAY_REUSE = '1'")
+    Check 'rig-c0-replay.ps1 stages outside runs, enables M1B_REPLAY_M4 and reuses replay-diff plans' (
+        $c0Text.Contains('M1B_REPLAY_STAGE') -and $c0Text.Contains("M1B_REPLAY_REUSE = '1'") -and $c0Text.Contains("M1B_REPLAY_M4 = '1'")
     )
 
     $unval = @('FS-PREFETCH', 'FS-DOTFILES', 'REG-PRIVACY/M4', 'REG-DIAG/M4', 'COM-SHELLEX/M4')
@@ -193,10 +245,36 @@ foreach ($f in $targets) {
 
     $pe = Get-App 'procexp'
     $runAppText = [IO.File]::ReadAllText((Join-Path $Guest 'run-app.ps1'))
-    Check 'procexp is Portable zip and run-app.ps1 handles portable_dir + scan --path' (
+    $peLabel = [IO.File]::ReadAllText((Join-Path $Truth 'labels\procexp.json')) | ConvertFrom-Json
+    $hasToolsSplit = (@($peLabel.rules | Where-Object { $_.label -eq 'ambient' -and $_.split -eq $true -and $_.match -match 'Tools' }).Count -ge 1)
+    Check 'procexp is Portable zip, splits C:\Tools in labels, and run-app.ps1 captures extra_snap_roots + scan --path' (
         $pe.tech -eq 'Portable' -and $pe.install -eq 'zip' -and $pe.portable_dir -eq 'C:\Tools\ProcessExplorer' -and
-        $runAppText.Contains("scan --path ") -and $runAppText.Contains("Expand-Archive -LiteralPath")
+        $hasToolsSplit -and $runAppText.Contains("scan --path ") -and $runAppText.Contains("Expand-Archive -LiteralPath") -and
+        $runAppText.Contains('$script:RigExtraSnapRoots = $ExtraSnapRoots') -and $runAppText.Contains('rig_version = 2')
     )
+
+    # M2: Test-InstallerFile accepts SHA-256-pinned ZIP ('PK\x03\x04') and rejects unpinned/wrong-hash/non-zip files.
+    . (Join-Path $Guest 'riglib.ps1')
+    $zipTmp = Join-Path ([IO.Path]::GetTempPath()) ('m2-zip-test-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $zipTmp | Out-Null
+    try {
+        $zPath = Join-Path $zipTmp 'ProcessExplorer.zip'
+        $bytes = New-Object byte[] (128 * 1024)
+        $bytes[0] = 0x50; $bytes[1] = 0x4B; $bytes[2] = 0x03; $bytes[3] = 0x04
+        [IO.File]::WriteAllBytes($zPath, $bytes)
+        $zSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $zPath).Hash.ToLowerInvariant()
+        Check 'M2 Test-InstallerFile rejects unpinned zip' (-not (Test-InstallerFile $zPath))
+        Check 'M2 Test-InstallerFile rejects zip with mismatched SHA-256' (-not (Test-InstallerFile $zPath ('0' * 64)))
+        Check 'M2 Test-InstallerFile accepts zip with PK magic and matching SHA-256' (Test-InstallerFile $zPath $zSha)
+        $htmlPath = Join-Path $zipTmp 'bad.zip'
+        $hBytes = New-Object byte[] (128 * 1024)
+        $hBytes[0] = 0x3C; $hBytes[1] = 0x68; $hBytes[2] = 0x74; $hBytes[3] = 0x6D
+        [IO.File]::WriteAllBytes($htmlPath, $hBytes)
+        $hSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $htmlPath).Hash.ToLowerInvariant()
+        Check 'M2 Test-InstallerFile rejects HTML even when SHA-256 matches' (-not (Test-InstallerFile $htmlPath $hSha))
+    } finally {
+        Remove-Item -LiteralPath $zipTmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # ------------------------------------------------------------------------ 5. C1 campaign driver helpers (resumability, hash lock, cache sync)
@@ -211,19 +289,39 @@ foreach ($f in $targets) {
     try {
         $engSha = 'a' * 64
         $mkRun = {
-            param([string]$RunName, [bool]$IsNull, [bool]$Finished = $true, [bool]$PhaseOk = $true, [string]$Def2 = '1.465.100.0', [string]$BldSha = $engSha)
+            param(
+                [string]$RunName,
+                [bool]$IsNull,
+                [bool]$AllPhases = $true,
+                [bool]$PhaseOk = $true,
+                [string]$Def2 = '1.465.100.0',
+                [string]$BldSha = $engSha,
+                [bool]$IncludeDefender = $true,
+                [int]$RigVersion = 0,
+                [string[]]$ExtraRoots = @()
+            )
             $d = Join-Path $runsDir $RunName
             New-Item -ItemType Directory -Force -Path $d | Out-Null
+            $phaseNames = if ($IsNull) {
+                if ($AllPhases) { @('snap0', 'snap2') } else { @('snap0') }
+            } else {
+                if ($AllPhases) { @('snap0', 'snap1', 'snap2', 'entries', 'engine-scan') } else { @('setup', 'snap0') }
+            }
+            $phaseList = @($phaseNames | ForEach-Object { [ordered]@{ name = $_; ok = $PhaseOk } })
             $rj = [ordered]@{
                 run = $RunName
-                finished = $(if ($Finished) { '2026-12-12T04:00:00Z' } else { $null })
-                phases = @([ordered]@{ name = 'snap0'; ok = $PhaseOk })
+                finished = '2026-12-12T04:00:00Z'
+                phases = $phaseList
                 edge_pause = [ordered]@{ held = $true }
-                defender = [ordered]@{
-                    snap0 = [ordered]@{ av_signature = '1.465.100.0'; engine = '1.1.1'; platform = '4.18.1' }
-                    snap2 = [ordered]@{ av_signature = $Def2; engine = '1.1.1'; platform = '4.18.1' }
-                }
+                defender = $(if ($IncludeDefender) {
+                    [ordered]@{
+                        snap0 = [ordered]@{ av_signature = '1.465.100.0'; engine = '1.1.1'; platform = '4.18.1' }
+                        snap2 = [ordered]@{ av_signature = $Def2; engine = '1.1.1'; platform = '4.18.1' }
+                    }
+                } else { $null })
             }
+            if ($RigVersion -gt 0) { $rj.rig_version = $RigVersion }
+            if ($ExtraRoots.Count -gt 0) { $rj.extra_snap_roots = $ExtraRoots }
             [IO.File]::WriteAllText((Join-Path $d 'run.json'), ($rj | ConvertTo-Json -Depth 6))
             [IO.File]::WriteAllText((Join-Path $d "snap-$RunName-0.tsv.gz"), 'x')
             [IO.File]::WriteAllText((Join-Path $d "snap-$RunName-2.tsv.gz"), 'x')
@@ -240,27 +338,33 @@ foreach ($f in $targets) {
         & $mkRun 'm4r0-git' $false $false
         & $mkRun 'm4r0-npp' $false $true $true '1.465.999.0'
         & $mkRun 'm4r0-vlc' $false $true $true '1.465.100.0' ('b' * 64)
+        & $mkRun 'm4r0-node' $false $true $true '1.465.100.0' $engSha $false
+        & $mkRun 'm4r0-procexp' $false $true $true '1.465.100.0' $engSha $true 0 @()
+        & $mkRun 'm4r0-procexp-v2' $false $true $true '1.465.100.0' $engSha $true 2 @('C:\Tools\ProcessExplorer')
 
         Check 'Test-C1RunComplete accepts finished valid null run' (Test-C1RunComplete -RunsDir $runsDir -RunName 'm4r0-null1' -IsNull $true).complete
-        Check 'Test-C1RunComplete accepts finished valid app run with matching engine' (Test-C1RunComplete -RunsDir $runsDir -RunName 'm4r0-firefox' -IsNull $false -ExpectedEngineSha $engSha).complete
-        Check 'Test-C1RunComplete rejects unfinished run' (-not (Test-C1RunComplete -RunsDir $runsDir -RunName 'm4r0-git' -IsNull $false -ExpectedEngineSha $engSha).complete)
+        Check 'Test-C1RunComplete accepts Night-1 non-portable app run without rig_version' (Test-C1RunComplete -RunsDir $runsDir -RunName 'm4r0-firefox' -IsNull $false -ExpectedEngineSha $engSha).complete
+        Check 'Test-C1RunComplete rejects half-finished run even when Save-Run populated finished (L2)' (-not (Test-C1RunComplete -RunsDir $runsDir -RunName 'm4r0-git' -IsNull $false -ExpectedEngineSha $engSha).complete)
         Check 'Test-C1RunComplete rejects run with Defender drift' (-not (Test-C1RunComplete -RunsDir $runsDir -RunName 'm4r0-npp' -IsNull $false -ExpectedEngineSha $engSha).complete)
+        Check 'Test-C1RunComplete rejects run with missing Defender block' (-not (Test-C1RunComplete -RunsDir $runsDir -RunName 'm4r0-node' -IsNull $false -ExpectedEngineSha $engSha).complete)
         Check 'Test-C1RunComplete rejects run built with different engine SHA-256' (-not (Test-C1RunComplete -RunsDir $runsDir -RunName 'm4r0-vlc' -IsNull $false -ExpectedEngineSha $engSha).complete)
+        Check 'H2 Test-C1RunComplete rejects old procexp run lacking extra_snap_roots' (-not (Test-C1RunComplete -RunsDir $runsDir -RunName 'm4r0-procexp' -IsNull $false -ExpectedEngineSha $engSha -PortableDir 'C:\Tools\ProcessExplorer').complete)
+        Check 'H2 Test-C1RunComplete accepts v2 procexp run with extra_snap_roots' (Test-C1RunComplete -RunsDir $runsDir -RunName 'm4r0-procexp-v2' -IsNull $false -ExpectedEngineSha $engSha -PortableDir 'C:\Tools\ProcessExplorer').complete
 
         $plan = @(
             [pscustomobject]@{ run = 'm4r0-null1'; null = 1; id = $null },
             [pscustomobject]@{ run = 'm4r0-firefox'; null = 0; id = 'firefox' },
+            [pscustomobject]@{ run = 'm4r0-procexp'; null = 0; id = 'procexp' },
             [pscustomobject]@{ run = 'm4r0-git'; null = 0; id = 'git' },
-            [pscustomobject]@{ run = 'm4r0-npp'; null = 0; id = 'npp' },
-            [pscustomobject]@{ run = 'm4r0-vlc'; null = 0; id = 'vlc' }
+            [pscustomobject]@{ run = 'm4r0-npp'; null = 0; id = 'npp' }
         )
-        $sel = Select-C1BatchPlan -Plan $plan -RunsDir $runsDir -ExpectedEngineSha $engSha -MaxRuns 2
-        Check 'Select-C1BatchPlan skips 2 finished runs, schedules 2, defers 1' (
+        $sel = Select-C1BatchPlan -Plan $plan -RunsDir $runsDir -ExpectedEngineSha $engSha -MaxRuns 2 -PortableDirs @{ procexp = 'C:\Tools\ProcessExplorer' }
+        Check 'Select-C1BatchPlan skips Night-1 firefox+null1, schedules old procexp + git, defers npp' (
             $sel.skipped.Count -eq 2 -and $sel.batch.Count -eq 2 -and $sel.deferred.Count -eq 1 -and
-            $sel.batch[0].run -eq 'm4r0-git' -and $sel.deferred[0].run -eq 'm4r0-vlc'
+            $sel.batch[0].run -eq 'm4r0-procexp' -and $sel.batch[1].run -eq 'm4r0-git' -and $sel.deferred[0].run -eq 'm4r0-npp'
         ) "skipped=$($sel.skipped.Count) batch=$($sel.batch.Count) deferred=$($sel.deferred.Count)"
 
-        # Mid-campaign hash lock
+        # Mid-campaign hash lock & M3 pre-boot host cache check
         $locks = @{}
         $h1 = Test-C1HashLock -LockedHashes $locks -AppId 'discord' -ActualSha256 ('AB' * 32)
         $h2 = Test-C1HashLock -LockedHashes $locks -AppId 'discord' -ActualSha256 ('ab' * 32)
@@ -268,6 +372,26 @@ foreach ($f in $targets) {
         Expect-Throw 'Test-C1HashLock refuses mid-campaign hash drift' {
             Test-C1HashLock -LockedHashes $locks -AppId 'discord' -ActualSha256 ('cd' * 32)
         }
+
+        $preFile = Join-Path $cacheDir 'discord-setup.exe'
+        [IO.File]::WriteAllText($preFile, 'discord-bytes-v1')
+        $preSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $preFile).Hash.ToLowerInvariant()
+        $preLocks = @{}
+        $lockedPre = Assert-C1PreBootHash -AppId 'discord' -InstallerFile 'discord-setup.exe' -CacheDir $cacheDir -LockedHashes $preLocks -PinnedSha256 $preSha
+        Check 'M3 Assert-C1PreBootHash accepts matching host-cached installer and locks hash' ($lockedPre -ceq $preSha -and $preLocks['discord'] -ceq $preSha)
+        Expect-Throw 'M3 Assert-C1PreBootHash refuses pinned SHA-256 mismatch before boot' {
+            Assert-C1PreBootHash -AppId 'discord' -InstallerFile 'discord-setup.exe' -CacheDir $cacheDir -LockedHashes @{} -PinnedSha256 ('9' * 64)
+        }
+        [IO.File]::WriteAllText($preFile, 'discord-bytes-v2-drifted')
+        Expect-Throw 'M3 Assert-C1PreBootHash refuses mid-campaign drift against lock before boot' {
+            Assert-C1PreBootHash -AppId 'discord' -InstallerFile 'discord-setup.exe' -CacheDir $cacheDir -LockedHashes $preLocks
+        }
+        $c1Text = [IO.File]::ReadAllText((Join-Path $Vm 'rig-c1-campaign.ps1'))
+        Check 'M3 rig-c1-campaign.ps1 checks Assert-C1PreBootHash before Restore-Base and breaks on drift' (
+            $c1Text.IndexOf('Assert-C1PreBootHash') -gt 0 -and
+            $c1Text.IndexOf('Assert-C1PreBootHash') -lt $c1Text.IndexOf('Restore-Base -Snapshot') -and
+            $c1Text.Contains("if (`$driftDetected)")
+        )
 
         # Sync-C1InstallerCache preserves existing M0/M1b entries and verifies SHA-256
         $dummyFile = Join-Path $cacheDir 'dummy.exe'

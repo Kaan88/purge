@@ -83,12 +83,16 @@ function Write-C1EvidenceSums([string]$Dir) {
 
 # Pure: checks whether a prior run under $RunsDir\$RunName is already complete and valid so a resumed
 # overnight batch can skip it cleanly without re-running the VM.
+# Checks required terminal phases (not just run.json `finished`, which Save-Run writes after every phase),
+# strict Defender presence + stability (matching m4.sh defender_ok), edge pause, snapshots, plan+sidecar,
+# engine SHA-256, and (for portable apps only) rig_version >= 2 + extra_snap_roots containing $PortableDir.
 function Test-C1RunComplete {
     param(
         [Parameter(Mandatory)][string] $RunsDir,
         [Parameter(Mandatory)][string] $RunName,
         [bool] $IsNull = $false,
-        [string] $ExpectedEngineSha = ''
+        [string] $ExpectedEngineSha = '',
+        [string] $PortableDir = ''
     )
     $dir = Join-Path $RunsDir $RunName
     $rjPath = Join-Path $dir 'run.json'
@@ -103,23 +107,33 @@ function Test-C1RunComplete {
     if ("$($rj.run)" -ne $RunName) {
         return [pscustomobject]@{ complete = $false; reason = "run.json names '$($rj.run)', not '$RunName'" }
     }
-    if (-not $rj.finished) {
-        return [pscustomobject]@{ complete = $false; reason = 'run.json has no finished timestamp' }
-    }
-    $failed = @(@($rj.phases) | Where-Object { $_ -and -not $_.ok } | ForEach-Object { "$($_.name)" })
+    $phases = @($rj.phases | Where-Object { $_ })
+    $failed = @($phases | Where-Object { -not $_.ok } | ForEach-Object { "$($_.name)" })
     if ($failed.Count -gt 0) {
         return [pscustomobject]@{ complete = $false; reason = "failed phases: $($failed -join ', ')" }
+    }
+    $okNames = @($phases | Where-Object { $_.ok } | ForEach-Object { "$($_.name)" })
+    $reqPhases = if ($IsNull) { @('snap0', 'snap2') } else { @('snap0', 'snap1', 'snap2', 'entries', 'engine-scan') }
+    $missingPhases = @($reqPhases | Where-Object { $okNames -notcontains $_ })
+    if ($missingPhases.Count -gt 0) {
+        return [pscustomobject]@{ complete = $false; reason = "incomplete phases (missing: $($missingPhases -join ', '))" }
     }
     if ($rj.edge_pause -and $rj.edge_pause.held -eq $false) {
         return [pscustomobject]@{ complete = $false; reason = 'edge pause did not hold' }
     }
-    if ($rj.defender -and $rj.defender.snap0 -and $rj.defender.snap2) {
-        foreach ($k in 'av_signature', 'engine', 'platform') {
-            $v0 = "$($rj.defender.snap0.$k)".Trim()
-            $v2 = "$($rj.defender.snap2.$k)".Trim()
-            if ($v0 -ne $v2) {
-                return [pscustomobject]@{ complete = $false; reason = "defender $k drifted ($v0 -> $v2)" }
-            }
+    if (-not $rj.defender -or -not $rj.defender.snap0 -or -not $rj.defender.snap2) {
+        return [pscustomobject]@{ complete = $false; reason = 'missing defender snap0/snap2 versions' }
+    }
+    $av0 = "$($rj.defender.snap0.av_signature)".Trim()
+    $av2 = "$($rj.defender.snap2.av_signature)".Trim()
+    if (-not $av0 -or -not $av2) {
+        return [pscustomobject]@{ complete = $false; reason = 'missing defender av_signature' }
+    }
+    foreach ($k in 'av_signature', 'engine', 'platform') {
+        $v0 = "$($rj.defender.snap0.$k)".Trim()
+        $v2 = "$($rj.defender.snap2.$k)".Trim()
+        if ($v0 -ne $v2) {
+            return [pscustomobject]@{ complete = $false; reason = "defender $k drifted ($v0 -> $v2)" }
         }
     }
     foreach ($phase in $(if ($IsNull) { @('0', '2') } else { @('0', '1', '2') })) {
@@ -129,6 +143,15 @@ function Test-C1RunComplete {
         }
     }
     if (-not $IsNull) {
+        if ($PortableDir) {
+            $wantDir = [Environment]::ExpandEnvironmentVariables($PortableDir).TrimEnd('\')
+            $rv = if ($null -ne $rj.rig_version) { [int]$rj.rig_version } else { 0 }
+            $extraRoots = @($rj.extra_snap_roots | Where-Object { $_ } | ForEach-Object { "$_".TrimEnd('\') })
+            $hasRoot = (@($extraRoots | Where-Object { $_ -ieq $wantDir }).Count -gt 0)
+            if ($rv -lt 2 -or -not $hasRoot) {
+                return [pscustomobject]@{ complete = $false; reason = "portable app missing extra_snap_roots for $wantDir (rig_version=$rv)" }
+            }
+        }
         foreach ($f in 'plan-purge.json', 'plan-purge.scan.json') {
             if (-not (Test-Path -LiteralPath (Join-Path $dir $f) -PathType Leaf)) {
                 return [pscustomobject]@{ complete = $false; reason = "missing $f" }
@@ -159,14 +182,19 @@ function Select-C1BatchPlan {
         [Parameter(Mandatory)][object[]] $Plan,
         [Parameter(Mandatory)][string] $RunsDir,
         [string] $ExpectedEngineSha = '',
-        [int] $MaxRuns = 0
+        [int] $MaxRuns = 0,
+        [hashtable] $PortableDirs = @{}
     )
     $skipped = New-Object 'System.Collections.Generic.List[object]'
     $pending = New-Object 'System.Collections.Generic.List[object]'
     foreach ($item in @($Plan)) {
         if (-not $item) { continue }
         $isNull = [bool]($item.null -gt 0)
-        $chk = Test-C1RunComplete -RunsDir $RunsDir -RunName "$($item.run)" -IsNull $isNull -ExpectedEngineSha $ExpectedEngineSha
+        $pdir = ''
+        if (-not $isNull -and $item.id -and $PortableDirs.ContainsKey("$($item.id)")) {
+            $pdir = "$($PortableDirs["$($item.id)"])"
+        }
+        $chk = Test-C1RunComplete -RunsDir $RunsDir -RunName "$($item.run)" -IsNull $isNull -ExpectedEngineSha $ExpectedEngineSha -PortableDir $pdir
         if ($chk.complete) {
             [void]$skipped.Add($item)
         } else {
@@ -197,16 +225,53 @@ function Test-C1HashLock {
         [Parameter(Mandatory)][string] $ActualSha256
     )
     $norm = $ActualSha256.Trim().ToLowerInvariant()
-    if (-not $norm) { throw "Empty installer SHA-256 for app '$AppId'" }
+    if (-not $norm) { throw "HASH_DRIFT: Empty installer SHA-256 for app '$AppId'" }
     if ($LockedHashes.ContainsKey($AppId)) {
         $prev = "$($LockedHashes[$AppId])".Trim().ToLowerInvariant()
         if ($prev -ne $norm) {
-            throw ("Mid-campaign installer hash change refused for '{0}': expected {1}, got {2}" -f $AppId, $prev, $norm)
+            throw ("HASH_DRIFT: Mid-campaign installer hash change refused for '{0}': expected {1}, got {2}" -f $AppId, $prev, $norm)
         }
     } else {
         $LockedHashes[$AppId] = $norm
     }
     return $norm
+}
+
+# Pre-boot check (M3): verifies any host-cached installer for $AppId against its pinned SHA-256,
+# cache-sources.json, and $LockedHashes BEFORE booting the VM. Throws HASH_DRIFT on mismatch.
+function Assert-C1PreBootHash {
+    param(
+        [Parameter(Mandatory)][string] $AppId,
+        [Parameter(Mandatory)][string] $InstallerFile,
+        [Parameter(Mandatory)][string] $CacheDir,
+        [Parameter(Mandatory)][hashtable] $LockedHashes,
+        [string] $PinnedSha256 = ''
+    )
+    $cachedPath = Join-Path $CacheDir $InstallerFile
+    if (-not (Test-Path -LiteralPath $cachedPath -PathType Leaf)) {
+        return $null
+    }
+    $gotSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $cachedPath).Hash.ToLowerInvariant()
+    if ($PinnedSha256) {
+        $wantPin = $PinnedSha256.Trim().ToLowerInvariant()
+        if ($gotSha -ne $wantPin) {
+            throw ("HASH_DRIFT: Pre-boot host cache mismatch for '{0}' ({1}): file={2} != pinned={3}" -f $AppId, $InstallerFile, $gotSha, $wantPin)
+        }
+    }
+    $manPath = Join-Path $CacheDir 'cache-sources.json'
+    if (Test-Path -LiteralPath $manPath -PathType Leaf) {
+        $cj = [IO.File]::ReadAllText($manPath) | ConvertFrom-Json
+        foreach ($pr in @($cj.PSObject.Properties)) {
+            if ($pr.Name -ieq $InstallerFile -and $pr.Value -and $pr.Value.sha256) {
+                $wantMan = "$($pr.Value.sha256)".Trim().ToLowerInvariant()
+                if ($gotSha -ne $wantMan) {
+                    throw ("HASH_DRIFT: Pre-boot host cache mismatch for '{0}' ({1}): file={2} != cache-sources.json={3}" -f $AppId, $InstallerFile, $gotSha, $wantMan)
+                }
+                break
+            }
+        }
+    }
+    return (Test-C1HashLock -LockedHashes $LockedHashes -AppId $AppId -ActualSha256 $gotSha)
 }
 
 # Downloads missing C1 installers from official vendor URLs in $TrackedManifestPath, verifies SHA-256,
@@ -377,8 +442,21 @@ foreach ($id in $c1IdsArg) {
         $appPlan += [pscustomobject]@{ run = (Get-RunName -Id $id -RunPrefix $c1PrefixArg -Engine); null = 0; id = $id }
     }
 }
+$appDefs = & {
+    . (Join-Path $script:C1VmDir 'guest\apps.ps1')
+    $map = @{}
+    foreach ($id in $c1IdsArg) {
+        if ($id) { $map[$id] = Get-App $id }
+    }
+    $map
+}
+$portableDirs = @{}
+foreach ($k in $appDefs.Keys) {
+    if ($appDefs[$k].portable_dir) { $portableDirs[$k] = "$($appDefs[$k].portable_dir)" }
+}
+
 $fullPlan = @(Get-CampaignOrder -Nulls $nullPlan -Apps $appPlan -NullOrder $c1NullOrderArg)
-$sel = Select-C1BatchPlan -Plan $fullPlan -RunsDir $script:RunsDir -ExpectedEngineSha $engineSha -MaxRuns $c1MaxRuns
+$sel = Select-C1BatchPlan -Plan $fullPlan -RunsDir $script:RunsDir -ExpectedEngineSha $engineSha -MaxRuns $c1MaxRuns -PortableDirs $portableDirs
 
 # Load or initialize campaign hash lock file
 $hashLockPath = Join-Path $script:RunsDir ("{0}hashes.json" -f $c1PrefixArg)
@@ -407,6 +485,7 @@ $summary = [ordered]@{
     deferred_budget = (New-Object 'System.Collections.ArrayList')
     failed_runs = (New-Object 'System.Collections.ArrayList')
     reserve_stopped = $false
+    hash_drift_stopped = $false
     result = 'failed'
     error = $null
 }
@@ -447,7 +526,18 @@ try {
             ok = $false; error = $null; start = $t.ToString('o'); end = $null; seconds = $null
             pulled = 0; failed_phases = @(); installer_sha256 = $null
         }
+        $driftDetected = $false
         try {
+            # M3: verify host-cached installer hash against pin + cache-sources.json + campaign lock BEFORE booting.
+            if ($p.id -and $appDefs.ContainsKey($p.id)) {
+                $def = $appDefs[$p.id]
+                $pinSha = if ($def.sha256) { "$($def.sha256)" } else { '' }
+                $preHash = Assert-C1PreBootHash -AppId $p.id -InstallerFile "$($def.file)" -CacheDir $script:CacheDir -LockedHashes $lockedHashes -PinnedSha256 $pinSha
+                if ($preHash) {
+                    $rec.installer_sha256 = $preHash
+                    [IO.File]::WriteAllText($hashLockPath, ($lockedHashes | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false)))
+                }
+            }
             $null = Move-RunToOld -Run $p.run
             $ownsVm = $true
             Restore-Base -Snapshot $c1SnapArg -No3D:$c1No3D
@@ -497,8 +587,11 @@ try {
         } catch {
             $rec.error = $_.Exception.Message
             Write-RigLog "!! run $($p.run) failed: $($rec.error)"
+            if ($rec.error -like 'HASH_DRIFT:*') { $driftDetected = $true; $summary.hash_drift_stopped = $true }
             if ($script:RigDiskStop -or $script:RigRamStop) { $summary.reserve_stopped = $true }
-            try { $rec.pulled = @(Pull-Run -Run $p.run).Count } catch { }
+            if (-not $driftDetected -and $ownsVm) {
+                try { $rec.pulled = @(Pull-Run -Run $p.run).Count } catch { }
+            }
         }
         $rec.end = (Get-Date).ToString('o')
         $rec.seconds = [int]((Get-Date) - $t).TotalSeconds
@@ -506,11 +599,21 @@ try {
         if (-not $rec.ok) { [void]$summary.failed_runs.Add($p.run) }
         & $saveSummary
         Write-RigLog ("run {0}: ok={1} in {2} s{3}" -f $p.run, $rec.ok, $rec.seconds, $(if ($rec.error) { " - $($rec.error)" } else { '' }))
+        if ($driftDetected) {
+            Write-RigLog 'installer hash drift detected; stopping batch immediately'
+            for ($j = $idx + 1; $j -lt $pending.Count; $j++) {
+                [void]$summary.deferred_budget.Add($pending[$j].run)
+            }
+            break
+        }
     }
 
     foreach ($d in @($sel.deferred)) { [void]$summary.deferred_budget.Add($d.run) }
 
-    if ($summary.reserve_stopped) {
+    if ($summary.hash_drift_stopped) {
+        $summary.result = 'failed'
+        $summary.error = 'stopped due to installer hash drift'
+    } elseif ($summary.reserve_stopped) {
         $summary.result = 'failed'
         $summary.error = 'stopped by laptop disk/RAM reserve'
     } elseif ($summary.failed_runs.Count -gt 0) {
