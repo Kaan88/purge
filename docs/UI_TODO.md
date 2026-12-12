@@ -456,3 +456,10 @@ The real Claude and Codex executables each answered one short question through P
    yourself …" but Uninstall is not blocked, and the vendor's uninstaller usually closes its own programs
    and services (MSI Center's case). Started and stopped: uncommitted work in
    `E:\purge-ui-wt\fix-running-wording`.
+
+## From review (2026-12-12)
+
+1. **Uninstall stepper rows can register with an empty accessible name.** In
+   `bins/purge-ui/src/screens/pipeline.rs` (`ui.reg(Id("Step", k as u32 + 1), ..., Role::Entry("StepperHost"), &name, ...)`),
+   a row can be declared to screen readers with an empty accessible name when the step label is empty.
+   Flagged by a review; not yet checked with a screen reader.
