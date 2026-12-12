@@ -240,6 +240,7 @@ function Invoke-M3Snapshot {
     Write-RigLog '  ACPI shutdown'
     $null = Invoke-VBox @('controlvm', $M3Vm, 'acpipowerbutton')
     $null = Wait-VmState @('poweroff') 300
+    Assert-VmNetworkConnected -Vm $M3Vm
     $desc = 'M3-RIG-UAC (offline): rig-base + ConsentPromptBehaviorAdmin=5, PromptOnSecureDesktop=1 (EnableLUA=1), 3D off. Built by vm\rig-m3.ps1.'
     $r = Invoke-VBox @('snapshot', $M3Vm, 'take', $M3Snap, '--description', $desc)
     if ($r.code -ne 0) { throw "snapshot take $M3Snap failed: $($r.out -join ' ')" }

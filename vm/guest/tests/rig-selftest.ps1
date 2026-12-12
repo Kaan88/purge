@@ -765,7 +765,11 @@ function New-StubEngine([string]$Dir, [string]$MainKey, [string]$Trust = 'Exact'
     Check 'New-RunJobText without -Extra: __EXTRA__ = 0' ((New-RunJobText -Id 'npp' -Run 'r0-npp' -Engine).Contains("`$ExtraFlag = '0'"))
     # __TRUST__ (review BL-R1 M1): empty unless the host names the baseline trust the run is for.
     $t = New-RunJobText -Id 'npp' -Run 'r0-npp' -Engine
-    Check 'New-RunJobText without -ExpectTrust: __TRUST__ empty, nothing left unreplaced' ($t.Contains("`$TrustFlag = ''") -and -not ($t -match '__(ID|RUN|ENGINE|EXTRA|M1B|TRUST)__'))
+    Check 'New-RunJobText without -ExpectTrust: __TRUST__ empty, nothing left unreplaced' ($t.Contains("`$TrustFlag = ''") -and -not ($t -match '__(ID|RUN|ENGINE|EXTRA|M1B|TRUST|OFFLINE)__'))
+    Check 'New-RunJobText without -Offline: __OFFLINE__ = 0 (app and null)' ($t.Contains("`$OfflineFlag = '0'") -and (New-RunJobText -NullRun 1).Contains("`$OfflineFlag = '0'"))
+    $tOff = New-RunJobText -Id 'npp' -Run 'r0-npp' -Engine -Offline
+    $tNullOff = New-RunJobText -NullRun 1 -Run 'r0-null1' -Offline
+    Check 'New-RunJobText -Offline: __OFFLINE__ = 1 (app and null), nothing left unreplaced' ($tOff.Contains("`$OfflineFlag = '1'") -and -not ($tOff -match '__(ID|RUN|ENGINE|EXTRA|M1B|TRUST|OFFLINE)__') -and $tNullOff.Contains("`$OfflineFlag = '1'") -and -not ($tNullOff -match '__(RUN|WAIT|OFFLINE)__'))
     Check 'New-RunJobText -ExpectTrust below-exact' ((New-RunJobText -Id 'npp' -Run 'r0-npp' -Engine -ExpectTrust 'below-exact').Contains("`$TrustFlag = 'below-exact'"))
     $msg = $null; try { $null = New-RunJobText -Id 'npp' -ExpectTrust 'exact' } catch { $msg = $_.Exception.Message }
     Check 'New-RunJobText -ExpectTrust without -Engine throws' ($msg -match 'needs -Engine') "got '$msg'"
@@ -850,7 +854,7 @@ function New-StubEngine([string]$Dir, [string]$MainKey, [string]$Trust = 'Exact'
 & {
     foreach ($f in 'run-app.ps1', 'null-run.ps1') {
         $t = [IO.File]::ReadAllText((Join-Path $Guest $f))
-        $p = $t.IndexOf("Phase 'edge-pause'"); $d = $t.IndexOf("Phase 'defender-idle' { `$S.defender.idle = Wait-DefenderIdle -OutDir `$Dir } `$S"); $a = $t.IndexOf("Phase 'arp0'")
+        $p = $t.IndexOf("Phase 'edge-pause'"); $d = $t.IndexOf("Phase 'defender-idle' { `$S.defender.idle = Wait-DefenderIdle -OutDir `$Dir -Offline:`$Offline } `$S"); $a = $t.IndexOf("Phase 'arp0'")
         $l = $t.IndexOf("Phase 'lists0'")
         Check "${f}: defender-idle after edge-pause, right before arp0 / lists0" ($p -gt 0 -and $d -gt $p -and $d -lt $a -and $d -lt $l) "pause=$p defender=$d arp0=$a lists0=$l"
         Check "${f}: Defender versions read before snap 0 and after snap 2" ($t.Contains("Phase 'snap0' { `$S.defender.snap0 = Get-DefenderVersions; Snap `$Run 0 } `$S") -and $t.Contains("Phase 'snap2' { Snap `$Run 2; `$S.defender.snap2 = Get-DefenderVersions } `$S") -and $t.Contains('defender = [ordered]@{ idle = $null; snap0 = $null; snap2 = $null }'))
@@ -941,6 +945,21 @@ function New-StubEngine([string]$Dir, [string]$MainKey, [string]$Trust = 'Exact'
     $threw = $false
     try { $r = Wait-DefenderIdle -StableSec 1 -MaxWaitSec 1 -PollSec 0 } catch { $threw = $true }
     Check 'Wait-DefenderIdle, a failure inside: no throw, error recorded' (-not $threw -and "$($r.error)" -match 'simulated failure') "threw=$threw error=$($r.error)"
+
+    # offline mode: records before/after versions, copies logs, does not invoke MpCmdRun or wait
+    $script:offTriggerCalled = 0; $script:offLogsCopied = $null
+    function Invoke-DefenderSignatureUpdate([int]$TimeoutSec = 300) { $script:offTriggerCalled++; throw 'MpCmdRun must not run offline' }
+    function Get-DefenderFingerprint { [pscustomobject]@{ versions = (& $V '1.437.1.0' 427); text = 'offline-base' } }
+    function Copy-DefenderLogs([string]$OutDir) { $script:offLogsCopied = $OutDir; @([ordered]@{ to = 'defender-MPLog.log'; bytes = 123 }) }
+    $t0 = Get-Date
+    $r = Wait-DefenderIdle -OutDir 'C:\fake\out' -Offline -StableSec 60 -BusyWaitSec 240 -MaxWaitSec 600 -PollSec 5
+    Check 'Wait-DefenderIdle -Offline: records before/after, copies logs, skips MpCmdRun retry loop' (
+        $r.offline -eq $true -and $r.stable -eq $true -and $r.bounded -eq $false -and $r.updated -eq $false -and
+        $script:offTriggerCalled -eq 0 -and @($r.attempts).Count -eq 0 -and $null -eq $r.trigger -and
+        $r.before.av_signature -eq '1.437.1.0' -and $r.after.av_signature -eq '1.437.1.0' -and
+        $script:offLogsCopied -eq 'C:\fake\out' -and @($r.logs).Count -eq 1 -and -not $r.error -and
+        ((Get-Date) - $t0).TotalSeconds -lt 1
+    ) ($r | ConvertTo-Json -Depth 4 -Compress)
 
     # the default bounds: 600 s overall, 240 s busy wait, 60 s stable (the job timeouts leave room: app 5400 s, null 2400 s)
     Check 'Wait-DefenderIdle defaults: MaxWaitSec 600, BusyWaitSec 240, StableSec 60, MaxAgeDays 1' ([IO.File]::ReadAllText((Join-Path $Guest 'riglib.ps1')) -match '\[int\]\$StableSec = 60, \[int\]\$BusyWaitSec = 240,\s+\[int\]\$MaxWaitSec = 600, \[int\]\$PollSec = 5, \[int\]\$MaxAgeDays = 1\)')
@@ -1128,7 +1147,7 @@ function Get-EdgeVersions { [ordered]@{ 'fake-edge' = 'Microsoft Edge 1.0' } }
 function Suspend-EdgeUpdate { Ev 'edge-pause'; [ordered]@{ method = 'fake'; versions_before = (Get-EdgeVersions); versions_after = (Get-EdgeVersions) } }
 # Never trigger a signature update of the host's Defender: the idle wait and the version reads are fakes too.
 function Get-DefenderVersions { [ordered]@{ source = 'fake'; av_signature = '1.463.300.0'; as_signature = '1.463.300.0'; engine = '1.1.25100.9'; platform = '4.18.25100.9'; error = $null } }
-function Wait-DefenderIdle([string]$OutDir) { Ev 'defender-idle'; [ordered]@{ method = 'fake'; out_dir = $OutDir; stable = $true; current = $true; bounded = $false; before = (Get-DefenderVersions); after = (Get-DefenderVersions); attempts = @([ordered]@{ exit = 0; sec = 1.0 }) } }
+function Wait-DefenderIdle([string]$OutDir, [switch]$Offline) { Ev 'defender-idle'; $att = New-Object System.Collections.ArrayList; if (-not $Offline) { [void]$att.Add([ordered]@{ exit = 0; sec = 1.0 }) }; [ordered]@{ method = 'fake'; offline = [bool]$Offline; out_dir = $OutDir; stable = $true; current = (-not $Offline); bounded = $false; before = (Get-DefenderVersions); after = (Get-DefenderVersions); attempts = $att } }
 foreach ($pn in @($Apps | ForEach-Object { $_.plant_pre; $_.plant_post } | Where-Object { $_ } | Select-Object -Unique)) {
     Set-Item -Path "function:script:$pn" -Value ([scriptblock]::Create("param(`$Ctx) Ev ('plant:' + `$Ctx.Phase + ':$pn'); Add-Planted `$Ctx 'file' 'P:C:\fake\$pn.txt' 'fake'"))
 }
@@ -1187,7 +1206,7 @@ function Snap([string]$Run, [string]$Phase) { Ev "snap:$Phase"; [IO.File]::Write
 # -Trust: the baseline trust the stub's `hello` reports. -ExactBaseline: the stub engine's kb\baselines holds the
 # shipped baseline of the stub's Windows. -ExpectTrust: the host's __TRUST__.
 function Invoke-FakeRunApp([string]$Scenario, [string]$Id, [string]$Run = '', [switch]$EngineMode, [string]$Fail = '', [switch]$Extra,
-                           [string]$Trust = 'Exact', [switch]$ExactBaseline, [string]$ExpectTrust = '') {
+                           [string]$Trust = 'Exact', [switch]$ExactBaseline, [string]$ExpectTrust = '', [switch]$OfflineMode) {
     $W = Join-Path $Work "ra-$Scenario"
     foreach ($d in 'out', 'inst') { New-Item -ItemType Directory -Force (Join-Path $W $d) | Out-Null }
     if ($ExactBaseline) {
@@ -1200,7 +1219,7 @@ function Invoke-FakeRunApp([string]$Scenario, [string]$Id, [string]$Run = '', [s
     $sd = New-StubEngine $W $mainKey $Trust
     [IO.File]::WriteAllText((Join-Path $W 'fakes.ps1'), $Fakes.Replace('@W@', $W), (New-Object System.Text.UTF8Encoding($true)))
     if (-not $Run) { $Run = $Id }
-    $text = New-RunJobText -Id $Id -Run $Run -Engine:$EngineMode -Extra:$Extra -ExpectTrust $ExpectTrust
+    $text = New-RunJobText -Id $Id -Run $Run -Engine:$EngineMode -Extra:$Extra -ExpectTrust $ExpectTrust -Offline:$OfflineMode
     $text = $text.Replace('. C:\cr\guest\riglib.ps1', ". '$Guest\riglib.ps1'")
     $text = $text.Replace('. C:\cr\guest\apps.ps1', ". '$Guest\apps.ps1'")
     # The fakes come after x0-plants.ps1, so they replace its plant functions too.
@@ -1258,7 +1277,13 @@ $EnginePhases = 'edge-pause setup defender-idle arp0 lists0 snap0 install detect
     Check 'run-app engine: outputs under the prefixed run name only' ((Files $r.dir) -eq 'engine-hello.json,engine-run.json,fp.json,inv-1.json,inv-2.json,lists-r0-npp-0.json,lists-r0-npp-1.json,lists-r0-npp-2.json,plan-purge.json,plan-purge.scan.json,run.json,run.log,snap-r0-npp-0.tsv.gz,snap-r0-npp-1.tsv.gz,snap-r0-npp-2.tsv.gz' -and -not (Test-Path (Join-Path $r.outRoot 'npp'))) (Files $r.dir)
     Check 'run-app engine: no extra checks without -Extra' (-not ($r.run.PSObject.Properties.Name -contains 'extra') -and -not ($r.engine -match '--mode external')) ($r.engine -join ' | ')
     Check 'run-app engine: run.json names run r0-npp of app npp' ($r.run.run -eq 'r0-npp' -and $r.run.id -eq 'npp')
-    Check 'run-app engine: Defender idle before the captures, versions recorded at snap 0 and snap 2' ((@($r.events | Where-Object { $_ -match '^(defender-idle|lists:0|snap:0)$' }) -join ' ') -eq 'defender-idle lists:0 snap:0' -and $r.run.defender.idle.stable -eq $true -and $r.run.defender.idle.out_dir -eq $r.dir -and $r.run.defender.snap0.av_signature -eq '1.463.300.0' -and $r.run.defender.snap2.av_signature -eq '1.463.300.0') (($r.events -join ' | ') + ' ' + ($r.run.defender | ConvertTo-Json -Depth 4 -Compress))
+    Check 'run-app engine: Defender idle before the captures, versions recorded at snap 0 and snap 2' ((@($r.events | Where-Object { $_ -match '^(defender-idle|lists:0|snap:0)$' }) -join ' ') -eq 'defender-idle lists:0 snap:0' -and $r.run.defender.idle.stable -eq $true -and $r.run.defender.idle.out_dir -eq $r.dir -and $r.run.defender.snap0.av_signature -eq '1.463.300.0' -and $r.run.defender.snap2.av_signature -eq '1.463.300.0' -and $r.run.network_mode -eq 'online') (($r.events -join ' | ') + ' ' + ($r.run.defender | ConvertTo-Json -Depth 4 -Compress))
+    $rOff = Invoke-FakeRunApp 'engine-offline' 'npp' 'r0-npp' -EngineMode -OfflineMode
+    Check 'run-app engine -Offline: records network_mode offline and passes -Offline to Wait-DefenderIdle' (
+        $rOff.code -eq 0 -and $rOff.run.network_mode -eq 'offline' -and
+        $rOff.run.defender.idle.offline -eq $true -and @($rOff.run.defender.idle.attempts).Count -eq 0 -and
+        $rOff.run.defender.snap0.av_signature -eq $rOff.run.defender.snap2.av_signature
+    ) ($rOff.run.defender | ConvertTo-Json -Depth 4 -Compress)
     Check 'run-app engine: program_id resolved from inv-1.json by key path' ($r.run.engine.program_id -eq 'HKLM|64|Fake-npp') "$($r.run.engine.program_id)"
     Check 'run-app engine: harvest/uninstall/scan command lines' (
         ($r.engine -contains ('engine:harvest "HKLM|64|Fake-npp" -o ' + (Join-Path $r.dir 'fp.json'))) -and
@@ -2362,20 +2387,157 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
     Check 'boot: Wait-Agent logs the stat error once and names it in the timeout, with the reworded hint' ($msg -match '^agent\.alive not visible within 1 s \(\d+ stats; last: exit 1: VBoxManage\.exe: error: The guest execution service is not ready \(yet\)\)' -and
         $msg -match 'rare boot flake' -and @($script:log | Where-Object { $_ -like '*agent.alive not visible yet (stat exit 1: *' }).Count -eq 1) $msg
     # Restore-Base: a boot whose agent never shows is retried once, with diagnostics each time; other errors are not.
-    $script:boots = 0; $script:diags = New-Object System.Collections.ArrayList; $script:failBoots = 1; $script:otherError = $false
-    function Restore-BaseOnce { param([string]$Snapshot, [int]$AgentTimeoutSec, [string]$ExecutionEngine, [switch]$No3D)
-        $script:boots++
+    $script:boots = 0; $script:diags = New-Object System.Collections.ArrayList; $script:failBoots = 1; $script:otherError = $false; $script:seenOffline = @()
+    function Restore-BaseOnce { param([string]$Snapshot, [int]$AgentTimeoutSec, [string]$ExecutionEngine, [switch]$No3D, [switch]$Offline)
+        $script:boots++; $script:seenOffline += [bool]$Offline
         if ($script:otherError) { throw 'snapshot restore rig-base failed' }
         if ($script:boots -le $script:failBoots) { throw 'agent.alive not visible within 300 s (x)' } }
     function Save-BootDiag([string]$Dir = '', [string]$Tag = 'boot') { [void]$script:diags.Add("$Dir|$Tag"); 'D:\diag' }
-    Restore-Base -Snapshot 'rig-base' -DiagDir 'D:\ev\vscode-user'
-    Check 'boot: one failed boot is retried and passes; its diagnostics go to -DiagDir' ($script:boots -eq 2 -and @($script:diags).Count -eq 1 -and $script:diags[0] -ceq 'D:\ev\vscode-user|rig-base-boot1') ("boots $script:boots; diags $($script:diags -join ', ')")
+    Restore-Base -Snapshot 'rig-base' -DiagDir 'D:\ev\vscode-user' -Offline
+    Check 'boot: one failed boot is retried and passes; its diagnostics go to -DiagDir and -Offline is forwarded' ($script:boots -eq 2 -and @($script:diags).Count -eq 1 -and $script:diags[0] -ceq 'D:\ev\vscode-user|rig-base-boot1' -and (@($script:seenOffline | Where-Object { $_ }).Count -eq 2)) ("boots $script:boots; diags $($script:diags -join ', '); offline $($script:seenOffline -join ',')")
     $script:boots = 0; $script:diags.Clear(); $script:failBoots = 5
     $msg = $null; try { Restore-Base -Snapshot 'rig-base' } catch { $msg = $_.Exception.Message }
     Check 'boot: two failed boots throw, naming the tries and the diagnostics, diagnostics saved twice' ($script:boots -eq 2 -and @($script:diags).Count -eq 2 -and $msg -match 'boot tried 2 time\(s\), diagnostics in D:\\diag$') $msg
     $script:boots = 0; $script:diags.Clear(); $script:otherError = $true
     $msg = $null; try { Restore-Base -Snapshot 'rig-base' } catch { $msg = $_.Exception.Message }
     Check 'boot: an error that is no agent timeout is not retried' ($script:boots -eq 1 -and @($script:diags).Count -eq 0 -and $msg -ceq 'snapshot restore rig-base failed') $msg
+}
+
+# ------------------------------------------- rig.ps1 -Offline: modifyvm --cableconnected1 off between restore and startvm
+& {
+    . (Join-Path $Vm 'rig.ps1')
+    $ErrorActionPreference = 'Stop'
+    $script:vboxCalls = New-Object System.Collections.ArrayList
+    $script:vmState = 'poweroff'
+    function Write-RigLog([string]$Message) { }
+    function Get-VmState { $script:vmState }
+    function Wait-VmState($States, [int]$TimeoutSec) { $States[0] }
+    function Wait-Agent { param([int]$TimeoutSec) }
+    function Invoke-VBox([string[]]$A) { [void]$script:vboxCalls.Add(($A -join ' ')); [pscustomobject]@{ code = 0; out = @() } }
+
+    Restore-BaseOnce -Snapshot 'rig-base' -No3D -Offline
+    $iRestore = $script:vboxCalls.IndexOf('snapshot Inbound-Win11-Test restore rig-base')
+    $iCable = $script:vboxCalls.IndexOf('modifyvm Inbound-Win11-Test --cableconnected1 off')
+    $iStart = $script:vboxCalls.IndexOf('startvm Inbound-Win11-Test --type headless')
+    Check 'Restore-BaseOnce -Offline: runs modifyvm --cableconnected1 off after snapshot restore and before startvm' (
+        $iRestore -ge 0 -and $iCable -gt $iRestore -and $iStart -gt $iCable
+    ) ($script:vboxCalls -join ' | ')
+
+    $script:vboxCalls.Clear()
+    Restore-BaseOnce -Snapshot 'rig-base' -No3D
+    Check 'Restore-BaseOnce without -Offline: does not disconnect nic1 (snapshot restore resets cable)' (
+        @($script:vboxCalls | Where-Object { $_ -like '*--cableconnected1*' }).Count -eq 0 -and
+        $script:vboxCalls.Contains('snapshot Inbound-Win11-Test restore rig-base')
+    ) ($script:vboxCalls -join ' | ')
+
+    $script:vboxCalls.Clear(); $script:vmState = 'saved'
+    Restore-BaseOnce -Snapshot 'rig-base' -Offline
+    $iStartLive = $script:vboxCalls.IndexOf('startvm Inbound-Win11-Test --type headless')
+    $iLinkOff = $script:vboxCalls.IndexOf('controlvm Inbound-Win11-Test setlinkstate1 off')
+    Check 'M1 Restore-BaseOnce -Offline on live (saved) snapshot: skips modifyvm and runs controlvm setlinkstate1 off after startvm' (
+        @($script:vboxCalls | Where-Object { $_ -like '*--cableconnected1*' }).Count -eq 0 -and
+        $iStartLive -ge 0 -and $iLinkOff -gt $iStartLive -and $script:LastNetworkMode -ceq 'offline'
+    ) ($script:vboxCalls -join ' | ')
+
+    # M1: Invoke-Campaign -NoRestore sets link state explicitly both ways and records the applied mode
+    $script:RunsDir = Join-Path $Work 'm1-norestore-runs'
+    $script:CacheDir = Join-Path $Work 'm1-norestore-cache'
+    New-Item -ItemType Directory -Force $script:RunsDir, $script:CacheDir | Out-Null
+    $script:invOff = @()
+    function Get-PwFile { 'C:\fake\pw.txt' }
+    function Remove-PwTemp { }
+    function Push-Tools { param($Engine, [switch]$NoBaselines, $Installers, [switch]$HideExact, [switch]$ViewFile) }
+    function Invoke-Run {
+        param([string]$Id, [int]$NullRun, [string]$RunPrefix, [int]$NullWaitSec, [switch]$Engine, [switch]$ExtraChecks, $M1b, [string]$ExpectTrust, [switch]$Offline)
+        $script:invOff += [bool]$Offline
+        [pscustomobject]@{ run = $(if ($Id) { "$RunPrefix$Id" } else { "${RunPrefix}null$NullRun" }); done = $true; seconds = 1; pulled = @('run.json') }
+    }
+    function Test-RunResult { param([string]$Run, [datetime]$NotBefore) [pscustomobject]@{ ok = $true; error = $null; started = (Get-Date).ToString('o'); failed_phases = @() } }
+    $script:vboxCalls.Clear(); $script:invOff = @()
+    $resOff = @(Invoke-Campaign -Ids @() -Nulls 1 -NoRestore -Offline)
+    Check 'M1 Invoke-Campaign -NoRestore -Offline: calls setlinkstate1 off, passes -Offline, records network_mode offline' (
+        $script:vboxCalls.Contains('controlvm Inbound-Win11-Test setlinkstate1 off') -and
+        $script:invOff.Count -eq 1 -and $script:invOff[0] -eq $true -and $resOff[0].network_mode -ceq 'offline'
+    ) ("vbox=$($script:vboxCalls -join ' | '); invOff=$($script:invOff -join ','); mode=$($resOff[0].network_mode)")
+
+    $script:vboxCalls.Clear(); $script:invOff = @()
+    $resOn = @(Invoke-Campaign -Ids @() -Nulls 1 -NoRestore)
+    Check 'M1 Invoke-Campaign -NoRestore (online): calls setlinkstate1 on, passes -Offline:$false, records network_mode online' (
+        $script:vboxCalls.Contains('controlvm Inbound-Win11-Test setlinkstate1 on') -and
+        $script:invOff.Count -eq 1 -and $script:invOff[0] -eq $false -and $resOn[0].network_mode -ceq 'online'
+    ) ("vbox=$($script:vboxCalls -join ' | '); invOff=$($script:invOff -join ','); mode=$($resOn[0].network_mode)")
+
+    # M2: RIG_VM_OFFLINE env var must NOT leak into Restore-Base or Invoke-Campaign
+    $prevEnvOff = $env:RIG_VM_OFFLINE
+    try {
+        $env:RIG_VM_OFFLINE = '1'
+        $script:vboxCalls.Clear(); $script:vmState = 'poweroff'; $script:invOff = @()
+        Restore-Base -Snapshot 'rig-base' -BootTries 1
+        Check 'M2 RIG_VM_OFFLINE=1 does not make Restore-Base disconnect nic1 without explicit -Offline' (
+            @($script:vboxCalls | Where-Object { $_ -like '*--cableconnected1*' -or $_ -like '*setlinkstate1*' }).Count -eq 0 -and
+            $script:LastNetworkMode -ceq 'online'
+        ) ($script:vboxCalls -join ' | ')
+        $script:vboxCalls.Clear(); $script:invOff = @()
+        $resEnv = @(Invoke-Campaign -Ids @() -Nulls 1 -NoRestore)
+        Check 'M2 RIG_VM_OFFLINE=1 does not make Invoke-Campaign offline without explicit -Offline' (
+            $script:vboxCalls.Contains('controlvm Inbound-Win11-Test setlinkstate1 on') -and
+            $script:invOff[0] -eq $false -and $resEnv[0].network_mode -ceq 'online'
+        ) ($script:vboxCalls -join ' | ')
+    } finally {
+        $env:RIG_VM_OFFLINE = $prevEnvOff
+    }
+
+    # M2: snapshot-taking paths refuse to take a snapshot while cableconnected1=off
+    $script:fakeCable = 'off'
+    function Invoke-VBox([string[]]$A) {
+        [void]$script:vboxCalls.Add(($A -join ' '))
+        if ($A[0] -eq 'showvminfo') { return [pscustomobject]@{ code = 0; out = @('VMState="poweroff"', "cableconnected1=`"$($script:fakeCable)`"") } }
+        [pscustomobject]@{ code = 0; out = @() }
+    }
+    $script:vboxCalls.Clear()
+    $snapMsg = $null; try { Save-BaseSnapshot -Off -Name 'test-snap' } catch { $snapMsg = $_.Exception.Message }
+    Check 'M2 Save-BaseSnapshot refuses snapshot take while cableconnected1=off' (
+        $snapMsg -match 'cableconnected1=off' -and
+        @($script:vboxCalls | Where-Object { $_ -like 'snapshot * take *' }).Count -eq 0
+    ) "msg=$snapMsg calls=$($script:vboxCalls -join ' | ')"
+
+    $script:fakeCable = 'on'; $script:vboxCalls.Clear()
+    Save-BaseSnapshot -Off -Name 'test-snap'
+    Check 'M2 Save-BaseSnapshot succeeds when cableconnected1=on' (
+        @($script:vboxCalls | Where-Object { $_ -like 'snapshot * take test-snap*' }).Count -eq 1
+    ) ($script:vboxCalls -join ' | ')
+
+    $snapCallersOk = $true
+    foreach ($sf in 'rig-m3.ps1', 'rig-m3-recover.ps1', 'setup-m2-base.ps1', 'rig-consent-checks.ps1') {
+        $stxt = [IO.File]::ReadAllText((Join-Path $Vm $sf))
+        if (-not ($stxt.Contains('Assert-VmNetworkConnected'))) { $snapCallersOk = $false }
+    }
+    Check 'M2 all snapshot-taking drivers (rig-m3, rig-m3-recover, setup-m2-base, rig-consent-checks) call Assert-VmNetworkConnected' $snapCallersOk
+
+    # M3: Assert-OfflineRunFiles fails fast before boot on missing cached/baked files
+    $m3Cache = Join-Path $Work 'm3-offline-cache'
+    New-Item -ItemType Directory -Force $m3Cache | Out-Null
+    [IO.File]::WriteAllText((Join-Path $m3Cache 'cache-sources.json'), '{}')
+    $okBaked = (Assert-OfflineRunFiles -Id 'firefox' -CacheDir $m3Cache -Snapshot 'rig-base')
+    Check 'M3 Assert-OfflineRunFiles accepts rig-base baked installer (firefox)' ($okBaked -contains 'firefox.exe')
+    $m3Miss = $null; try { $null = Assert-OfflineRunFiles -Id 'chrome' -CacheDir $m3Cache -Snapshot 'rig-base' } catch { $m3Miss = $_.Exception.Message }
+    Check 'M3 Assert-OfflineRunFiles refuses offline chrome when chrome-enterprise64.msi is missing' ($m3Miss -match 'OFFLINE_MISSING_FILE.*chrome-enterprise64\.msi') "$m3Miss"
+    $m3Py = $null; try { $null = Assert-OfflineRunFiles -Id 'python313' -CacheDir $m3Cache -Snapshot 'rig-base' } catch { $m3Py = $_.Exception.Message }
+    Check 'M3 Assert-OfflineRunFiles refuses offline python313 when not in host cache (not treated as baked)' ($m3Py -match 'OFFLINE_MISSING_FILE.*python313\.exe') "$m3Py"
+    $m3Tb = $null; try { $null = Assert-OfflineRunFiles -Id 'firefox-tb' -CacheDir $m3Cache -Snapshot 'rig-base' } catch { $m3Tb = $_.Exception.Message }
+    Check 'M3 Assert-OfflineRunFiles refuses firefox-tb when pre-app thunderbird.exe is missing from cache' ($m3Tb -match 'OFFLINE_MISSING_FILE.*thunderbird\.exe') "$m3Tb"
+    [IO.File]::WriteAllText((Join-Path $m3Cache 'thunderbird.exe'), 'fake-tb')
+    $okTb = (Assert-OfflineRunFiles -Id 'firefox-tb' -CacheDir $m3Cache -Snapshot 'rig-base')
+    Check 'M3 Assert-OfflineRunFiles accepts firefox-tb once thunderbird.exe is cached (firefox.exe baked)' (($okTb -join ',') -eq 'firefox.exe,thunderbird.exe')
+    $m3Unk = $null; try { $null = Assert-OfflineRunFiles -Id 'firefox' -CacheDir $m3Cache -Snapshot 'custom-snap' } catch { $m3Unk = $_.Exception.Message }
+    Check 'M3 Assert-OfflineRunFiles refuses firefox on unknown snapshot when not cached' ($m3Unk -match 'OFFLINE_MISSING_FILE.*firefox\.exe') "$m3Unk"
+
+    $script:CacheDir = $m3Cache; $script:vboxCalls.Clear(); $script:invOff = @()
+    $resFailFast = @(Invoke-Campaign -Ids @('chrome') -Nulls 0 -Snapshot 'rig-base' -Offline)
+    Check 'M3 Invoke-Campaign -Offline fails fast before boot when installer is missing from cache' (
+        $resFailFast[0].ok -eq $false -and $resFailFast[0].error -match 'OFFLINE_MISSING_FILE' -and
+        $script:vboxCalls.Count -eq 0
+    ) ("err=$($resFailFast[0].error); vbox=$($script:vboxCalls -join ' | ')")
 }
 
 # ------------------------------------- m3-e2e ambient set: null runs, one window, the build (RIG.md section 17.1)

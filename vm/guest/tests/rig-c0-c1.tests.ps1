@@ -16,10 +16,11 @@ function Check([string]$Name, [bool]$Cond, [string]$Detail = '') {
     else { $script:fails++; Write-Host "FAIL $Name  $Detail" }
 }
 
-function Expect-Throw([string]$Name, [scriptblock]$Body) {
-    $threw = $false
-    try { $null = & $Body } catch { $threw = $true }
-    Check $Name $threw
+function Expect-Throw([string]$Name, [scriptblock]$Body, [string]$Match = '') {
+    $threw = $false; $msg = ''
+    try { $null = & $Body } catch { $threw = $true; $msg = $_.Exception.Message }
+    $ok = $threw -and (-not $Match -or ($msg -match $Match))
+    Check $Name $ok "threw=$threw msg=$msg"
 }
 
 Write-Host "PowerShell $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))"
@@ -243,6 +244,27 @@ foreach ($f in $targets) {
     $dirtyOutside = @($dirtyApps | Where-Object { $cleanApps -notcontains $_ })
     Check 'Get-C1DirtyApps is a non-empty subset of Get-C1CleanApps' ($dirtyApps.Count -ge 6 -and $dirtyOutside.Count -eq 0)
 
+    # M2: every non-baked installer/plant file needed offline by C1 (clean + dirty) is in c1-cache-sources.json with official HTTPS URL and matching apps.ps1 sha256 when pinned
+    $bakedFiles = @('npp.exe', '7zip.msi', 'vscode.exe', 'git.exe', 'vlc.exe', 'python.exe', 'node.msi', 'vc_redist.exe', 'firefox.exe', 'vs_community.exe')
+    $extraOfflineFiles = @('python313.exe', 'thunderbird.exe', 'vlc-3.0.21-win64.exe', 'vscode-user.exe', 'winmerge.exe', 'powershell.msi', 'temurin21.msi')
+    $c1CacheMissing = @(); $c1CacheBad = @()
+    foreach ($id in @($cleanApps + $dirtyApps | Select-Object -Unique)) {
+        foreach ($fn in @(Get-AppFiles $id)) {
+            if ($bakedFiles -contains $fn.ToLowerInvariant()) { continue }
+            $man = $trackedByFile[$fn]
+            if ($null -eq $man) { $c1CacheMissing += "${id}:${fn}"; continue }
+            if ("$($man.url)" -notlike 'https://*' -or "$($man.sha256)" -cnotmatch '^[0-9a-f]{64}$') { $c1CacheBad += "${fn}:bad-url-or-sha" }
+            $def = Get-App "$($man.id)"
+            if ($def.sha256 -and "$($def.sha256)" -cne "$($man.sha256)") { $c1CacheBad += "${fn}:sha-mismatch" }
+        }
+    }
+    foreach ($ef in $extraOfflineFiles) {
+        if (-not $trackedByFile.ContainsKey($ef)) { $c1CacheMissing += $ef }
+    }
+    Check 'M2 c1-cache-sources.json covers every non-baked C1 offline file with HTTPS URLs and matching apps.ps1 hashes' (
+        $c1CacheMissing.Count -eq 0 -and $c1CacheBad.Count -eq 0
+    ) "missing=$($c1CacheMissing -join ',') bad=$($c1CacheBad -join ',')"
+
     $pe = Get-App 'procexp'
     $runAppText = [IO.File]::ReadAllText((Join-Path $Guest 'run-app.ps1'))
     $peLabel = [IO.File]::ReadAllText((Join-Path $Truth 'labels\procexp.json')) | ConvertFrom-Json
@@ -392,6 +414,130 @@ foreach ($f in $targets) {
             $c1Text.IndexOf('Assert-C1PreBootHash') -lt $c1Text.IndexOf('Restore-Base -Snapshot') -and
             $c1Text.Contains("if (`$driftDetected)")
         )
+
+        # Offline-by-default network mode, opt-out (-Online / -Offline:$false), threading, recorded mode, and Night-1 resume compatibility
+        $nmDef = Resolve-C1NetworkMode
+        $nmOn1 = Resolve-C1NetworkMode -Offline $true -Online $true
+        $nmOn2 = Resolve-C1NetworkMode -Offline $false -Online $false
+        $nmOff = Resolve-C1NetworkMode -Offline $true -Online $false -ExplicitOffline $true
+        Check 'C1 network mode defaults to offline and honors -Online and -Offline:$false opt-outs' (
+            $nmDef.offline -eq $true -and $nmDef.mode -ceq 'offline' -and
+            $nmOn1.offline -eq $false -and $nmOn1.mode -ceq 'online' -and
+            $nmOn2.offline -eq $false -and $nmOn2.mode -ceq 'online' -and
+            $nmOff.offline -eq $true -and $nmOff.mode -ceq 'offline'
+        )
+        Expect-Throw 'Resolve-C1NetworkMode rejects explicit -Offline combined with -Online' {
+            Resolve-C1NetworkMode -Offline $true -Online $true -ExplicitOffline $true
+        }
+        Check 'rig-c1-campaign.ps1 threads -Offline into Restore-Base and Invoke-Run, uses applied mode, and records network_mode' (
+            $c1Text.Contains('[switch] $Offline = $true') -and
+            $c1Text.Contains('[switch] $Online') -and
+            $c1Text.Contains('Restore-Base -Snapshot $c1SnapArg -No3D:$c1No3D -Offline:$c1Offline') -and
+            $c1Text.Contains('$runNetMode = if ($script:LastNetworkMode)') -and
+            $c1Text.Contains('Invoke-Run -Id $p.id -RunPrefix $c1PrefixArg -Engine -Offline:$runOffline') -and
+            $c1Text.Contains('Invoke-Run -NullRun $p.null -RunPrefix $c1PrefixArg -NullWaitSec $c1NullWaitArg -Offline:$runOffline') -and
+            $c1Text.Contains('network_mode = $c1NetworkMode') -and
+            $c1Text.Contains('network_mode = $runNetMode')
+        )
+        Check 'M3 rig-c1-campaign.ps1 calls Assert-OfflineRunFiles before Restore-Base and passes -RequireCached' (
+            $c1Text.IndexOf('Assert-OfflineRunFiles') -gt 0 -and
+            $c1Text.IndexOf('Assert-OfflineRunFiles') -lt $c1Text.IndexOf('Restore-Base -Snapshot') -and
+            $c1Text.Contains('-RequireCached:$reqCached')
+        )
+        Check 'M1 rig-c1-campaign.ps1 source_dirty git status pathspec includes .cargo' (
+            $c1Text.Contains('-- .cargo crates bins tools kb Cargo.toml Cargo.lock rust-toolchain.toml')
+        )
+        Check 'M2 rig-c1-campaign.ps1 runs Assert-C1OfflineBatchPreflight before the first boot loop' (
+            $c1Text.IndexOf('Assert-C1OfflineBatchPreflight -Pending') -gt 0 -and
+            $c1Text.IndexOf('Assert-C1OfflineBatchPreflight -Pending') -lt $c1Text.IndexOf('for ($idx = 0; $idx -lt $pending.Count; $idx++)')
+        )
+        Expect-Throw 'M3 Assert-C1PreBootHash -RequireCached throws OFFLINE_MISSING_FILE when expected file is absent' {
+            Assert-C1PreBootHash -AppId 'chrome' -InstallerFile 'missing-chrome.msi' -CacheDir $cacheDir -LockedHashes @{} -RequireCached
+        } -Match 'OFFLINE_MISSING_FILE'
+        $optNull = Assert-C1PreBootHash -AppId 'firefox' -InstallerFile 'not-in-cache.exe' -CacheDir $cacheDir -LockedHashes @{}
+        Check 'M3 Assert-C1PreBootHash without -RequireCached returns null when file is absent' ($null -eq $optNull)
+
+        # M2: whole-batch offline preflight refuses before first boot with a named list of all missing files
+        & {
+            . (Join-Path $Vm 'rig.ps1')
+            $pfCache = Join-Path $tmp 'pf-cache'
+            New-Item -ItemType Directory -Force -Path $pfCache | Out-Null
+            [IO.File]::WriteAllText((Join-Path $pfCache 'cache-sources.json'), '{}')
+            $pfPending = @(
+                [pscustomobject]@{ run = 'm4r0-null3'; null = 3; id = $null },
+                [pscustomobject]@{ run = 'm4r0-firefox'; null = 0; id = 'firefox' },
+                [pscustomobject]@{ run = 'm4r0-chrome'; null = 0; id = 'chrome' },
+                [pscustomobject]@{ run = 'm4r0-python313'; null = 0; id = 'python313' },
+                [pscustomobject]@{ run = 'm4r0-firefox-tb'; null = 0; id = 'firefox-tb' }
+            )
+            Expect-Throw 'M2 Assert-C1OfflineBatchPreflight refuses batch before first boot naming all missing files' {
+                Assert-C1OfflineBatchPreflight -Pending $pfPending -CacheDir $pfCache -Snapshot 'rig-base'
+            } -Match 'OFFLINE_PREFLIGHT_MISSING.*chrome-enterprise64\.msi.*python313\.exe.*thunderbird\.exe'
+            foreach ($f in 'chrome-enterprise64.msi', 'python313.exe', 'thunderbird.exe') {
+                [IO.File]::WriteAllText((Join-Path $pfCache $f), 'stub')
+            }
+            $pfThrew = $false
+            try { Assert-C1OfflineBatchPreflight -Pending $pfPending -CacheDir $pfCache -Snapshot 'rig-base' } catch { $pfThrew = $true }
+            Check 'M2 Assert-C1OfflineBatchPreflight passes once all pending non-baked files are cached' (-not $pfThrew)
+        }
+
+        Check 'LOW rig-c1-campaign.ps1 final snapshot restore uses 6-try retry loop with 3 s sleep' (
+            $c1Text.Contains('for ($i = 1; $i -le 6 -and -not $ok; $i++)') -and
+            $c1Text.Contains('final restore try $i failed') -and
+            $c1Text.Contains('Start-Sleep -Seconds 3')
+        )
+
+        # Night-1-style run (no network_mode in run.json or m4-build.json) + Night-2 offline run (stale base Defender 1.463.242.0 unchanged snap0==snap2)
+        $n1Dir = Join-Path $runsDir 'm4r0-n1-legacy'
+        New-Item -ItemType Directory -Force -Path $n1Dir | Out-Null
+        $n1Rj = [ordered]@{
+            run = 'm4r0-n1-legacy'
+            finished = '2026-12-12T19:03:21Z'
+            phases = @(@('snap0', 'snap1', 'snap2', 'entries', 'engine-scan') | ForEach-Object { [ordered]@{ name = $_; ok = $true } })
+            edge_pause = [ordered]@{ held = $true }
+            defender = [ordered]@{
+                snap0 = [ordered]@{ av_signature = '1.465.62.0'; engine = '1.1.26110.6'; platform = '4.18.26100.4' }
+                snap2 = [ordered]@{ av_signature = '1.465.62.0'; engine = '1.1.26110.6'; platform = '4.18.26100.4' }
+            }
+        }
+        [IO.File]::WriteAllText((Join-Path $n1Dir 'run.json'), ($n1Rj | ConvertTo-Json -Depth 6))
+        foreach ($ph in '0', '1', '2') { [IO.File]::WriteAllText((Join-Path $n1Dir "snap-m4r0-n1-legacy-$ph.tsv.gz"), 'x') }
+        [IO.File]::WriteAllText((Join-Path $n1Dir 'plan-purge.json'), '{}')
+        [IO.File]::WriteAllText((Join-Path $n1Dir 'plan-purge.scan.json'), '{}')
+        [IO.File]::WriteAllText((Join-Path $n1Dir 'm4-build.json'), (@{ schema = 'purge.rig.m4-build/1'; engine_sha256 = $engSha } | ConvertTo-Json))
+
+        $n2Dir = Join-Path $runsDir 'm4r0-n2-offline'
+        New-Item -ItemType Directory -Force -Path $n2Dir | Out-Null
+        $n2Rj = [ordered]@{
+            run = 'm4r0-n2-offline'
+            network_mode = 'offline'
+            finished = '2026-12-12T22:10:00Z'
+            phases = @(@('snap0', 'snap1', 'snap2', 'entries', 'engine-scan') | ForEach-Object { [ordered]@{ name = $_; ok = $true } })
+            edge_pause = [ordered]@{ held = $true }
+            defender = [ordered]@{
+                idle = [ordered]@{ offline = $true; stable = $true; current = $false; bounded = $false; attempts = @() }
+                snap0 = [ordered]@{ av_signature = '1.463.242.0'; engine = '1.1.26100.4'; platform = '4.18.26100.4' }
+                snap2 = [ordered]@{ av_signature = '1.463.242.0'; engine = '1.1.26100.4'; platform = '4.18.26100.4' }
+            }
+        }
+        [IO.File]::WriteAllText((Join-Path $n2Dir 'run.json'), ($n2Rj | ConvertTo-Json -Depth 6))
+        foreach ($ph in '0', '1', '2') { [IO.File]::WriteAllText((Join-Path $n2Dir "snap-m4r0-n2-offline-$ph.tsv.gz"), 'x') }
+        [IO.File]::WriteAllText((Join-Path $n2Dir 'plan-purge.json'), '{}')
+        [IO.File]::WriteAllText((Join-Path $n2Dir 'plan-purge.scan.json'), '{}')
+        [IO.File]::WriteAllText((Join-Path $n2Dir 'm4-build.json'), (@{ schema = 'purge.rig.m4-build/1'; network_mode = 'offline'; engine_sha256 = $engSha } | ConvertTo-Json))
+
+        $chkN1 = Test-C1RunComplete -RunsDir $runsDir -RunName 'm4r0-n1-legacy' -IsNull $false -ExpectedEngineSha $engSha
+        $chkN2 = Test-C1RunComplete -RunsDir $runsDir -RunName 'm4r0-n2-offline' -IsNull $false -ExpectedEngineSha $engSha
+        $mixPlan = @(
+            [pscustomobject]@{ run = 'm4r0-n1-legacy'; null = 0; id = 'firefox' },
+            [pscustomobject]@{ run = 'm4r0-n2-offline'; null = 0; id = 'chrome' },
+            [pscustomobject]@{ run = 'm4r0-git'; null = 0; id = 'git' }
+        )
+        $mixSel = Select-C1BatchPlan -Plan $mixPlan -RunsDir $runsDir -ExpectedEngineSha $engSha
+        Check 'Resume accepts Night-1 run without network_mode and Night-2 offline run with stale unchanged Defender' (
+            $chkN1.complete -and $chkN2.complete -and
+            $mixSel.skipped.Count -eq 2 -and $mixSel.batch.Count -eq 1 -and $mixSel.batch[0].run -ceq 'm4r0-git'
+        ) "n1=$($chkN1.reason) n2=$($chkN2.reason) skipped=$($mixSel.skipped.Count) batch=$($mixSel.batch.Count)"
 
         # Sync-C1InstallerCache preserves existing M0/M1b entries and verifies SHA-256
         $dummyFile = Join-Path $cacheDir 'dummy.exe'

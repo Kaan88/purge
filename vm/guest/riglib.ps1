@@ -968,11 +968,12 @@ function Copy-DefenderLogs([string]$OutDir, [long]$MaxBytes = 8MB) {
 # So it ends early only when the LAST MpCmdRun returned 0, nothing changed for $StableSec after it and the signatures are
 # current (`stable` and `current` true). Then Defender's logs are copied into $OutDir (Copy-DefenderLogs). Never
 # throws; returns the record for run.json `defender.idle` (`trigger` = the last attempt).
-function Wait-DefenderIdle([string]$OutDir = '', [int]$UpdateTimeoutSec = 300, [int]$StableSec = 60, [int]$BusyWaitSec = 240,
+function Wait-DefenderIdle([string]$OutDir = '', [switch]$Offline, [int]$UpdateTimeoutSec = 300, [int]$StableSec = 60, [int]$BusyWaitSec = 240,
                            [int]$MaxWaitSec = 600, [int]$PollSec = 5, [int]$MaxAgeDays = 1) {
     $t0 = Get-Date
     $deadline = $t0.AddSeconds($MaxWaitSec)
-    $rec = [ordered]@{ method = 'loop: MpCmdRun -SignatureUpdate; on a non-zero exit wait for a change (busy_wait_sec) and run it again; done when the last run exited 0, versions + Definition Updates + Scans\mpcache-* stayed unchanged for stable_sec after it and the signatures are current; bounded by max_wait_sec'
+    $rec = [ordered]@{ method = $(if ($Offline) { 'offline: skipped MpCmdRun -SignatureUpdate retry loop (VM NIC disconnected by host); recorded before/after versions and copied logs' } else { 'loop: MpCmdRun -SignatureUpdate; on a non-zero exit wait for a change (busy_wait_sec) and run it again; done when the last run exited 0, versions + Definition Updates + Scans\mpcache-* stayed unchanged for stable_sec after it and the signatures are current; bounded by max_wait_sec' })
+        offline = [bool]$Offline
         start = (NowIso); end = $null; before = $null; attempts = (New-Object System.Collections.ArrayList); trigger = $null
         changes = 0; stable = $false; current = $false; stable_sec = $StableSec; busy_wait_sec = $BusyWaitSec; max_age_days = $MaxAgeDays
         bounded = $false; max_wait_sec = $MaxWaitSec; after = $null; updated = $null; waited_sec = $null; logs = $null; error = $null }
@@ -980,36 +981,42 @@ function Wait-DefenderIdle([string]$OutDir = '', [int]$UpdateTimeoutSec = 300, [
     try {
         $rec.before = Get-DefenderVersions
         $fp = Get-DefenderFingerprint
-        while ($true) {
-            $left = [int][math]::Floor(($deadline - (Get-Date)).TotalSeconds)
-            if ($left -le 0) { $rec.bounded = $true; break }
-            $a = Invoke-DefenderSignatureUpdate -TimeoutSec ([math]::Max(1, [math]::Min($UpdateTimeoutSec, $left)))
-            $a['n'] = $rec.attempts.Count + 1
-            [void]$rec.attempts.Add($a); $rec.trigger = $a
-            if ($a['exit'] -ne 0) {
-                # busy, failed or timed out: wait until Defender's state moves (its own update landing) or the busy bound
-                $tw = Get-Date
-                while (((Get-Date) - $tw).TotalSeconds -lt $BusyWaitSec -and (Get-Date) -lt $deadline) {
+        if ($Offline) {
+            # Host disconnected nic1 before boot: Defender cannot pull a signature update, so skip the
+            # 600 s MpCmdRun retry loop. snap0/snap2 version equality still guards against drift.
+            $rec.stable = $true
+        } else {
+            while ($true) {
+                $left = [int][math]::Floor(($deadline - (Get-Date)).TotalSeconds)
+                if ($left -le 0) { $rec.bounded = $true; break }
+                $a = Invoke-DefenderSignatureUpdate -TimeoutSec ([math]::Max(1, [math]::Min($UpdateTimeoutSec, $left)))
+                $a['n'] = $rec.attempts.Count + 1
+                [void]$rec.attempts.Add($a); $rec.trigger = $a
+                if ($a['exit'] -ne 0) {
+                    # busy, failed or timed out: wait until Defender's state moves (its own update landing) or the busy bound
+                    $tw = Get-Date
+                    while (((Get-Date) - $tw).TotalSeconds -lt $BusyWaitSec -and (Get-Date) -lt $deadline) {
+                        Start-Sleep -Milliseconds ([int]($PollSec * 1000))
+                        $n = Get-DefenderFingerprint
+                        if ($n.text -ne $fp.text) { $rec.changes++; $fp = $n; break }
+                        $fp = $n
+                    }
+                    continue
+                }
+                # the last MpCmdRun exited 0: nothing may change for $StableSec after it
+                $fp = Get-DefenderFingerprint
+                $since = Get-Date; $stable = $false
+                while ($true) {
+                    if (((Get-Date) - $since).TotalSeconds -ge $StableSec) { $stable = $true; break }
+                    if ((Get-Date) -ge $deadline) { break }
                     Start-Sleep -Milliseconds ([int]($PollSec * 1000))
                     $n = Get-DefenderFingerprint
-                    if ($n.text -ne $fp.text) { $rec.changes++; $fp = $n; break }
+                    if ($n.text -ne $fp.text) { $rec.changes++; $since = Get-Date }
                     $fp = $n
                 }
-                continue
+                if ($stable -and (Test-DefenderSignaturesCurrent $fp.versions $MaxAgeDays)) { $rec.stable = $true; $rec.current = $true; break }
+                # not stable by the deadline (the loop top records `bounded`), or stable but not current: run it again
             }
-            # the last MpCmdRun exited 0: nothing may change for $StableSec after it
-            $fp = Get-DefenderFingerprint
-            $since = Get-Date; $stable = $false
-            while ($true) {
-                if (((Get-Date) - $since).TotalSeconds -ge $StableSec) { $stable = $true; break }
-                if ((Get-Date) -ge $deadline) { break }
-                Start-Sleep -Milliseconds ([int]($PollSec * 1000))
-                $n = Get-DefenderFingerprint
-                if ($n.text -ne $fp.text) { $rec.changes++; $since = Get-Date }
-                $fp = $n
-            }
-            if ($stable -and (Test-DefenderSignaturesCurrent $fp.versions $MaxAgeDays)) { $rec.stable = $true; $rec.current = $true; break }
-            # not stable by the deadline (the loop top records `bounded`), or stable but not current: run it again
         }
     } catch { $rec.error = $_.Exception.Message }
     try {
@@ -1026,7 +1033,7 @@ function Wait-DefenderIdle([string]$OutDir = '', [int]$UpdateTimeoutSec = 300, [
     Log ("defender idle: signatures {0} -> {1} (engine {2} -> {3}, age {4} -> {5} d); MpCmdRun {6}; {7} after {8} change(s); waited {9} s{10}" -f
         $rec.before.av_signature, $rec.after.av_signature, $rec.before.engine, $rec.after.engine, $rec.before.av_signature_age,
         $rec.after.av_signature_age, $(if ($att) { $att } else { 'not run' }),
-        $(if ($rec.stable -and $rec.current) { "stable $StableSec s, signatures current" } elseif ($rec.bounded) { "NOT settled (bound $MaxWaitSec s, current=$($rec.current))" } else { 'NOT settled' }),
+        $(if ($Offline) { 'offline (skipped update loop)' } elseif ($rec.stable -and $rec.current) { "stable $StableSec s, signatures current" } elseif ($rec.bounded) { "NOT settled (bound $MaxWaitSec s, current=$($rec.current))" } else { 'NOT settled' }),
         $rec.changes, $rec.waited_sec, $(if ($rec.error) { ' !! ' + $rec.error }))
     $rec
 }

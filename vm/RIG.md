@@ -153,10 +153,14 @@ and `<prefix>null<n>` with one (§4a).
    step 3 (`pre[].launch`), with `pre_uninstall` removed with its vendor uninstaller as in step 5
    (`pre[].uninstall`). Then `plant_pre` (§4b).
 0b. **Defender signature idle** (phase `defender-idle`, right before `arp0` / `lists 0` / `snap 0`, app and null
-   runs alike; `riglib.ps1` `Wait-DefenderIdle`; ruling 2026-11-18, section 12.7): Defender signature updates are
-   triggered until the last one succeeds, the state holds still for 60 s and the signatures are current (at most
-   600 s; details in 12.7). The versions are recorded at `snap 0` and
-   `snap 2` (`run.json` `defender`).
+   runs alike; `riglib.ps1` `Wait-DefenderIdle`; ruling 2026-11-18, section 12.7): on online runs Defender signature
+   updates are triggered until the last one succeeds, the state holds still for 60 s and the signatures are current
+   (at most 600 s; details in 12.7). On offline runs (`rig.ps1 -Offline`, explicit switch only with no env-var default;
+   default in `rig-c1-campaign.ps1`, opt-out `-Online`), the host disconnects `nic1` before boot (`modifyvm --cableconnected1 off`
+   for offline snapshots, `controlvm setlinkstate1 off` right after `startvm` for live snapshots, explicit
+   `setlinkstate1 on|off` under `-NoRestore`), and `Wait-DefenderIdle -Offline` records `before`/`after` versions and
+   copies logs without running the 600 s `MpCmdRun` retry loop. `run.json` records `network_mode` (`offline` or `online`),
+   and the versions are recorded at `snap 0` and `snap 2` (`run.json` `defender`).
 1. `lists 0`, `snap 0` (clean, from `rig-base`).
 2. Install silently. Record `install_start`, `install_end`, exit code and `ran_as`: `elevated` (the agent's token)
    or, for apps with `install_il = 'medium'` (`vscode-user`, a per-user install), `medium`: the installer is
@@ -1601,10 +1605,19 @@ The user's ruling was a proper fix and a full rerun. The fix has three parts.
      `C:\Windows\Temp\MpCmdRun.log` for SYSTEM) as `defender-MpCmdRun[-windir].log`, and the Defender service's newest
      `%ProgramData%\Microsoft\Windows Defender\Support\MPLog-*.log` (its update events; read shared, the last 8 MB) as
      `defender-MPLog.log`; `defender.idle.logs` lists them.
-   - The phase never throws and never blocks a run. If the guest has no network, MpCmdRun fails or times out and
-     `run.json` `defender.idle` records it in `attempts`, together with `stable`, `current`, `bounded`, `updated`,
-     `changes` and `waited_sec`. The job timeouts leave room: an app or null run took 4-6 min in gate5 and the wait
-     adds at most about 10 min (app job 5400 s, null job 2400 s).
+   - The phase never throws and never blocks a run. If the guest has no network on an online run, MpCmdRun fails or
+     times out and `run.json` `defender.idle` records it in `attempts`, together with `stable`, `current`, `bounded`,
+     `updated`, `changes` and `waited_sec`. On an explicit `-Offline` run (`rig.ps1 -Offline`, default in
+     `rig-c1-campaign.ps1` with `-Online` opt-out; host disconnects `nic1` via `modifyvm --cableconnected1 off` or
+     `controlvm setlinkstate1 off` so stale `rig-base` snapshots cannot pull a 31-day Defender engine/signature update
+     whose `mpcache` rebuild causes ~6.3 GiB of 1 MiB differencing-VDI write amplification), `Wait-DefenderIdle -Offline`
+     sets `offline: true`, `stable: true`, `bounded: false`, records `before`/`after` versions, copies Defender logs,
+     and returns immediately with `attempts: []`. `run.json`, `m4-build.json` and `summary.json` record `network_mode`
+     (`offline` or `online`); `truth/m4.sh` labels legacy runs without `network_mode` (e.g. Night-1 runs) as
+     `"unrecorded"` and reports run lists and per-app rows by mode. Snapshot-taking paths (`Save-BaseSnapshot`,
+     `rig-m3.ps1`, `rig-m3-recover.ps1`, `setup-m2-base.ps1`, `rig-consent-checks.ps1`) call `Assert-VmNetworkConnected`
+     and refuse to take a snapshot while `cableconnected1=off`. The job timeouts leave room: an app or null run took
+     4-6 min in gate5 and the online wait adds at most about 10 min (app job 5400 s, null job 2400 s).
    - The versions (`av_signature`, `as_signature`, `engine`, `platform`, plus `source` and `error`) are recorded:
      `snap0` is read in the `snap0` phase before the capture, `snap2` in the `snap2` phase after the capture.
 3. **Detection.** `truth/m1b.sh` copies `run.json` `defender` into `runs/<run>.json` in runsum (`defender_record`).

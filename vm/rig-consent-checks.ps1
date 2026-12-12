@@ -99,6 +99,7 @@ try {
             $null = Invoke-GuestJob -Text '& shutdown.exe /s /t 10 /d p:4:1 /c "consent checks snapshot"' -Name 'poweroff' -TimeoutSec 120
             $st = Wait-VmState @('poweroff', 'aborted') 300
             Write-RigLog "VM state after shutdown: $st"
+            Assert-VmNetworkConnected -Vm $CcVm
             $r = Invoke-VBox @('snapshot', $CcVm, 'take', 'cc-ime-ja', '--description', 'rig-base + Japanese language features + Microsoft IME as the default input method (consent checks 1); delete after use')
             Write-RigLog "snapshot take cc-ime-ja: exit $($r.code) $($r.out -join ' ')"
             if ($r.code -ne 0) { throw 'snapshot take failed' }
