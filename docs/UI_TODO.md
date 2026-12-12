@@ -464,3 +464,32 @@ The real Claude and Codex executables each answered one short question through P
    `bins/purge-ui/src/screens/pipeline.rs` (`ui.reg(Id("Step", k as u32 + 1), ..., Role::Entry("StepperHost"), &name, ...)`),
    a row can be declared to screen readers with an empty accessible name when the step label is empty.
    Flagged by a review; not yet checked with a screen reader.
+
+## Fable reviews of 1.1.1 and 1.1.2 (2026-12-12), deferred by user
+
+Both releases reviewed sound; the user put these lows for later.
+
+1. **Counts disagree in a mixed expired user-data dialog.** With 2 items and 1 backup of 2 files the
+   instruction and button say 3, the summary says "3 expired items and 2 backup files", the checkbox and
+   heading say 4. Wording only; everything deleted is listed. Reachable through Empty quarantine on
+   sessions without a scan copy. `bins/purge-broker/src/consent/view.rs:1572-1597`, `:1643-1656`.
+2. **One undrawable unit blocks the whole user-data dialog without saying why.** A user-data-only request
+   then answers `consent_declined` with no dialog; the reason is only in the consent log. Safe, but the
+   user can't tell why the items never delete. `bins/purge-broker/src/purge.rs:492`, `dialog.rs:142`.
+3. **Upgrade codes are now Tier-A scan evidence for every MSI program** (#38 fills them from
+   Installer\UpgradeCodes; `arp.rs:460-469` → `purge-harvest/src/tokens.rs:190` →
+   `purge-model/src/evidence.rs:522`). Guards hold in code; add one MSI app to the next VM run.
+4. **Inventory reads walk both HKLM UpgradeCodes trees** (`crates/purge-inventory/src/arp.rs:220-230`),
+   thousands of keys with Visual Studio installed. Check first-frame and harvest timing.
+5. **A collapsed Leftovers group can tick user-data rows unseen** (`crates/purge-ui-model/src/leftovers/mod.rs:922`).
+   Reversible (quarantine). Option: expand the group when its box ticks a user-data row.
+6. **The group box re-ticks rows an assistant warning unticked, now including user data**, and drops their
+   "Tick again" marker (`mod.rs:949`; pinned by a test). Same as before for ordinary rows.
+7. **Pressing a row's checkbox paints the whole row pressed** (`bins/purge-ui/src/screens/leftovers.rs:1821`).
+   Deliberate; confirm the look.
+8. **The painted hover walk check samples fixed offsets** (`bins/purge-ui/src/script_steps.rs:233-236`);
+   derive them from layout constants.
+9. **Update pairing misses or over-pairs in rare cases:** a same-major sibling installed while the old one is
+   removed outside Purge (non-MSI, or no publisher on the first run after 1.1.0) hides that removal's
+   leftover offer; two-part versions under a new key (24.08 → 24.09) still show as removed; a nil upgrade
+   code on one side blocks pairing. `bins/purge-engine/src/stdio.rs:351-399`.
