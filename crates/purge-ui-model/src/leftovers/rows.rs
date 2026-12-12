@@ -354,23 +354,20 @@ impl LeftoversModel {
         let g = self.groups.get(group)?;
         let members: Vec<&LeftoverItem> = g.items.iter().map(|&i| &self.items[i]).collect();
         let checked_count = members.iter().filter(|i| i.checked).count();
-        let can_tick = self.group_can_tick(group);
         let eligible = self.group_eligible(group);
-        // The box's state counts the rows the list shows: a hidden weak match neither empties nor
-        // fills it (its first click shows them, `toggle_group`).
-        // Mixed when rows the box does not tick (user data, suggestions with their own gates)
-        // stay unticked beside ticked ones: they count toward the state, not toward the click.
-        let selectable: Vec<&LeftoverItem> = members
+        let can_tick = !eligible.is_empty();
+        // The box's state counts the eligible rows the list shows: a hidden weak match neither
+        // empties nor fills it (its first click shows them, `toggle_group`).
+        let visible_eligible: Vec<&LeftoverItem> = eligible
             .iter()
-            .copied()
-            .filter(|i| i.selectable() && !i.is_tidy_up())
+            .map(|&i| &self.items[i])
             .filter(|i| self.weak_shown(group) || !i.is_weak())
             .collect();
-        let checked = if !can_tick || selectable.is_empty() {
+        let checked = if !can_tick || visible_eligible.is_empty() {
             Some(false)
-        } else if selectable.iter().all(|i| i.checked) {
+        } else if visible_eligible.iter().all(|i| i.checked) {
             Some(true)
-        } else if selectable.iter().any(|i| i.checked) {
+        } else if visible_eligible.iter().any(|i| i.checked) {
             None
         } else {
             Some(false)
@@ -403,11 +400,7 @@ impl LeftoversModel {
             // eligible keeps it, disabled, with the reason.
             tick_visible: g.kind != GroupKind::TidyUp,
             tick_enabled: can_tick,
-            tick_tip: (!can_tick).then_some(if selectable.is_empty() {
-                text::group_tick_tip(g.kind)
-            } else {
-                text::GROUP_TICK_OWN
-            }),
+            tick_tip: (!can_tick).then_some(text::group_tick_tip(g.kind)),
             is_section: g.is_section,
             kind: g.kind,
         })

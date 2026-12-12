@@ -522,6 +522,43 @@ pub(crate) fn delete_outline_frame(app: &PurgeApp, p: &Painter) -> Option<Result
     )
 }
 
+/// Samples the painted row or group-header background while the pointer rests on its checkbox
+/// (`ItemTick` / `GroupTick`), verifying the row fill stays lit (`pal.hover`) with no hover
+/// flicker between the row and its tick.
+pub(crate) fn leftovers_hover_frame(app: &PurgeApp, p: &Painter) -> Option<Result<String, String>> {
+    let hover = app.hover?;
+    let (row_id, sample_dx) = match hover.0 {
+        // Item row has a 34 DIP empty left margin before the checkbox (`8 + COL + CELL_GAP`).
+        "ItemTick" => (Id("Item", hover.1), 15.0),
+        // Group header has an 11 DIP blank gap between the chevron (`x+24`) and tick (`x+35`).
+        "GroupTick" => (Id("Group", hover.1), 29.5),
+        _ => return None,
+    };
+    let row = app.ctl(row_id)?;
+    if row.role == Role::Item(true) || row.rect.w < 40.0 || row.rect.h < 24.0 {
+        return None;
+    }
+    let sx = ((row.rect.x + sample_dx) * p.scale).floor() as i32;
+    let sy = (row.rect.cy() * p.scale).floor() as i32;
+    if sx < 0 || sy < 0 || sx >= p.bmp.width as i32 || sy >= p.bmp.height as i32 {
+        return Some(Err(format!(
+            "hover sample ({sx}, {sy}) out of bounds for {hover:?}"
+        )));
+    }
+    let at = (sy as usize * p.bmp.width as usize + sx as usize) * 4;
+    let got = [p.bmp.pixels[at + 2], p.bmp.pixels[at + 1], p.bmp.pixels[at]];
+    let want_rgb = app.pal.hover;
+    Some(
+        want(
+            got == want_rgb,
+            format!(
+                "hovering {hover:?} painted row {row_id:?} pixel {got:?}, expected pal.hover {want_rgb:?}"
+            ),
+        )
+        .map(|()| format!("hovering {hover:?} kept row {row_id:?} fill at pal.hover")),
+    )
+}
+
 fn delete_outline_step(name: &'static str, checkbox: Id) -> Step {
     // Each of these ids has one focus stop. Key use shows the ring without toggling the option.
     let act: fn(&mut PurgeApp, &mut Cx<'_, ()>) = if checkbox == id("AlsoBackups") {
@@ -2488,6 +2525,73 @@ pub fn steps() -> Vec<Step> {
             app.event(cx, Event::Contrast(false));
             leftovers_scroll(app, false);
         }),
+        Step {
+            name: "leftovers-hover-item-tick",
+            act: |app, cx| {
+                app.leftovers_hover_check = None;
+                let selected = app.model.flow.leftovers.selected().copied();
+                let found = app.ctls.iter().find_map(|c| {
+                    if c.id.0 != "ItemTick" || c.disabled || c.rect.w <= 0.0 || c.rect.h <= 0.0 {
+                        return None;
+                    }
+                    let idx = c.id.1.checked_sub(1)? as usize;
+                    let item = app.model.flow.leftovers.items().get(idx)?;
+                    if selected == Some(item.candidate_id) {
+                        return None;
+                    }
+                    let row = app.ctl(Id("Item", c.id.1))?;
+                    (row.rect.h >= 40.0 && row.rect.w >= 60.0).then_some((c.id.1, c.rect))
+                });
+                if let Some((n, rect)) = found {
+                    app.note = n.to_string();
+                    app.event(
+                        cx,
+                        Event::PointerMove {
+                            x: rect.cx(),
+                            y: rect.cy(),
+                        },
+                    );
+                } else {
+                    app.note.clear();
+                }
+            },
+            check: |app| {
+                let n: u32 = app
+                    .note
+                    .parse()
+                    .map_err(|_| "no visible unselected ItemTick to hover")?;
+                want(
+                    app.hover == Some(Id("ItemTick", n)),
+                    format!("expected hover on ItemTick({n}), got {:?}", app.hover),
+                )?;
+                app.leftovers_hover_check
+                    .clone()
+                    .ok_or("no painted row hover check for ItemTick")?
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "leftovers-hover-group-tick",
+            act: |app, cx| {
+                app.leftovers_hover_check = None;
+                if let Some(tick) = app.ctl(Id("GroupTick", 1)).filter(|c| !c.disabled) {
+                    let (x, y) = (tick.rect.cx(), tick.rect.cy());
+                    app.event(cx, Event::PointerMove { x, y });
+                }
+            },
+            check: |app| {
+                want(
+                    app.hover == Some(Id("GroupTick", 1)),
+                    format!("expected hover on GroupTick(1), got {:?}", app.hover),
+                )?;
+                app.leftovers_hover_check
+                    .clone()
+                    .ok_or("no painted header hover check for GroupTick")?
+            },
+            settle: 250,
+            early: false,
+        },
         Step {
             name: "leftovers-tick-and-evidence",
             act: |app, cx| {
@@ -14105,12 +14209,27 @@ fn uninstall_step4_steps() -> Vec<Step> {
                         .any(|&i| l.items()[i].look != purge_ui_model::leftovers::Look::Safe),
                     "the group has a row that is not Safe",
                 )?;
+                want(
+                    eligible.iter().any(|&i| l.items()[i].is_user_data()),
+                    "the group box includes user-data rows",
+                )?;
+                want(
+                    eligible.iter().any(|&i| l.items()[i].never_preselected()),
+                    "the group box includes never-preselected suggestion rows",
+                )?;
                 let c = app.ctl(Id("GroupTick", 1)).ok_or("no group box")?;
+                want(
+                    c.role == Role::Check(Some(true)),
+                    format!("expected checked group box, got {:?}", c.role),
+                )?;
                 want(
                     c.label.starts_with("Tick all eligible items in "),
                     format!("the box is named {:?}", c.label),
                 )?;
-                Ok(format!("{} ticked, Likely included", eligible.len()))
+                Ok(format!(
+                    "{} ticked, Likely, user data and suggestions included",
+                    eligible.len()
+                ))
             },
             settle: 600,
             early: false,
