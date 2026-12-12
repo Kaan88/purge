@@ -385,15 +385,6 @@ fn run_inner(
             let _ = write!(env.stdout, "{USAGE}");
             Exit::Ok
         }
-        Invocation::NotImplemented(cmd, _) => {
-            let _ = writeln!(
-                env.stderr,
-                "purge-engine {}: not implemented yet (milestone {})",
-                cmd.name(),
-                cmd.milestone()
-            );
-            Exit::NotImplemented
-        }
         Invocation::Inventory(a) => inventory(&a, env, started),
         Invocation::Harvest(a) => with_local_build(env, |env| harvest(&a, env, started)),
         Invocation::Uninstall(a) => with_local_build(env, |env| uninstall(&a, env, started)),

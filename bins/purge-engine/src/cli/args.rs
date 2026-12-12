@@ -4,8 +4,7 @@
 //! Options are `--name value` or `--name=value`; `-o` is the short form of `--out`. An option given twice,
 //! an unknown option, a missing value and a missing or extra positional argument are usage errors (exit
 //! code 2). `quarantine purge` takes lists: `--ids` and `--confirm-user-data` take every following
-//! argument up to the next option. `kb lint` accepts `--fp` more than once. Verbs of later milestones
-//! are recognised, their arguments are not interpreted, and they report "not implemented" (exit code 1).
+//! argument up to the next option. `kb lint` accepts `--fp` more than once.
 //!
 //! The executor verbs (`exec`, `undo`, `journal`, `quarantine`, `plan from-targets`) are parsed in every
 //! build, so a usage error is reported the same way everywhere; only a `rig-exec` build runs them
@@ -414,8 +413,6 @@ pub enum Invocation {
     Version,
     /// `--help`.
     Help,
-    /// A command of a later milestone, with its arguments (not interpreted).
-    NotImplemented(Command, Vec<String>),
     /// `--stdio`.
     Stdio,
     /// `inventory`.

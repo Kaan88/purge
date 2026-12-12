@@ -3,15 +3,20 @@
 //!
 //! Every pack file given on the command line is parsed and checked by `purge_kb::lint_json` against
 //! the deny list of a sample system (`GuardEnv::sample`), so the verdict is identical on every
-//! machine and in CI. When `--baselines <dir-or-file>` is given, every rule of each valid pack
-//! (`leftovers`, `parent_if_empty`, `protect`, `user_data`, `file_assoc`) is also streamed against
-//! each clean-Windows baseline (`*.tsv.gz` / `*.tsv`). When `--fp <fp.json>` is given, every rule
-//! is checked against each footprint whose app the pack does not apply to (`!x_kb::applies`), so a
-//! pack rule that would match another app's Tier A item is rejected.
+//! machine and in CI. When `--baselines <dir-or-file>` is given, every raising rule (`leftovers`,
+//! `parent_if_empty`, `file_assoc`, `vendor_aliases`) and `user_data` rule of each valid pack is
+//! streamed against each clean-Windows baseline (`*.tsv.gz` / `*.tsv`). When `--fp <fp.json>` is
+//! given, those rules are also checked against each footprint whose app the pack does not apply to
+//! (`!x_kb::applies`), so a pack rule that would match another app's Tier A item is rejected.
+//!
+//! `protect` rules are not flagged against baselines or other apps' footprints: they only add a
+//! hard `DenyListed` blocker to prevent deletion (following `purge_kb::lint`'s protective-rule
+//! intent), so naming a shared location or sibling app's folder in `protect` is safe by design.
 //!
 //! Files are read here, never by `purge-kb`, and nothing read here enters any `PackSet` a scan
 //! uses (I6, I10). Any lint error, conflict or unreadable input exits with [`Exit::Usage`] (2).
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io::Write;
@@ -20,6 +25,7 @@ use std::path::{Path, PathBuf};
 use purge_guard::canon::GuardEnv;
 use purge_guard::deny::DenyList;
 use purge_guard::prefix;
+use purge_identity::tokenizer::vendor_key;
 use purge_index::baseline::{
     Baseline, BaselineRecord, SID_PLACEHOLDER, normalised_key, normalised_path,
 };
@@ -44,6 +50,69 @@ const SHARED_SOFTWARE_KEYS: [&str; 6] = [
     "registeredapplications",
     "wow6432node",
 ];
+
+/// Structural container keys directly under `Classes` that are not ProgIDs.
+const NON_PROGID_CLASSES_CONTAINERS: [&str; 17] = [
+    "wow6432node",
+    "clsid",
+    "interface",
+    "typelib",
+    "appid",
+    "appusermodelid",
+    "applications",
+    "systemfileassociations",
+    "directory",
+    "drive",
+    "folder",
+    "allfilesystemobjects",
+    "desktopbackground",
+    "libraryfolder",
+    "installer",
+    "mime",
+    "local settings",
+];
+
+/// Filesystem bases under which `FS-APPDATA` and `FS-VENDORPARENT` match top-level vendor folders.
+const FS_VENDOR_BASES: [&str; 8] = [
+    "c:\\users\\<user>\\appdata\\roaming\\",
+    "c:\\users\\<user>\\appdata\\local\\",
+    "c:\\users\\<user>\\appdata\\locallow\\",
+    "c:\\programdata\\",
+    "c:\\program files\\",
+    "c:\\program files (x86)\\",
+    "c:\\users\\<user>\\appdata\\roaming\\microsoft\\windows\\start menu\\programs\\",
+    "c:\\programdata\\microsoft\\windows\\start menu\\programs\\",
+];
+
+/// Direct children of an app-data base that `FS-APPDATA` skips as shared containers (not owned by a
+/// single app's footprint when checking `vendor_aliases` against another app's paths).
+const FS_FOOTPRINT_VENDOR_SKIPPED: [&str; 13] = [
+    "microsoft",
+    "windows",
+    "packages",
+    "temp",
+    "programs",
+    "virtualstore",
+    "package cache",
+    "application data",
+    "desktop",
+    "documents",
+    "start menu",
+    "templates",
+    "favorites",
+];
+
+/// Registry bases under which `REG-SOFTWARE` matches top-level vendor keys.
+const REG_VENDOR_BASES: [&str; 4] = [
+    "hklm\\software\\",
+    "hklm\\software\\wow6432node\\",
+    "hku\\<sid>\\software\\",
+    "hku\\<sid>\\software\\wow6432node\\",
+];
+
+/// Direct children of a `Software` base that `REG-SOFTWARE` skips as vendor containers when
+/// attributing footprint keys to another app.
+const REG_FOOTPRINT_VENDOR_SKIPPED: [&str; 3] = ["classes", "wow6432node", "microsoft"];
 
 /// Where a conflicting item came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,11 +140,11 @@ pub struct Conflict {
     pub pack_id: String,
     /// Where in the pack the conflicting rule sits.
     pub field: Field,
-    /// A concise rendering of the rule (template, value or ProgID prefix).
+    /// A concise rendering of the rule (template, value, alias or ProgID prefix).
     pub rule: String,
     /// Which baseline or footprint held the conflicting item.
     pub source: ConflictSource,
-    /// What kind of item conflicted (`key`, `value`, `dir`, `file`, `root`, `progid`).
+    /// What kind of item conflicted (`key`, `value`, `dir`, `file`, `root`, `progid`, `vendor`).
     pub item_kind: &'static str,
     /// The conflicting item, in normalised baseline form.
     pub item: String,
@@ -359,9 +428,12 @@ fn check_compiled_against_baseline_file(
 struct PathPattern {
     base_segs: Vec<&'static str>,
     rule_segs: Vec<Segment>,
-    /// Pre-folded `base_segs` + leading literal `rule_segs`, joined with `\`.
+    /// Pre-folded `base_segs` + leading literal `rule_segs` whose `prefix::fold` equals
+    /// `to_lowercase()`, joined with `\`.
     literal_prefix: String,
-    /// Index in `rule_segs` of the first non-literal segment (`rule_segs.len()` if fully literal).
+    /// Index in `rule_segs` of the first segment that is variable or has folding differences
+    /// between `prefix::fold` and `to_lowercase()` (`rule_segs.len()` if all segments are in
+    /// `literal_prefix`).
     tail_start: usize,
 }
 
@@ -371,9 +443,14 @@ impl PathPattern {
         let mut tail_start = 0;
         for seg in rule_segs {
             if let Some(lit) = seg.literal() {
-                literal_prefix.push('\\');
-                literal_prefix.push_str(&prefix::fold(lit));
-                tail_start += 1;
+                let folded = prefix::fold(lit);
+                if folded == lit.to_lowercase() {
+                    literal_prefix.push('\\');
+                    literal_prefix.push_str(&folded);
+                    tail_start += 1;
+                } else {
+                    break;
+                }
             } else {
                 break;
             }
@@ -440,7 +517,7 @@ impl PathPattern {
     }
 }
 
-/// Registry key pattern with optional 64-bit / non-WOW6432Node twin spellings.
+/// Registry key pattern with optional 64-bit / 32-bit twin spellings.
 #[derive(Debug, Clone)]
 struct KeyPatterns {
     primary: PathPattern,
@@ -493,84 +570,126 @@ fn is_lit_ci(seg: &Segment, word: &str) -> bool {
     seg.literal().is_some_and(|l| l.eq_ignore_ascii_case(word))
 }
 
+fn first_is_shared_or_var(segs: &[Segment]) -> bool {
+    segs.first().is_none_or(|s| match s.literal() {
+        Some(lit) => SHARED_SOFTWARE_KEYS.contains(&prefix::fold(lit).as_str()),
+        None => true,
+    })
+}
+
+/// Normalises a registry [`Template`] case-insensitively using the same rules as
+/// `purge_index::baseline::normalise_key` and `key_forms`: `Classes` and `WOW6432Node` are
+/// recognised regardless of casing even when `PlaceToken::split_prefix` parsed a shorter token
+/// (such as `HKCU\Software\classes\...` or `HKLM\SOFTWARE\Wow6432Node\Classes\...`).
 fn compile_key_patterns(template: &Template) -> Option<KeyPatterns> {
     let segs = template.segments();
     match template.base() {
-        PlaceToken::HklmSoftware => Some(KeyPatterns {
-            primary: PathPattern::new(&["hklm", "software"], segs),
-            baseline_twin: None,
-            footprint_twin: None,
-        }),
-        PlaceToken::HklmSoftwareWow => {
-            if segs.first().is_some_and(|s| is_lit_ci(s, "Classes")) {
-                let tail = &segs[1..];
-                let twin = PathPattern::new(&["hklm", "software", "classes"], tail);
-                Some(KeyPatterns {
-                    primary: PathPattern::new(
-                        &["hklm", "software", "classes", "wow6432node"],
-                        tail,
-                    ),
-                    baseline_twin: Some(twin.clone()),
-                    footprint_twin: Some(twin),
-                })
-            } else {
-                let twin = PathPattern::new(&["hklm", "software"], segs);
-                let shared_for_fp = segs.first().is_none_or(|s| match s.literal() {
-                    Some(lit) => SHARED_SOFTWARE_KEYS.contains(&prefix::fold(lit).as_str()),
-                    None => true,
-                });
-                Some(KeyPatterns {
-                    primary: PathPattern::new(&["hklm", "software", "wow6432node"], segs),
-                    baseline_twin: Some(twin.clone()),
-                    footprint_twin: shared_for_fp.then_some(twin),
-                })
-            }
-        }
-        PlaceToken::HklmClasses => {
-            let primary = PathPattern::new(&["hklm", "software", "classes"], segs);
-            let twin = segs
-                .first()
-                .is_some_and(|s| is_lit_ci(s, "WOW6432Node"))
-                .then(|| PathPattern::new(&["hklm", "software", "classes"], &segs[1..]));
-            Some(KeyPatterns {
-                primary,
-                baseline_twin: twin.clone(),
-                footprint_twin: twin,
-            })
-        }
-        PlaceToken::HkcuSoftware => {
-            if segs.len() >= 2
-                && is_lit_ci(&segs[0], "WOW6432Node")
-                && is_lit_ci(&segs[1], "Classes")
-            {
-                let tail = &segs[2..];
-                let twin = PathPattern::new(&["hku", "<sid>_classes"], tail);
-                Some(KeyPatterns {
-                    primary: PathPattern::new(&["hku", "<sid>_classes", "wow6432node"], tail),
-                    baseline_twin: Some(twin.clone()),
-                    footprint_twin: Some(twin),
-                })
-            } else {
-                Some(KeyPatterns {
-                    primary: PathPattern::new(&["hku", "<sid>", "software"], segs),
-                    baseline_twin: None,
-                    footprint_twin: None,
-                })
-            }
-        }
-        PlaceToken::HkcuClasses => {
-            let primary = PathPattern::new(&["hku", "<sid>_classes"], segs);
-            let twin = segs
-                .first()
-                .is_some_and(|s| is_lit_ci(s, "WOW6432Node"))
-                .then(|| PathPattern::new(&["hku", "<sid>_classes"], &segs[1..]));
-            Some(KeyPatterns {
-                primary,
-                baseline_twin: twin.clone(),
-                footprint_twin: twin,
-            })
-        }
+        PlaceToken::HklmSoftware => compile_hklm_software(segs),
+        PlaceToken::HklmSoftwareWow => compile_hklm_wow(segs),
+        PlaceToken::HklmClasses => Some(compile_hklm_classes(segs)),
+        PlaceToken::HkcuSoftware => Some(compile_hkcu_software(segs)),
+        PlaceToken::HkcuClasses => Some(compile_hkcu_classes(segs)),
         _ => None,
+    }
+}
+
+fn compile_hklm_software(segs: &[Segment]) -> Option<KeyPatterns> {
+    if segs.first().is_some_and(|s| is_lit_ci(s, "WOW6432Node")) {
+        return compile_hklm_wow(&segs[1..]);
+    }
+    if segs.first().is_some_and(|s| is_lit_ci(s, "Classes")) {
+        return Some(compile_hklm_classes(&segs[1..]));
+    }
+    let primary = PathPattern::new(&["hklm", "software"], segs);
+    // Shared/reflected keys under HKLM\SOFTWARE (Clients, RegisteredApplications, Policies,
+    // Microsoft) can be recorded under WOW6432Node in 32-bit footprints (`TypedTarget::key_path`).
+    let footprint_twin = first_is_shared_or_var(segs)
+        .then(|| PathPattern::new(&["hklm", "software", "wow6432node"], segs));
+    Some(KeyPatterns {
+        primary,
+        baseline_twin: None,
+        footprint_twin,
+    })
+}
+
+fn compile_hklm_wow(segs: &[Segment]) -> Option<KeyPatterns> {
+    if segs.first().is_some_and(|s| is_lit_ci(s, "Classes")) {
+        let tail = &segs[1..];
+        let twin = PathPattern::new(&["hklm", "software", "classes"], tail);
+        return Some(KeyPatterns {
+            primary: PathPattern::new(&["hklm", "software", "classes", "wow6432node"], tail),
+            baseline_twin: Some(twin.clone()),
+            footprint_twin: Some(twin),
+        });
+    }
+    let twin = PathPattern::new(&["hklm", "software"], segs);
+    let footprint_twin = first_is_shared_or_var(segs).then(|| twin.clone());
+    Some(KeyPatterns {
+        primary: PathPattern::new(&["hklm", "software", "wow6432node"], segs),
+        baseline_twin: Some(twin),
+        footprint_twin,
+    })
+}
+
+fn compile_hklm_classes(segs: &[Segment]) -> KeyPatterns {
+    if segs.first().is_some_and(|s| is_lit_ci(s, "WOW6432Node")) {
+        let tail = &segs[1..];
+        let twin = PathPattern::new(&["hklm", "software", "classes"], tail);
+        KeyPatterns {
+            primary: PathPattern::new(&["hklm", "software", "classes", "wow6432node"], tail),
+            baseline_twin: Some(twin.clone()),
+            footprint_twin: Some(twin),
+        }
+    } else {
+        KeyPatterns {
+            primary: PathPattern::new(&["hklm", "software", "classes"], segs),
+            baseline_twin: None,
+            footprint_twin: Some(PathPattern::new(
+                &["hklm", "software", "classes", "wow6432node"],
+                segs,
+            )),
+        }
+    }
+}
+
+fn compile_hkcu_software(segs: &[Segment]) -> KeyPatterns {
+    if segs.len() >= 2 && is_lit_ci(&segs[0], "WOW6432Node") && is_lit_ci(&segs[1], "Classes") {
+        let tail = &segs[2..];
+        let twin = PathPattern::new(&["hku", "<sid>_classes"], tail);
+        return KeyPatterns {
+            primary: PathPattern::new(&["hku", "<sid>_classes", "wow6432node"], tail),
+            baseline_twin: Some(twin.clone()),
+            footprint_twin: Some(twin),
+        };
+    }
+    if segs.first().is_some_and(|s| is_lit_ci(s, "Classes")) {
+        return compile_hkcu_classes(&segs[1..]);
+    }
+    KeyPatterns {
+        primary: PathPattern::new(&["hku", "<sid>", "software"], segs),
+        baseline_twin: None,
+        footprint_twin: None,
+    }
+}
+
+fn compile_hkcu_classes(segs: &[Segment]) -> KeyPatterns {
+    if segs.first().is_some_and(|s| is_lit_ci(s, "WOW6432Node")) {
+        let tail = &segs[1..];
+        let twin = PathPattern::new(&["hku", "<sid>_classes"], tail);
+        KeyPatterns {
+            primary: PathPattern::new(&["hku", "<sid>_classes", "wow6432node"], tail),
+            baseline_twin: Some(twin.clone()),
+            footprint_twin: Some(twin),
+        }
+    } else {
+        KeyPatterns {
+            primary: PathPattern::new(&["hku", "<sid>_classes"], segs),
+            baseline_twin: None,
+            footprint_twin: Some(PathPattern::new(
+                &["hku", "<sid>_classes", "wow6432node"],
+                segs,
+            )),
+        }
     }
 }
 
@@ -598,6 +717,13 @@ struct ValueRule {
     rule_text: String,
     patterns: KeyPatterns,
     value_folded: String,
+    value_lower: String,
+}
+
+impl ValueRule {
+    fn matches_name(&self, folded_name: &str) -> bool {
+        self.value_folded == folded_name || self.value_lower == folded_name.to_lowercase()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -605,9 +731,84 @@ struct ProgIdRule {
     field: Field,
     rule_text: String,
     prefix_folded: String,
+    prefix_lower: String,
 }
 
-/// All rules of one validated [`Pack`], compiled for fast matching against baselines and footprints.
+impl ProgIdRule {
+    fn matches_progid(&self, folded_progid: &str) -> bool {
+        folded_progid.starts_with(self.prefix_folded.as_str())
+            || folded_progid
+                .to_lowercase()
+                .starts_with(self.prefix_lower.as_str())
+    }
+}
+
+/// A compiled `vendor_aliases` entry checked against top-level vendor folders/keys that
+/// `x_kb::with_pack_aliases` feeds to `FS-APPDATA`, `FS-VENDORPARENT`, and `REG-SOFTWARE`.
+#[derive(Debug, Clone)]
+struct VendorAliasRule {
+    field: Field,
+    rule_text: String,
+    alias_key: String,
+    alias_folded: String,
+    alias_lower: String,
+}
+
+impl VendorAliasRule {
+    fn new(field: Field, alias: &str) -> VendorAliasRule {
+        let trimmed = alias.trim();
+        VendorAliasRule {
+            field,
+            rule_text: format!("vendor alias {alias:?}"),
+            alias_key: vendor_key(trimmed),
+            alias_folded: prefix::fold(trimmed),
+            alias_lower: trimmed.to_lowercase(),
+        }
+    }
+
+    fn matches_name(&self, name: &str) -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        (!self.alias_key.is_empty() && vendor_key(trimmed) == self.alias_key)
+            || prefix::fold(trimmed) == self.alias_folded
+            || trimmed.to_lowercase() == self.alias_lower
+    }
+
+    /// Matches a registry vendor segment, including domain-style variants (`mozilla.org` for
+    /// `Mozilla`, matching `reg_software::vendor_variant`).
+    fn matches_reg_segment(&self, segment: &str) -> bool {
+        if self.matches_name(segment) {
+            return true;
+        }
+        if self.alias_key.is_empty() {
+            return false;
+        }
+        let mut stem = segment.trim();
+        for _ in 0..2 {
+            let Some((head, label)) = stem.rsplit_once('.') else {
+                break;
+            };
+            let is_label =
+                (2..=6).contains(&label.len()) && label.chars().all(|c| c.is_ascii_alphabetic());
+            if !is_label
+                || head.is_empty()
+                || head.ends_with(|c: char| c == '.' || c.is_whitespace())
+            {
+                break;
+            }
+            stem = head;
+            if vendor_key(stem) == self.alias_key {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// All conflict-checked rules of one validated [`Pack`], compiled for fast matching against
+/// baselines and footprints. (`protect` rules are omitted because they only block deletion.)
 #[derive(Debug, Clone)]
 struct CompiledPack {
     id: String,
@@ -615,6 +816,7 @@ struct CompiledPack {
     key_rules: Vec<KeyRule>,
     value_rules: Vec<ValueRule>,
     progid_rules: Vec<ProgIdRule>,
+    vendor_alias_rules: Vec<VendorAliasRule>,
 }
 
 impl CompiledPack {
@@ -623,6 +825,7 @@ impl CompiledPack {
         let mut key_rules = Vec::new();
         let mut value_rules = Vec::new();
         let mut progid_rules = Vec::new();
+        let mut vendor_alias_rules = Vec::new();
 
         for (i, rule) in pack.leftovers.iter().enumerate() {
             let field = Field::at("leftovers", i);
@@ -655,6 +858,7 @@ impl CompiledPack {
                             rule_text: format!("{:?} (value {:?})", tpl.to_string(), val_name),
                             patterns,
                             value_folded: prefix::fold(val_name),
+                            value_lower: val_name.to_lowercase(),
                         });
                     }
                 }
@@ -692,7 +896,10 @@ impl CompiledPack {
         };
 
         push_template("parent_if_empty", &pack.parent_if_empty, true);
-        push_template("protect", &pack.protect, false);
+        // `protect` rules are deliberately not flagged: they block scanners from removing a
+        // location, which may legitimately be a shared Windows location or a sibling app's folder
+        // (`crates/purge-kb/src/lint.rs`). `user_data` marks the app's own user-data folders and
+        // stays checked against baselines and other apps' footprints.
         push_template("user_data", &pack.user_data, false);
 
         for (i, assoc) in pack.file_assoc.iter().enumerate() {
@@ -700,7 +907,12 @@ impl CompiledPack {
                 field: Field::at("file_assoc", i),
                 rule_text: format!("progid prefix {:?}", assoc.progid_prefix),
                 prefix_folded: prefix::fold(&assoc.progid_prefix),
+                prefix_lower: assoc.progid_prefix.to_lowercase(),
             });
+        }
+
+        for (i, alias) in pack.vendor_aliases.iter().enumerate() {
+            vendor_alias_rules.push(VendorAliasRule::new(Field::at("vendor_aliases", i), alias));
         }
 
         CompiledPack {
@@ -709,6 +921,7 @@ impl CompiledPack {
             key_rules,
             value_rules,
             progid_rules,
+            vendor_alias_rules,
         }
     }
 
@@ -735,14 +948,16 @@ impl CompiledPack {
                 .roots
                 .iter()
                 .find_map(|root| {
-                    (rule.pattern.matches(root, exact, None)
-                        || rule.pattern.is_strictly_inside(root, None))
+                    let mapped = as_c_drive(root);
+                    (rule.pattern.matches(&mapped, exact, None)
+                        || rule.pattern.is_strictly_inside(&mapped, None))
                     .then(|| ("root", root.clone()))
                 })
                 .or_else(|| {
                     items.paths.iter().find_map(|path| {
+                        let mapped = as_c_drive(path);
                         rule.pattern
-                            .matches(path, exact, None)
+                            .matches(&mapped, exact, None)
                             .then(|| ("path", path.clone()))
                     })
                 });
@@ -769,12 +984,9 @@ impl CompiledPack {
                     .then(|| ("key", key.clone()))
                 })
                 .or_else(|| {
-                    if rule.parent_if_empty {
-                        return None;
-                    }
                     items.values.iter().find_map(|(key, name)| {
                         rule.patterns
-                            .matches_footprint(key, false)
+                            .matches_footprint(key, exact)
                             .then(|| ("value", format_value(key, name)))
                     })
                 });
@@ -795,7 +1007,7 @@ impl CompiledPack {
                 .values
                 .iter()
                 .find_map(|(key, name)| {
-                    (*name == rule.value_folded && rule.patterns.matches_footprint(key, true))
+                    (rule.matches_name(name) && rule.patterns.matches_footprint(key, true))
                         .then(|| ("value", format_value(key, name)))
                 })
                 .or_else(|| {
@@ -822,16 +1034,60 @@ impl CompiledPack {
                 .progids
                 .iter()
                 .find_map(|progid| {
-                    progid
-                        .starts_with(rule.prefix_folded.as_str())
+                    rule.matches_progid(progid)
                         .then(|| ("progid", progid.clone()))
                 })
                 .or_else(|| {
                     items.owned_keys.iter().find_map(|key| {
                         classes_progid(key)
-                            .filter(|p| p.starts_with(rule.prefix_folded.as_str()))
+                            .filter(|p| rule.matches_progid(p))
                             .map(|_| ("key", key.clone()))
                     })
+                });
+            if let Some((item_kind, item)) = hit {
+                out.push(Conflict {
+                    pack_id: self.id.clone(),
+                    field: rule.field.clone(),
+                    rule: rule.rule_text.clone(),
+                    source: source(),
+                    item_kind,
+                    item,
+                });
+            }
+        }
+
+        for rule in &self.vendor_alias_rules {
+            let hit = items
+                .vendors
+                .iter()
+                .find_map(|vendor| {
+                    rule.matches_name(vendor)
+                        .then(|| ("vendor", vendor.clone()))
+                })
+                .or_else(|| {
+                    items.roots.iter().chain(&items.paths).find_map(|path| {
+                        let mapped = as_c_drive(path);
+                        let (base, seg) = fs_vendor_top_segment(&mapped)?;
+                        if FS_FOOTPRINT_VENDOR_SKIPPED.contains(&seg) {
+                            return None;
+                        }
+                        rule.matches_name(seg)
+                            .then(|| ("dir", format!("{base}{seg}")))
+                    })
+                })
+                .or_else(|| {
+                    items
+                        .owned_keys
+                        .iter()
+                        .chain(items.values.iter().map(|(k, _)| k))
+                        .find_map(|key| {
+                            let (base, seg) = reg_vendor_top_segment(key)?;
+                            if REG_FOOTPRINT_VENDOR_SKIPPED.contains(&seg) {
+                                return None;
+                            }
+                            rule.matches_reg_segment(seg)
+                                .then(|| ("key", format!("{base}{seg}")))
+                        })
                 });
             if let Some((item_kind, item)) = hit {
                 out.push(Conflict {
@@ -863,6 +1119,7 @@ struct PackBaselineHits {
     key: Vec<Option<RuleHit>>,
     value: Vec<Option<RuleHit>>,
     progid: Vec<Option<RuleHit>>,
+    vendor_alias: Vec<Option<RuleHit>>,
 }
 
 struct BaselineCheckState {
@@ -871,6 +1128,7 @@ struct BaselineCheckState {
     open_keys: usize,
     open_values: usize,
     open_progids: usize,
+    open_vendor_aliases: usize,
 }
 
 impl BaselineCheckState {
@@ -879,6 +1137,7 @@ impl BaselineCheckState {
         let mut open_keys = 0;
         let mut open_values = 0;
         let mut open_progids = 0;
+        let mut open_vendor_aliases = 0;
         let packs = compiled
             .iter()
             .map(|p| {
@@ -886,11 +1145,13 @@ impl BaselineCheckState {
                 open_keys += p.key_rules.len();
                 open_values += p.value_rules.len();
                 open_progids += p.progid_rules.len();
+                open_vendor_aliases += p.vendor_alias_rules.len();
                 PackBaselineHits {
                     dir: (0..p.dir_rules.len()).map(|_| None).collect(),
                     key: (0..p.key_rules.len()).map(|_| None).collect(),
                     value: (0..p.value_rules.len()).map(|_| None).collect(),
                     progid: (0..p.progid_rules.len()).map(|_| None).collect(),
+                    vendor_alias: (0..p.vendor_alias_rules.len()).map(|_| None).collect(),
                 }
             })
             .collect();
@@ -900,37 +1161,58 @@ impl BaselineCheckState {
             open_keys,
             open_values,
             open_progids,
+            open_vendor_aliases,
         }
     }
 
     fn observe(&mut self, compiled: &[CompiledPack], record: BaselineRecord<'_>) {
         match record {
             BaselineRecord::Dir(path) | BaselineRecord::File(path) => {
-                if self.open_dirs == 0 {
+                let is_dir = matches!(record, BaselineRecord::Dir(_));
+                if self.open_dirs == 0 && (!is_dir || self.open_vendor_aliases == 0) {
                     return;
                 }
-                let kind = if matches!(record, BaselineRecord::Dir(_)) {
-                    "dir"
-                } else {
-                    "file"
-                };
-                for (pack, hits) in compiled.iter().zip(&mut self.packs) {
-                    for (rule, slot) in pack.dir_rules.iter().zip(&mut hits.dir) {
-                        if slot.is_some() {
-                            continue;
+                let kind = if is_dir { "dir" } else { "file" };
+                if self.open_dirs > 0 {
+                    for (pack, hits) in compiled.iter().zip(&mut self.packs) {
+                        for (rule, slot) in pack.dir_rules.iter().zip(&mut hits.dir) {
+                            if slot.is_some() {
+                                continue;
+                            }
+                            if rule.pattern.matches(path, false, None) {
+                                *slot = Some(RuleHit {
+                                    item_kind: kind,
+                                    item: path.to_owned(),
+                                });
+                                self.open_dirs -= 1;
+                            }
                         }
-                        if rule.pattern.matches(path, false, None) {
-                            *slot = Some(RuleHit {
-                                item_kind: kind,
-                                item: path.to_owned(),
-                            });
-                            self.open_dirs -= 1;
+                    }
+                }
+                if is_dir
+                    && self.open_vendor_aliases > 0
+                    && let Some((_, seg)) = fs_vendor_direct_child(path)
+                {
+                    for (pack, hits) in compiled.iter().zip(&mut self.packs) {
+                        for (rule, slot) in
+                            pack.vendor_alias_rules.iter().zip(&mut hits.vendor_alias)
+                        {
+                            if slot.is_some() {
+                                continue;
+                            }
+                            if rule.matches_name(seg) {
+                                *slot = Some(RuleHit {
+                                    item_kind: "dir",
+                                    item: path.to_owned(),
+                                });
+                                self.open_vendor_aliases -= 1;
+                            }
                         }
                     }
                 }
             }
             BaselineRecord::Key(key) => {
-                if self.open_keys == 0 && self.open_progids == 0 {
+                if self.open_keys == 0 && self.open_progids == 0 && self.open_vendor_aliases == 0 {
                     return;
                 }
                 if self.open_keys > 0 {
@@ -957,12 +1239,32 @@ impl BaselineCheckState {
                             if slot.is_some() {
                                 continue;
                             }
-                            if progid.starts_with(rule.prefix_folded.as_str()) {
+                            if rule.matches_progid(progid) {
                                 *slot = Some(RuleHit {
                                     item_kind: "key",
                                     item: key.to_owned(),
                                 });
                                 self.open_progids -= 1;
+                            }
+                        }
+                    }
+                }
+                if self.open_vendor_aliases > 0
+                    && let Some((_, seg)) = reg_vendor_direct_child(key)
+                {
+                    for (pack, hits) in compiled.iter().zip(&mut self.packs) {
+                        for (rule, slot) in
+                            pack.vendor_alias_rules.iter().zip(&mut hits.vendor_alias)
+                        {
+                            if slot.is_some() {
+                                continue;
+                            }
+                            if rule.matches_reg_segment(seg) {
+                                *slot = Some(RuleHit {
+                                    item_kind: "key",
+                                    item: key.to_owned(),
+                                });
+                                self.open_vendor_aliases -= 1;
                             }
                         }
                     }
@@ -994,8 +1296,7 @@ impl BaselineCheckState {
                             if slot.is_some() {
                                 continue;
                             }
-                            if rule.value_folded == name
-                                && rule.patterns.matches_baseline(key, true)
+                            if rule.matches_name(name) && rule.patterns.matches_baseline(key, true)
                             {
                                 *slot = Some(RuleHit {
                                     item_kind: "value",
@@ -1014,7 +1315,7 @@ impl BaselineCheckState {
                             if slot.is_some() {
                                 continue;
                             }
-                            if progid.starts_with(rule.prefix_folded.as_str()) {
+                            if rule.matches_progid(progid) {
                                 *slot = Some(RuleHit {
                                     item_kind: "value",
                                     item: format_value(key, name),
@@ -1091,6 +1392,18 @@ impl BaselineCheckState {
                         });
                     }
                 }
+                for (rule, hit) in pack.vendor_alias_rules.iter().zip(hits.vendor_alias) {
+                    if let Some(hit) = hit {
+                        out.push(Conflict {
+                            pack_id: pack.id.clone(),
+                            field: rule.field.clone(),
+                            rule: rule.rule_text.clone(),
+                            source: source(),
+                            item_kind: hit.item_kind,
+                            item: hit.item,
+                        });
+                    }
+                }
                 out
             })
             .collect()
@@ -1101,7 +1414,7 @@ impl BaselineCheckState {
 // Footprint Tier A item extraction
 // -------------------------------------------------------------------------------------------------
 
-/// The Tier A paths, keys, values and ProgIDs owned by another app's [`Fingerprint`].
+/// The Tier A paths, keys, values, ProgIDs and vendors owned by another app's [`Fingerprint`].
 #[derive(Debug, Default)]
 struct FootprintItems {
     roots: BTreeSet<String>,
@@ -1109,6 +1422,7 @@ struct FootprintItems {
     owned_keys: BTreeSet<String>,
     values: BTreeSet<(String, String)>,
     progids: BTreeSet<String>,
+    vendors: BTreeSet<String>,
 }
 
 impl FootprintItems {
@@ -1147,6 +1461,12 @@ impl FootprintItems {
     }
 
     fn collect(&mut self, fp: &Fingerprint, against_pack: &Pack) {
+        for vendor in &fp.identity.vendors {
+            let trimmed = vendor.trim();
+            if !trimmed.is_empty() {
+                self.vendors.insert(trimmed.to_owned());
+            }
+        }
         for root in &fp.roots {
             self.add_root(&root.path);
         }
@@ -1197,6 +1517,13 @@ impl FootprintItems {
             if !trimmed.is_empty() {
                 self.add_owned_key(&format!(r"HKLM\SOFTWARE\Classes\TypeLib\{trimmed}"));
                 self.add_owned_key(&format!(r"HKCU\Software\Classes\TypeLib\{trimmed}"));
+            }
+        }
+        for aumid in &fp.anchors.aumids {
+            let trimmed = aumid.trim();
+            if !trimmed.is_empty() {
+                self.add_owned_key(&format!(r"HKLM\SOFTWARE\Classes\AppUserModelId\{trimmed}"));
+                self.add_owned_key(&format!(r"HKCU\Software\Classes\AppUserModelId\{trimmed}"));
             }
         }
         for run in &fp.anchors.run_entries {
@@ -1339,6 +1666,96 @@ impl FootprintItems {
     }
 }
 
+/// Maps a normalised footprint path rooted under a well-known Windows system-drive base
+/// (`<drive>:\program files`, `<drive>:\program files (x86)`, `<drive>:\programdata`,
+/// `<drive>:\users`) onto drive `c:` so pack directory templates (`%PROGRAMFILES%`, `%APPDATA%`,
+/// etc.) match footprints taken on non-`C:` Windows installations without falsely mapping data
+/// folders like `D:\Tools\App`.
+fn as_c_drive(norm: &str) -> Cow<'_, str> {
+    let b = norm.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[0] != b'c' && b[1] == b':' && b[2] == b'\\' {
+        let tail = &norm[3..];
+        let is_system_base = [
+            "program files",
+            "program files (x86)",
+            "programdata",
+            "users",
+        ]
+        .iter()
+        .any(|root| {
+            tail.strip_prefix(root)
+                .is_some_and(|r| r.is_empty() || r.starts_with('\\'))
+        });
+        if is_system_base {
+            return Cow::Owned(format!("c:\\{tail}"));
+        }
+    }
+    Cow::Borrowed(norm)
+}
+
+/// Returns `(base_with_sep, direct_child_name)` when `norm_path` is a direct child of one of
+/// [`FS_VENDOR_BASES`] (no further `\` below it).
+fn fs_vendor_direct_child(norm_path: &str) -> Option<(&'static str, &str)> {
+    for base in FS_VENDOR_BASES {
+        if let Some(rest) = norm_path.strip_prefix(base)
+            && !rest.is_empty()
+            && !rest.contains('\\')
+        {
+            return Some((base, rest));
+        }
+    }
+    None
+}
+
+/// Returns `(base_with_sep, first_segment)` when `norm_path` sits at or below one of
+/// [`FS_VENDOR_BASES`].
+fn fs_vendor_top_segment(norm_path: &str) -> Option<(&'static str, &str)> {
+    // Check longer bases (Start Menu\Programs) before their parents (`AppData\Roaming`,
+    // `ProgramData`) so `Start Menu\Programs\Vendor` yields `Vendor`, not `Microsoft`.
+    for base in FS_VENDOR_BASES.iter().rev() {
+        if let Some(rest) = norm_path.strip_prefix(base) {
+            let first = rest.split('\\').next().unwrap_or("");
+            if !first.is_empty() {
+                return Some((base, first));
+            }
+        }
+    }
+    None
+}
+
+/// Returns `(base_with_sep, direct_child_name)` when `norm_key` is a direct child of one of
+/// [`REG_VENDOR_BASES`].
+fn reg_vendor_direct_child(norm_key: &str) -> Option<(&'static str, &str)> {
+    for base in REG_VENDOR_BASES {
+        if let Some(rest) = norm_key.strip_prefix(base)
+            && !rest.is_empty()
+            && !rest.contains('\\')
+        {
+            return Some((base, rest));
+        }
+    }
+    None
+}
+
+/// Returns `(base_with_sep, first_segment)` when `norm_key` sits at or below one of
+/// [`REG_VENDOR_BASES`]. Checks `WOW6432Node` bases before their parent `Software` base.
+fn reg_vendor_top_segment(norm_key: &str) -> Option<(&'static str, &str)> {
+    for base in [
+        "hklm\\software\\wow6432node\\",
+        "hklm\\software\\",
+        "hku\\<sid>\\software\\wow6432node\\",
+        "hku\\<sid>\\software\\",
+    ] {
+        if let Some(rest) = norm_key.strip_prefix(base) {
+            let first = rest.split('\\').next().unwrap_or("");
+            if !first.is_empty() {
+                return Some((base, first));
+            }
+        }
+    }
+    None
+}
+
 /// Normalises a registry key from a [`Fingerprint`] to the baseline spelling, turning MSI's
 /// per-user `HKU\*` / `HKU\*_Classes` wildcard user segment into the baseline user SID placeholder.
 fn normalise_fp_key(key: &str) -> String {
@@ -1359,7 +1776,8 @@ fn normalise_fp_key(key: &str) -> String {
 }
 
 /// The top-level ProgID segment of a normalised Classes key (`HKLM\SOFTWARE\Classes\<name>` or
-/// `HKU\<sid>_Classes\<name>`, with or without `WOW6432Node`).
+/// `HKU\<sid>_Classes\<name>`, with or without `WOW6432Node`), skipping extensions, `*`, and
+/// structural container names (`clsid`, `appid`, `typelib`, `interface`, `appusermodelid`, ...).
 fn classes_progid(normalised: &str) -> Option<&str> {
     for prefix in [
         "hklm\\software\\classes\\wow6432node\\",
@@ -1369,9 +1787,14 @@ fn classes_progid(normalised: &str) -> Option<&str> {
     ] {
         if let Some(rest) = normalised.strip_prefix(prefix) {
             let first = rest.split('\\').next().unwrap_or("");
-            if !first.is_empty() && first != "wow6432node" {
+            if !first.is_empty()
+                && !first.starts_with('.')
+                && first != "*"
+                && !NON_PROGID_CLASSES_CONTAINERS.contains(&first)
+            {
                 return Some(first);
             }
+            return None;
         }
     }
     None
@@ -1389,8 +1812,10 @@ fn format_value(key: &str, name: &str) -> String {
 mod tests {
     use super::*;
     use purge_model::{
-        Anchors, AppRef, ExeFile, FingerprintSchema, IdentitySnapshot, OsInfo, ProgramId, Root,
-        RootKind, SourceTrust, TimeWindow, View,
+        AnchorKind, AnchorRef, Anchors, AppRef, CoRemovedProduct, ExeFile, ExtJournalEntry,
+        FileTime, FingerprintSchema, IdentitySnapshot, InnoRecord, InnoRecordKind,
+        MsiComponentFact, MsiContext, MsiFacts, MsiRegRow, OsInfo, ProgramId, RefCarrier,
+        RefSnapEntry, Root, RootKind, SourceTrust, TimeWindow, View,
     };
 
     fn parse_pack(json: &str) -> Pack {
@@ -1480,6 +1905,7 @@ mod tests {
             r#"{
               "id": "clean-app", "version": 1, "title": "Clean",
               "match": [{ "program": "Clean", "arp_name": "Clean App*" }],
+              "vendor_aliases": ["CleanCorp"],
               "leftovers": [
                 { "at": "%APPDATA%\\CleanApp" },
                 { "at": "%PROGRAMDATA%\\CleanApp\\updates\\{install_hash}" },
@@ -1558,6 +1984,339 @@ mod tests {
         );
     }
 
+    /// Regression (round 2 HIGH 1): non-canonical casing of `Classes` and `WOW6432Node` under
+    /// `HKCU\Software` and `HKLM\SOFTWARE` must still normalise identically to `baseline.rs` and
+    /// catch baseline/footprint conflicts.
+    #[test]
+    fn non_canonical_classes_and_wow6432node_casing_catches_conflicts() {
+        let baseline = fixture_baseline(&[
+            &["K", r"HKU\S-1-5-21-1-2-3-1000_Classes\SampleUser.Doc"],
+            &["K", r"HKLM\SOFTWARE\Classes\SampleMachine.Doc"],
+            &["K", r"HKLM\SOFTWARE\SampleVendor\InboxKey"],
+            &["K", r"HKLM\SOFTWARE\Classes\SampleWow.Doc"],
+        ]);
+        let pack = parse_pack(
+            r#"{
+              "id": "mixed-case-reg", "version": 1, "title": "Mixed",
+              "match": [{ "program": "Mixed", "arp_name": "Mixed*" }],
+              "leftovers": [
+                { "at": "HKCU\\Software\\classes\\SampleUser.Doc" },
+                { "at": "HKLM\\SOFTWARE\\Wow6432Node\\Classes\\SampleMachine.Doc" },
+                { "at": "HKLM\\SOFTWARE\\Wow6432Node\\SampleVendor\\InboxKey" },
+                { "at": "HKLM\\SOFTWARE\\classes\\WOW6432Node\\SampleWow.Doc" }
+              ],
+              "max_weight": 4
+            }"#,
+        );
+        let conflicts =
+            check_packs_against_baseline_bytes(&[&pack], &baseline, Path::new("fixture.tsv"))
+                .unwrap();
+        let fields: Vec<String> = conflicts[0].iter().map(|c| c.field.to_string()).collect();
+        assert_eq!(
+            fields,
+            vec![
+                "leftovers[0]",
+                "leftovers[1]",
+                "leftovers[2]",
+                "leftovers[3]",
+            ],
+            "{:#?}",
+            conflicts[0]
+        );
+    }
+
+    /// Regression (round 2 HIGH 2): U+212A (Kelvin sign) folds to ASCII `'k'` under runtime
+    /// `Segment::matches` (`to_lowercase()`), so both wildcard and literal templates using it
+    /// must be caught against ASCII baseline/footprint items.
+    #[test]
+    fn unicode_kelvin_sign_wildcards_and_literals_catch_ascii_conflicts() {
+        let baseline = fixture_baseline(&[
+            &["D", r"C:\Users\alice\AppData\Roaming\Vendor\keys"],
+            &["D", r"C:\Users\alice\AppData\Roaming\Vendor\other\kdir"],
+        ]);
+        let pack = parse_pack(
+            "{\
+              \"id\": \"kelvin-pack\", \"version\": 1, \"title\": \"Kelvin\",\
+              \"match\": [{ \"program\": \"Kelvin\", \"arp_name\": \"Kelvin*\" }],\
+              \"leftovers\": [\
+                { \"at\": \"%APPDATA%\\\\Vendor\\\\\u{212A}ey*\" },\
+                { \"at\": \"%APPDATA%\\\\Vendor\\\\other\\\\\u{212A}dir\" }\
+              ],\
+              \"max_weight\": 4\
+            }",
+        );
+        let conflicts =
+            check_packs_against_baseline_bytes(&[&pack], &baseline, Path::new("fixture.tsv"))
+                .unwrap();
+        let fields: Vec<String> = conflicts[0].iter().map(|c| c.field.to_string()).collect();
+        assert_eq!(
+            fields,
+            vec!["leftovers[0]", "leftovers[1]"],
+            "{:#?}",
+            conflicts[0]
+        );
+    }
+
+    /// Regression (round 2 MEDIUM 3): `vendor_aliases` are checked against top-level vendor
+    /// folders/keys in baselines and footprints, plus other apps' recorded vendors.
+    #[test]
+    fn vendor_aliases_conflict_against_baseline_and_other_app_footprints() {
+        let baseline = fixture_baseline(&[
+            &["D", r"C:\ProgramData\Microsoft"],
+            &["K", r"HKLM\SOFTWARE\SampleOrg.org"],
+        ]);
+        let pack = parse_pack(
+            r#"{
+              "id": "alias-pack", "version": 1, "title": "Alias",
+              "match": [{ "program": "Alias", "arp_name": "Alias*" }],
+              "vendor_aliases": ["Microsoft", "SampleOrg", "OtherMaker", "OtherFolder"],
+              "max_weight": 4
+            }"#,
+        );
+        let bl_conflicts =
+            check_packs_against_baseline_bytes(&[&pack], &baseline, Path::new("fixture.tsv"))
+                .unwrap();
+        let bl_fields: Vec<String> = bl_conflicts[0]
+            .iter()
+            .map(|c| c.field.to_string())
+            .collect();
+        assert_eq!(
+            bl_fields,
+            vec!["vendor_aliases[0]", "vendor_aliases[1]"],
+            "{:#?}",
+            bl_conflicts[0]
+        );
+
+        let mut other = sample_fp(
+            "Other 1.0",
+            &["OtherMaker Inc."],
+            r"C:\Program Files\OtherFolder",
+        );
+        other.subtrees.push(purge_model::SubtreeBaseline {
+            key: r"HKLM\SOFTWARE\OtherFolder".into(),
+            values: Vec::new(),
+            subkeys: Vec::new(),
+            lwt: FileTime(0),
+            ti_owned: false,
+            fully_attributed: true,
+        });
+        let fp_conflicts = check_pack_against_footprint(&pack, &other, Path::new("other.fp.json"));
+        let fp_fields: Vec<String> = fp_conflicts.iter().map(|c| c.field.to_string()).collect();
+        assert_eq!(
+            fp_fields,
+            vec!["vendor_aliases[2]", "vendor_aliases[3]"],
+            "{fp_conflicts:#?}"
+        );
+    }
+
+    /// Regression (round 2 MEDIUM 4): `HKLM\SOFTWARE\<shared>` rules match 32-bit footprints
+    /// recorded under `HKLM\SOFTWARE\WOW6432Node\<shared>`.
+    #[test]
+    fn hklm_software_shared_key_catches_32bit_wow6432node_footprint() {
+        let pack = parse_pack(
+            r#"{
+              "id": "browser-pack", "version": 1, "title": "Browser",
+              "match": [{ "program": "MyBrowser", "arp_name": "MyBrowser*" }],
+              "leftovers": [
+                { "at": "HKLM\\SOFTWARE\\Clients\\StartMenuInternet\\OtherBrowser" },
+                { "at": "HKLM\\SOFTWARE\\RegisteredApplications", "value": "OtherBrowser" }
+              ],
+              "max_weight": 4
+            }"#,
+        );
+        let mut other = sample_fp(
+            "OtherBrowser 1.0",
+            &["Other Inc"],
+            r"C:\Program Files (x86)\OtherBrowser",
+        );
+        other.subtrees.push(purge_model::SubtreeBaseline {
+            key: r"HKLM\SOFTWARE\WOW6432Node\Clients\StartMenuInternet\OtherBrowser".into(),
+            values: Vec::new(),
+            subkeys: Vec::new(),
+            lwt: FileTime(0),
+            ti_owned: false,
+            fully_attributed: true,
+        });
+        other.ref_snapshot.push(RefSnapEntry {
+            target: Target::RegValue {
+                path: r"HKLM\SOFTWARE\WOW6432Node\RegisteredApplications".into(),
+                name: "OtherBrowser".into(),
+            },
+            carrier: RefCarrier::ValueName,
+            anchor: AnchorRef {
+                kind: AnchorKind::Token,
+                text: "OtherBrowser".into(),
+            },
+            parent_values: 1,
+            parent_subkeys: 0,
+            data_hash: None,
+        });
+        let conflicts = check_pack_against_footprint(&pack, &other, Path::new("other32.fp.json"));
+        let fields: Vec<String> = conflicts.iter().map(|c| c.field.to_string()).collect();
+        assert_eq!(
+            fields,
+            vec!["leftovers[0]", "leftovers[1]"],
+            "{conflicts:#?}"
+        );
+    }
+
+    /// Regression (round 2 MEDIUM 5): `parent_if_empty` catches exact-key matches against
+    /// `items.values` (without falsely flagging ancestor containers), and `anchors.aumids` is
+    /// extracted from footprints.
+    #[test]
+    fn parent_if_empty_catches_exact_value_key_and_aumids_are_extracted() {
+        let pack = parse_pack(
+            r#"{
+              "id": "ps-conflict", "version": 1, "title": "PSConflict",
+              "match": [{ "program": "Mine", "arp_name": "Mine*" }],
+              "parent_if_empty": [
+                "HKLM\\SOFTWARE\\OtherVendor\\App7",
+                "HKLM\\SOFTWARE\\OtherVendor"
+              ],
+              "leftovers": [
+                { "at": "HKLM\\SOFTWARE\\Classes\\AppUserModelId\\Other.App.Id" }
+              ],
+              "max_weight": 4
+            }"#,
+        );
+        let mut other = sample_fp("Other 7", &["OtherVendor"], r"C:\Program Files\Other7");
+        other.anchors.aumids.push("Other.App.Id".into());
+        // Partially attributed key (absent from owned_keys, present only via ref_snapshot value).
+        other.ref_snapshot.push(RefSnapEntry {
+            target: Target::RegValue {
+                path: r"HKLM\SOFTWARE\OtherVendor\App7".into(),
+                name: "InstallPath".into(),
+            },
+            carrier: RefCarrier::Data,
+            anchor: AnchorRef {
+                kind: AnchorKind::Root,
+                text: r"C:\Program Files\Other7".into(),
+            },
+            parent_values: 2,
+            parent_subkeys: 0,
+            data_hash: None,
+        });
+        let conflicts = check_pack_against_footprint(&pack, &other, Path::new("other7.fp.json"));
+        let fields: Vec<String> = conflicts.iter().map(|c| c.field.to_string()).collect();
+        // Exact value key `parent_if_empty[0]` and AUMID `leftovers[0]` conflict; ancestor
+        // container `parent_if_empty[1]` (`OtherVendor`) does not.
+        assert_eq!(
+            fields,
+            vec!["leftovers[0]", "parent_if_empty[0]"],
+            "{conflicts:#?}"
+        );
+    }
+
+    /// Regression (round 2 MEDIUM 7): footprints harvested on a non-`C:` system drive (`D:`) still
+    /// conflict with `%PROGRAMFILES%` and `%APPDATA%` rules, while unrelated data folders like
+    /// `D:\Tools\...` do not falsely match.
+    #[test]
+    fn non_c_system_drive_footprints_are_checked() {
+        let pack = parse_pack(
+            r#"{
+              "id": "d-drive-pack", "version": 1, "title": "DDrive",
+              "match": [{ "program": "Mine", "arp_name": "Mine*" }],
+              "leftovers": [
+                { "at": "%PROGRAMFILES%\\OtherApp" },
+                { "at": "%APPDATA%\\OtherApp\\Cache" },
+                { "at": "%PROGRAMFILES%\\DataDriveOnly" }
+              ],
+              "max_weight": 4
+            }"#,
+        );
+        let mut other = sample_fp("OtherApp 1.0", &["Other Inc"], r"D:\Program Files\OtherApp");
+        other.inno.push(InnoRecord {
+            kind: InnoRecordKind::DeleteFile,
+            target: Target::Path {
+                path: r"D:\Users\alice\AppData\Roaming\OtherApp\Cache\index.dat".into(),
+            },
+            view: None,
+            user_hive: false,
+            existed_before: false,
+            shared: false,
+            key_create: false,
+        });
+        other.roots.push(Root {
+            path: r"D:\Tools\DataDriveOnly".into(),
+            kind: RootKind::InstallRoot,
+            source: purge_model::RootSource::ArpInstallLocation,
+            trust: SourceTrust::AdminOnly,
+            volume_serial: None,
+            parent_existed: true,
+        });
+        let conflicts = check_pack_against_footprint(&pack, &other, Path::new("d-other.fp.json"));
+        let fields: Vec<String> = conflicts.iter().map(|c| c.field.to_string()).collect();
+        assert_eq!(
+            fields,
+            vec!["leftovers[0]", "leftovers[1]"],
+            "{conflicts:#?}"
+        );
+        assert!(
+            conflicts[0].item.starts_with("d:\\program files\\otherapp"),
+            "{:?}",
+            conflicts[0]
+        );
+    }
+
+    /// Regression (round 2 LOW): `protect` rules block deletion and may legitimately name a shared
+    /// baseline location or sibling app's folder without triggering baseline or footprint conflicts.
+    #[test]
+    fn protect_rules_do_not_conflict_with_baselines_or_other_apps() {
+        let baseline = fixture_baseline(&[
+            &["K", r"HKLM\SOFTWARE\Mozilla\NativeMessagingHosts"],
+            &["D", r"C:\Users\alice\AppData\Roaming\Microsoft\Credentials"],
+        ]);
+        let pack = parse_pack(
+            r#"{
+              "id": "protective-pack", "version": 1, "title": "Protective",
+              "match": [{ "program": "AppA", "arp_name": "AppA*" }],
+              "protect": [
+                "HKLM\\SOFTWARE\\Mozilla\\NativeMessagingHosts",
+                "%APPDATA%\\Microsoft\\Credentials",
+                "%PROGRAMFILES%\\SiblingApp"
+              ],
+              "max_weight": 4
+            }"#,
+        );
+        let bl_conflicts =
+            check_packs_against_baseline_bytes(&[&pack], &baseline, Path::new("fixture.tsv"))
+                .unwrap();
+        assert_eq!(bl_conflicts, vec![Vec::new()]);
+
+        let sibling = sample_fp(
+            "SiblingApp 1.0",
+            &["Vendor"],
+            r"C:\Program Files\SiblingApp",
+        );
+        assert!(check_pack_against_footprint(&pack, &sibling, Path::new("sib.fp.json")).is_empty());
+    }
+
+    /// Regression (round 2 LOW): `classes_progid` ignores structural containers (`clsid`, `appid`,
+    /// `typelib`, `interface`, `appusermodelid`, extensions, `*`) and returns real ProgIDs.
+    #[test]
+    fn classes_progid_skips_structural_containers() {
+        for structural in [
+            r"hklm\software\classes\clsid\{11111111-2222-3333-4444-555555555555}",
+            r"hklm\software\classes\wow6432node\clsid\{11111111-2222-3333-4444-555555555555}",
+            r"hklm\software\classes\appid\{11111111-2222-3333-4444-555555555555}",
+            r"hklm\software\classes\typelib\{11111111-2222-3333-4444-555555555555}",
+            r"hklm\software\classes\interface\{11111111-2222-3333-4444-555555555555}",
+            r"hklm\software\classes\appusermodelid\my.app",
+            r"hku\<sid>_classes\.txt",
+            r"hklm\software\classes\*",
+        ] {
+            assert_eq!(classes_progid(structural), None, "{structural}");
+        }
+        assert_eq!(
+            classes_progid(r"hklm\software\classes\sample.doc\shell\open"),
+            Some("sample.doc")
+        );
+        assert_eq!(
+            classes_progid(r"hku\<sid>_classes\wow6432node\sample.doc"),
+            Some("sample.doc")
+        );
+    }
+
     #[test]
     fn wildcard_and_sid_placeholder_catch_baseline_matches() {
         let baseline = fixture_baseline(&[
@@ -1607,7 +2366,7 @@ mod tests {
             key: r"HKLM\SOFTWARE\AlphaSuite\Alpha".into(),
             values: Vec::new(),
             subkeys: Vec::new(),
-            lwt: purge_model::FileTime(0),
+            lwt: FileTime(0),
             ti_owned: false,
             fully_attributed: true,
         });
@@ -1626,7 +2385,7 @@ mod tests {
             key: r"HKLM\SOFTWARE\AlphaSuite\Alpha".into(),
             values: Vec::new(),
             subkeys: Vec::new(),
-            lwt: purge_model::FileTime(0),
+            lwt: FileTime(0),
             ti_owned: false,
             fully_attributed: true,
         });
@@ -1635,6 +2394,100 @@ mod tests {
         assert_eq!(
             fields,
             vec!["leftovers[0]", "leftovers[1]", "file_assoc[0]"],
+            "{conflicts:#?}"
+        );
+    }
+
+    /// Covers MSI rows/components, Inno `DeleteDirOrFiles`, `ext_journal`, `ValueRule`, and
+    /// `co_removed` footprints.
+    #[test]
+    fn footprint_extracts_msi_inno_ext_journal_and_co_removed_items() {
+        let pack = parse_pack(
+            r#"{
+              "id": "probe-fp", "version": 1, "title": "ProbeFp",
+              "match": [{ "program": "Mine", "arp_name": "Mine*" }],
+              "leftovers": [
+                { "at": "HKCU\\Software\\MsiApp\\Cfg", "value": "MsiVal" },
+                { "at": "%PROGRAMDATA%\\InnoDir\\sub" },
+                { "at": "HKLM\\SOFTWARE\\Classes\\.xyz\\OpenWithProgids", "value": "Other.Xyz" },
+                { "at": "%PROGRAMFILES%\\CoRemovedHelper" }
+              ],
+              "max_weight": 4
+            }"#,
+        );
+        let mut other = sample_fp("Other 1.0", &["Other Inc"], r"C:\Program Files\OtherMain");
+        other.msi.push(MsiFacts {
+            product_code: "{11111111-2222-3333-4444-555555555555}".into(),
+            packed_code: "11111111222233334444555555555555".into(),
+            upgrade_code: None,
+            context: MsiContext::Machine,
+            user_sid: None,
+            local_package: None,
+            package_readable: true,
+            components: vec![MsiComponentFact {
+                component_id: "{AAAAAAAA-0000-0000-0000-000000000001}".into(),
+                key_path: MsiKeyPath::None,
+                other_clients: Vec::new(),
+                shared_dll: false,
+            }],
+            registry_rows: vec![MsiRegRow {
+                key: r"HKU\*\Software\MsiApp\Cfg".into(),
+                name: Some("MsiVal".into()),
+                whole_key: false,
+                component: "Main".into(),
+                row: "r1".into(),
+            }],
+            services: Vec::new(),
+            source_dirs: Vec::new(),
+            custom_actions: 0,
+            unresolved_rows: 0,
+        });
+        other.inno.push(InnoRecord {
+            kind: InnoRecordKind::DeleteDirOrFiles,
+            target: Target::Path {
+                path: r"C:\ProgramData\InnoDir".into(),
+            },
+            view: None,
+            user_hive: false,
+            existed_before: false,
+            shared: false,
+            key_create: false,
+        });
+        other.ext_journal.push(ExtJournalEntry {
+            ext: ".xyz".into(),
+            key: r"HKLM\SOFTWARE\Classes\.xyz".into(),
+            openwith_ours: vec!["Other.Xyz".into()],
+            openwith_others: Vec::new(),
+            subkey_count: 1,
+            default: None,
+            previous_default: None,
+            other_values: Vec::new(),
+            other_subkeys: Vec::new(),
+            ti_owned: false,
+            vendor_backup: None,
+            file_exts_key: None,
+            toast_values: Vec::new(),
+        });
+        let co_fp = sample_fp(
+            "CoRemovedHelper",
+            &["Other Inc"],
+            r"C:\Program Files\CoRemovedHelper",
+        );
+        other.co_removed.push(CoRemovedProduct {
+            app: co_fp.app.clone(),
+            fingerprint: Some(Box::new(co_fp)),
+        });
+
+        let conflicts = check_pack_against_footprint(&pack, &other, Path::new("rich.fp.json"));
+        let fields: Vec<String> = conflicts.iter().map(|c| c.field.to_string()).collect();
+        assert_eq!(
+            fields,
+            vec![
+                "leftovers[1]",
+                "leftovers[3]",
+                "leftovers[0]",
+                "leftovers[2]",
+            ],
             "{conflicts:#?}"
         );
     }
@@ -1655,7 +2508,7 @@ mod tests {
             key: r"HKLM\SOFTWARE".into(),
             values: Vec::new(),
             subkeys: Vec::new(),
-            lwt: purge_model::FileTime(0),
+            lwt: FileTime(0),
             ti_owned: false,
             fully_attributed: false,
         });
@@ -1663,18 +2516,15 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "reads the full shipped baselines; run via `cargo xtask kb-lint` or `--ignored`"]
     fn shipped_packs_pass_against_shipped_baselines() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let packs_dir = root.join("kb").join("packs");
         let baselines_dir = root.join("kb").join("baselines");
-        let mut packs: Vec<PathBuf> = std::fs::read_dir(&packs_dir)
-            .expect("kb/packs")
-            .map(|e| e.expect("entry").path())
-            .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        let packs: Vec<PathBuf> = purge_kb::SHIPPED
+            .iter()
+            .map(|p| packs_dir.join(p.file))
             .collect();
-        packs.sort();
-        assert_eq!(packs.len(), 5, "expected five shipped packs: {packs:?}");
+        let shipped = purge_kb::PackSet::shipped().expect("shipped packs load");
         let args = KbLintArgs {
             packs,
             baselines: Some(baselines_dir),
@@ -1686,14 +2536,12 @@ mod tests {
         let err_text = String::from_utf8(err).unwrap();
         assert_eq!(exit, Exit::Ok, "stdout:\n{out_text}\nstderr:\n{err_text}");
         assert!(err_text.is_empty(), "{err_text}");
-        for id in [
-            "git",
-            "mozilla-firefox",
-            "notepad-plus-plus",
-            "vscode",
-            "vscode-insiders",
-        ] {
-            assert!(out_text.contains(id), "missing {id} in:\n{out_text}");
+        for pack in shipped.packs() {
+            assert!(
+                out_text.contains(&format!(": {} v{}", pack.id, pack.version)),
+                "missing {} in:\n{out_text}",
+                pack.id
+            );
         }
     }
 
@@ -1702,12 +2550,10 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let packs_dir = root.join("kb").join("packs");
         let fp_dir = root.join("vm").join("truth").join("m1b-evidence");
-        let mut packs: Vec<PathBuf> = std::fs::read_dir(&packs_dir)
-            .expect("kb/packs")
-            .map(|e| e.expect("entry").path())
-            .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        let packs: Vec<PathBuf> = purge_kb::SHIPPED
+            .iter()
+            .map(|p| packs_dir.join(p.file))
             .collect();
-        packs.sort();
         let mut footprints: Vec<PathBuf> = std::fs::read_dir(&fp_dir)
             .expect("m1b-evidence")
             .map(|e| e.expect("entry").path())
@@ -1730,5 +2576,74 @@ mod tests {
         let err_text = String::from_utf8(err).unwrap();
         assert_eq!(exit, Exit::Ok, "stdout:\n{out_text}\nstderr:\n{err_text}");
         assert!(err_text.is_empty(), "{err_text}");
+    }
+
+    /// Negative test against real committed baseline and footprint data: verifies `kb lint`
+    /// rejects real dir, key, ProgID, vendor-alias and footprint conflicts with exit code 2.
+    #[test]
+    fn conflicting_pack_fails_against_real_baseline_and_footprint() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let baseline = root
+            .join("kb")
+            .join("baselines")
+            .join("EnterpriseSEval-26100.1742.tsv.gz");
+        let fp = root
+            .join("vm")
+            .join("truth")
+            .join("m1b-evidence")
+            .join("clean-7zip-fp.json");
+
+        let dir =
+            std::env::temp_dir().join(format!("purge-kb-real-conflict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pack_path = dir.join("bad-real.json");
+        std::fs::write(
+            &pack_path,
+            r#"{
+              "id": "bad-real", "version": 1, "title": "BadReal",
+              "match": [{ "program": "BadReal", "arp_name": "BadReal*" }],
+              "vendor_aliases": ["Oracle", "Igor Pavlov"],
+              "leftovers": [
+                { "at": "%PROGRAMFILES%\\Windows Media Player" },
+                { "at": "HKLM\\SOFTWARE\\ODBC" },
+                { "at": "%PROGRAMFILES%\\7-Zip" },
+                { "at": "HKLM\\SOFTWARE\\7-Zip", "value": "Path" }
+              ],
+              "file_assoc": [{ "progid_prefix": "txtfile" }],
+              "max_weight": 4
+            }"#,
+        )
+        .unwrap();
+
+        let args = KbLintArgs {
+            packs: vec![pack_path],
+            baselines: Some(baseline),
+            footprints: vec![fp],
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let exit = lint_standalone(&args, &mut out, &mut err);
+        let err_text = String::from_utf8(err).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(exit, Exit::Usage, "{err_text}");
+        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+        for needle in [
+            "leftovers[0]:",
+            "leftovers[1]:",
+            "leftovers[2]:",
+            "leftovers[3]:",
+            "file_assoc[0]:",
+            "vendor_aliases[0]:",
+            "vendor_aliases[1]:",
+            "conflicts with baseline EnterpriseSEval-26100.1742",
+            "conflicts with footprint",
+            "7-Zip 24.08 (x64 edition)",
+        ] {
+            assert!(
+                err_text.contains(needle),
+                "missing {needle:?} in:\n{err_text}"
+            );
+        }
     }
 }

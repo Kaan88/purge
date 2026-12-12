@@ -24,8 +24,9 @@
 //!   from `Cargo.lock` (see notices.rs); `--check` fails when the committed file is out of date.
 //! - `broker-timings`: the broker's timing lines of a run (collected by `vm/guest/broker-timings.ps1`) as
 //!   the numbers of gate G12 (see broker_timings.rs; not part of `ci`).
-//! - `kb-lint`: check every `kb/packs/*.json` against the format, deny list, `kb/baselines/*.tsv.gz`
-//!   and any optional `--fp <fp.json>` footprints (ENGINE_PLAN.md §5.9, invariant I6).
+//! - `kb-lint`: check every `kb/packs/*.json` against the format, deny list, `kb/baselines/*.tsv.gz`,
+//!   committed `vm/truth/m1b-evidence/*-fp.json` footprints, and any extra `--fp <fp.json>` files
+//!   (ENGINE_PLAN.md §5.9, invariant I6).
 //! - `ci`: fmt check, clippy, tests, a standalone clippy of `purge-mcp`, clippy and the feature-gated
 //!   tests of the rig-exec build (engine CLI), every purge-exec test target with its `fault-inject` and
 //!   `test-support` features (crash matrix, object ops), check-deps, notices --check, no-new-walks,
