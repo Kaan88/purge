@@ -52,6 +52,10 @@ param(
     [int] $MinCGiB = 8,
     [int] $MinRamGiB = 6,
     [switch] $NoUninstaller,
+    # Offline by default (matching rig-c1-campaign.ps1: avoids ~15 GiB Defender updates per boot on E:);
+    # pass -Online to opt out.
+    [switch] $Offline = $true,
+    [switch] $Online,
     [switch] $Library
 )
 $ErrorActionPreference = 'Stop'
@@ -68,6 +72,33 @@ $C2PinnedInnoSha256 = (Get-RigInnoMetadata).sha256
 
 function Split-C2List([string[]]$Items) {
     @($Items | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+
+# Pure: resolves C2 network mode from -Offline (default true) and -Online opt-out (same pattern as rig-c1-campaign.ps1).
+function Resolve-C2NetworkMode {
+    param(
+        [bool]$Offline = $true,
+        [bool]$Online = $false,
+        [bool]$ExplicitOffline = $false
+    )
+    if ($ExplicitOffline -and $Offline -and $Online) {
+        throw 'Specify either -Offline or -Online, not both'
+    }
+    $isOffline = if ($Online) { $false } else { [bool]$Offline }
+    [pscustomobject]@{
+        offline = $isOffline
+        mode = $(if ($isOffline) { 'offline' } else { 'online' })
+    }
+}
+
+# Pure: resolves the host-cached Inno Setup 6.7.4 installer from -InnoSetupInstaller or $CacheDir\innosetup-6.7.4.exe.
+function Resolve-C2InnoSetupInstaller([string]$ExplicitPath = '', [string]$CacheDir = '') {
+    if ($ExplicitPath) { return $ExplicitPath }
+    if ($CacheDir) {
+        $cand = Join-Path $CacheDir $RigInnoFile
+        if (Test-Path -LiteralPath $cand -PathType Leaf) { return $cand }
+    }
+    ''
 }
 
 # Pure: builds the ordered list of C2 work items for the requested stage.
@@ -162,7 +193,9 @@ function Test-C2StartConditions {
         [string]$EnginePath = '',
         [string]$ExecEnginePath = '',
         [string]$InnoSha256 = '',
-        [switch]$NoUninstaller
+        [switch]$NoUninstaller,
+        [bool]$Offline = $true,
+        [bool]$HasInnoInstaller = $true
     )
     $errs = New-Object 'System.Collections.Generic.List[string]'
     if ($VmName -cne $C2Vm) { [void]$errs.Add("VM must be $C2Vm (got '$VmName')") }
@@ -187,6 +220,10 @@ function Test-C2StartConditions {
     $needExecEng = @($pending | Where-Object { ($_.kind -in 'exec-ext', 'exec-force', 'crash') -or ($NoUninstaller -and ($_.kind -in 'force', 'traps')) }).Count -gt 0
     if ($needScanEng -and -not $EnginePath) { [void]$errs.Add('missing -Engine for release scan work items') }
     if ($needExecEng -and -not $ExecEnginePath) { [void]$errs.Add('missing -ExecEngine (rig-exec build) for exec/crash/-NoUninstaller work items') }
+    $needTraps = @($pending | Where-Object { $_.kind -eq 'traps' }).Count -gt 0
+    if ($Offline -and $needTraps -and -not $HasInnoInstaller) {
+        [void]$errs.Add("offline traps stage requires cached $RigInnoFile (-InnoSetupInstaller or host cache)")
+    }
     if ($InnoSha256 -and $InnoSha256.ToLowerInvariant() -ne $C2PinnedInnoSha256) {
         [void]$errs.Add("Inno Setup installer sha256 $InnoSha256 != pinned $C2PinnedInnoSha256")
     }
@@ -224,6 +261,38 @@ function Copy-C2CampaignLogs([string]$RunsDir, [string]$EvDir, [datetime]$Since,
     @($copied)
 }
 
+# Whole-batch offline preflight (matching rig-c1-campaign.ps1): checks every pending item's installers (via
+# Assert-OfflineRunFiles) and cached Inno Setup 6.7.4 (for traps) BEFORE the first boot.
+function Assert-C2OfflineBatchPreflight {
+    param(
+        [Parameter(Mandatory)][object[]]$Items,
+        [Parameter(Mandatory)][string]$CacheDir,
+        [string]$InnoInstallerPath = ''
+    )
+    $problems = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($it in @($Items | Where-Object { $_ -and $_.status -eq 'pending' })) {
+        if ($it.kind -eq 'traps') {
+            if (-not $InnoInstallerPath -or -not (Test-Path -LiteralPath $InnoInstallerPath -PathType Leaf)) {
+                [void]$problems.Add("traps: missing cached $RigInnoFile (pass -InnoSetupInstaller or place in $CacheDir)")
+            } else {
+                $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $InnoInstallerPath).Hash.ToLowerInvariant()
+                if ($got -ne $C2PinnedInnoSha256) {
+                    [void]$problems.Add("traps: $RigInnoFile sha256 $got != pinned $C2PinnedInnoSha256")
+                }
+            }
+        } elseif ($it.app) {
+            try {
+                $null = Assert-OfflineRunFiles -Id "$($it.app)" -CacheDir $CacheDir -Snapshot "$($it.snapshot)"
+            } catch {
+                [void]$problems.Add(("{0}: {1}" -f $it.id, $_.Exception.Message))
+            }
+        }
+    }
+    if ($problems.Count -gt 0) {
+        throw ("OFFLINE_PREFLIGHT_MISSING: C2 offline batch refused before first boot ({0} item(s) missing cached/baked files): {1}" -f $problems.Count, ($problems -join '; '))
+    }
+}
+
 if ($Library) { return }
 
 # ============================================================================================ host runner
@@ -236,13 +305,15 @@ if (-not $env:RIG_C_RESERVE_GIB) { $env:RIG_C_RESERVE_GIB = "$MinCGiB" }
 if (-not $env:RIG_E_RESERVE_GIB) { $env:RIG_E_RESERVE_GIB = '5' }
 if (-not $env:RIG_RAM_RESERVE_GIB) { $env:RIG_RAM_RESERVE_GIB = "$MinRamGiB" }
 
-# Save our script params before dot-sourcing rig.ps1 (which declares $Engine, $Apps, etc.).
+# Save our script params before dot-sourcing rig.ps1 (which declares $Engine, $Apps, $Offline, etc.).
+$c2Net = Resolve-C2NetworkMode -Offline ([bool]$Offline) -Online ([bool]$Online) -ExplicitOffline ($PSBoundParameters.ContainsKey('Offline'))
 $C2 = [ordered]@{
     stage = $Stage; apps = $Apps; exec_apps = $ExecApps; crash_app = $CrashApp; crash_flow = $CrashFlow
     crash_batch = $CrashBatchSize; hard_po = [bool]$HardPowerOff; engine = $Engine; exec_engine = $ExecEngine
     inno_inst = $InnoSetupInstaller; state = $StateFile; evidence = [IO.Path]::GetFullPath($Evidence).TrimEnd('\')
     resume = [bool]$Resume; retry_failed = [bool]$RetryFailed; max_min = $MaxMinutes; max_items = $MaxItems
     min_e = $MinEGiB; min_c = $MinCGiB; min_ram = $MinRamGiB; no_uninst = [bool]$NoUninstaller
+    offline = $c2Net.offline; network_mode = $c2Net.mode
 }
 
 . (Join-Path $PSScriptRoot 'rig.ps1') -VmName $C2Vm -No3D
@@ -254,6 +325,7 @@ function Save-C2State($Items, [string]$Status) {
         schema = 'purge.rig.m4-c2-state/1'
         vm = $C2Vm
         stage = $C2.stage
+        network_mode = $C2.network_mode
         updated = (Get-Date).ToString('o')
         status = $Status
         items = @($Items)
@@ -316,6 +388,7 @@ if (@($workItems | Where-Object { $_.status -eq 'pending' -and (($_.kind -in 'ex
     $execEng = Get-M2Engine -Engine $C2.exec_engine
 }
 
+$C2.inno_inst = Resolve-C2InnoSetupInstaller -ExplicitPath $C2.inno_inst -CacheDir $script:CacheDir
 $innoSha = ''
 if ($C2.inno_inst) {
     if (-not (Test-Path -LiteralPath $C2.inno_inst -PathType Leaf)) { throw "Inno Setup installer not found: $($C2.inno_inst)" }
@@ -333,16 +406,20 @@ $hasPw = [bool]($env:VMPWFILE -and (Test-Path -LiteralPath $env:VMPWFILE -PathTy
 
 $gate = Test-C2StartConditions -Items $workItems -VmName $C2Vm -SnapshotsPresent $snapsPresent -RunningVms $runningVms `
     -CFreeGiB $cFree -EFreeGiB $eFree -RamFreeGiB $ramFree -MinCGiB $C2.min_c -MinEGiB $C2.min_e -MinRamGiB $C2.min_ram `
-    -HasPwFile $hasPw -EnginePath $scanEng -ExecEnginePath $execEng -InnoSha256 $innoSha -NoUninstaller:$C2.no_uninst
+    -HasPwFile $hasPw -EnginePath $scanEng -ExecEnginePath $execEng -InnoSha256 $innoSha -NoUninstaller:$C2.no_uninst `
+    -Offline $C2.offline -HasInnoInstaller ([bool]$C2.inno_inst)
 if (-not $gate.ok) {
     Write-Host "REFUSED: C2 start conditions not met:`n  $($gate.errors -join "`n  ")"
     exit 2
+}
+if ($C2.offline) {
+    Assert-C2OfflineBatchPreflight -Items $workItems -CacheDir $script:CacheDir -InnoInstallerPath $C2.inno_inst
 }
 
 if (Test-Path -LiteralPath $C2.evidence) { throw "Evidence directory already exists: $($C2.evidence)" }
 New-Item -ItemType Directory -Force $C2.evidence | Out-Null
 $script:RigLogFile = Join-Path $C2.evidence 'host.log'
-Write-RigLog ("rig-m4-c2 stage={0} resume={1} pending={2}/{3} C={4:N2}GiB E={5:N2}GiB RAM={6:N2}GiB" -f $C2.stage, $C2.resume, @($workItems | Where-Object { $_.status -eq 'pending' }).Count, $workItems.Count, $cFree, $eFree, $ramFree)
+Write-RigLog ("rig-m4-c2 stage={0} network={1} resume={2} pending={3}/{4} C={5:N2}GiB E={6:N2}GiB RAM={7:N2}GiB" -f $C2.stage, $C2.network_mode, $C2.resume, @($workItems | Where-Object { $_.status -eq 'pending' }).Count, $workItems.Count, $cFree, $eFree, $ramFree)
 
 $batchStart = Get-Date
 $ranCount = 0
@@ -369,9 +446,10 @@ try {
         Save-C2State $workItems 'running'
         Write-RigLog "=== C2 item $($it.id) (run=$($it.run), snapshot=$($it.snapshot)) ==="
         try {
+            $it.network_mode = $C2.network_mode
             switch ($it.kind) {
                 'ext' {
-                    $res = @(Invoke-Campaign -Ids @($it.app) -Nulls 0 -Snapshot 'rig-base' -RunPrefix 'm4ext-' -Engine $scanEng -Flow 'ext' -No3D)
+                    $res = @(Invoke-Campaign -Ids @($it.app) -Nulls 0 -Snapshot 'rig-base' -RunPrefix 'm4ext-' -Engine $scanEng -Flow 'ext' -No3D -Offline:$C2.offline)
                     $copiedLogs = @(Copy-C2CampaignLogs $script:RunsDir $C2.evidence $t0 $it.run)
                     if ($copiedLogs.Count) { Write-RigLog "  archived campaign log(s): $($copiedLogs -join ', ')" }
                     if (-not ($res.Count -eq 1 -and $res[0].ok)) { throw "ext campaign failed: $($res[0].error)" }
@@ -379,7 +457,7 @@ try {
                 'force' {
                     # -NoUninstaller requires the rig-exec engine (review M1).
                     $forceEng = if ($C2.no_uninst) { $execEng } else { $scanEng }
-                    $res = @(Invoke-Campaign -Ids @($it.app) -Nulls 0 -Snapshot 'rig-base' -RunPrefix 'm4force-' -Engine $forceEng -Flow 'force' -NoUninstaller:$C2.no_uninst -No3D)
+                    $res = @(Invoke-Campaign -Ids @($it.app) -Nulls 0 -Snapshot 'rig-base' -RunPrefix 'm4force-' -Engine $forceEng -Flow 'force' -NoUninstaller:$C2.no_uninst -No3D -Offline:$C2.offline)
                     $copiedLogs = @(Copy-C2CampaignLogs $script:RunsDir $C2.evidence $t0 $it.run)
                     if ($copiedLogs.Count) { Write-RigLog "  archived campaign log(s): $($copiedLogs -join ', ')" }
                     if (-not ($res.Count -eq 1 -and $res[0].ok)) { throw "force campaign failed: $($res[0].error)" }
@@ -387,32 +465,33 @@ try {
                 { $_ -in 'exec-ext', 'exec-force' } {
                     $flow = if ($it.kind -eq 'exec-force') { 'force' } else { 'ext' }
                     $null = Move-RunToOld -Run $it.run
-                    Restore-Base -Snapshot 'm2-base' -No3D -DiagDir (Join-Path $C2.evidence 'boot-diag')
+                    Restore-Base -Snapshot 'm2-base' -No3D -Offline:$C2.offline -DiagDir (Join-Path $C2.evidence 'boot-diag')
                     $inst = @(Get-CachedRunFiles -Id $it.app)
                     Push-Tools -Engine $execEng -Installers $inst
                     Push-M2Install
                     $null = Push-M2Ambient
-                    $x = Invoke-Run -Id $it.app -RunPrefix "$($it.run)-scan-" -Engine -Flow $flow -NoUninstaller:($flow -eq 'force' -and $C2.no_uninst)
+                    $x = Invoke-Run -Id $it.app -RunPrefix "$($it.run)-scan-" -Engine -Flow $flow -NoUninstaller:($flow -eq 'force' -and $C2.no_uninst) -Offline:$C2.offline
                     $chkScan = Test-RunResult -Run $x.run -NotBefore $t0
                     if (-not $chkScan.ok) { throw "scan run $($x.run): $($chkScan.error)" }
                     # data_root_only (review H2): install.ps1 -EngineOnly rejects rig-exec builds.
                     $j = Invoke-M2Job -Run $it.run -Mode 'm2-fidelity' -Stage 'app' -Opts ([ordered]@{
                         mode = 'm2-fidelity'; app = $it.app; app_run = $x.run; plan_file = 'plan-purge.json'; fp = 'fp.json'; data_root_only = $true
-                    }) -TimeoutSec 7200
+                    }) -TimeoutSec 7200 -Offline:$C2.offline
                     $null = Pull-Run -Run $it.run
                     if ($j.error) { throw "exec-run failed: $($j.error)" }
                     $chkExec = Test-RunResult -Run $it.run -NotBefore $t0
                     if (-not $chkExec.ok) { throw "exec round trip $($it.run): $($chkExec.error)" }
                 }
                 'crash' {
+                    $crashInst = @(Get-CachedRunFiles -Id $it.app)
                     $opts = [ordered]@{ mode = 'm4-app-crash'; snapshot = 'm2-base'; app = $it.app; flow = $it.flow; batch = $C2.crash_batch; hard_poweroff = $C2.hard_po }
                     $rec = Invoke-SnapshotJob -Run $it.run -Mode 'm4-app-crash' -Opts $opts -Template 'm4-app-crash.ps1' `
-                        -Snapshot 'm2-base' -Engine $execEng -HardPowerOff:$C2.hard_po -No3D -TimeoutSec 14400
+                        -Snapshot 'm2-base' -Engine $execEng -HardPowerOff:$C2.hard_po -No3D -Offline:$C2.offline -Installers $crashInst -TimeoutSec 14400
                     if (-not $rec.ok) { throw "crash matrix failed: $($rec.error)" }
                 }
                 'traps' {
                     $null = Move-RunToOld -Run $it.run
-                    Restore-Base -Snapshot 'm2-base' -No3D -DiagDir (Join-Path $C2.evidence 'boot-diag')
+                    Restore-Base -Snapshot 'm2-base' -No3D -Offline:$C2.offline -DiagDir (Join-Path $C2.evidence 'boot-diag')
                     # -NoUninstaller requires rig-exec (review M1); push Inno directly without -Installers (review M4).
                     $trapsEng = if ($C2.no_uninst) { $execEng } else { $scanEng }
                     Push-Tools -Engine $trapsEng
@@ -462,6 +541,7 @@ try {
         schema = 'purge.rig.m4-c2-batch/1'
         vm = $C2Vm
         stage = $C2.stage
+        network_mode = $C2.network_mode
         status = $finalStatus
         resumable = ($remaining.Count -gt 0)
         completed = ($remaining.Count -eq 0 -and $failedCount -eq 0)

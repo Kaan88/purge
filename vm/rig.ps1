@@ -1268,12 +1268,13 @@ foreach (`$d in @('C:\cr\out\$Run', 'C:\cr\work\$Run')) {
 }
 
 function Invoke-HardPowerCycle {
-    param([int]$AgentTimeoutSec = 600)
+    param([int]$AgentTimeoutSec = 600, [switch]$Offline)
     Assert-RigVm
     Write-RigLog "  hard power-off of $script:VmName"
     $r = Invoke-VBox @('controlvm', $script:VmName, 'poweroff')
     if ($r.code -ne 0) { throw "controlvm poweroff failed: $($r.out -join ' ')" }
     $null = Wait-VmState @('poweroff', 'aborted') 120
+    if ($Offline) { $null = Set-VmNicLinkState -State 'off' }
     $r = Invoke-VBox @('startvm', $script:VmName, '--type', 'headless')
     if ($r.code -ne 0) { throw "startvm failed: $($r.out -join ' ')" }
     $null = Wait-VmState @('running') 120
@@ -1284,7 +1285,7 @@ function Invoke-HardPowerCycle {
 # continuation marker names. Returns {run, stages[{stage, job, done, seconds, continuation}], logs[], done, error}.
 function Invoke-M2Job {
     param([Parameter(Mandatory)][string]$Run, [Parameter(Mandatory)][string]$Mode, [string]$Stage = 'start', $Opts = @{}, [string]$Template = '',
-          [int]$TimeoutSec = 14400, [switch]$HardPowerOff, [int]$MaxContinuations = 60)
+          [int]$TimeoutSec = 14400, [switch]$HardPowerOff, [switch]$Offline, [int]$MaxContinuations = 60)
     $res = [ordered]@{ run = $Run; stages = (New-Object System.Collections.ArrayList); logs = (New-Object System.Collections.ArrayList); done = $false; error = $null }
     $lastSeq = 0
     $tmpDir = Join-Path (Get-HostTemp) 'vmjobs'
@@ -1312,7 +1313,7 @@ function Invoke-M2Job {
             elseif ($m.kind -eq 'poweroff') {
                 if (-not $HardPowerOff) { throw 'the guest asked for a hard power-off but -HardPowerOff is not set' }
                 Sync-GuestRunFiles -Run $Run
-                Invoke-HardPowerCycle
+                Invoke-HardPowerCycle -Offline:$Offline
             } else { throw "unknown continuation kind '$($m.kind)'" }
         } catch { $res.error = "continuation $seq ($($m.kind)): $($_.Exception.Message)"; return [pscustomobject]$res }
         $Stage = "$($m.next)"
@@ -1327,22 +1328,32 @@ function Invoke-M2Job {
 function Invoke-SnapshotJob {
     param([Parameter(Mandatory)][string]$Run, [Parameter(Mandatory)][string]$Mode, $Opts = @{}, [string]$Template = '', [string]$Snapshot = 'm2-base',
           [string]$Engine = '', [switch]$HardPowerOff, [switch]$NoRestore, [int]$TimeoutSec = 14400, [scriptblock]$After = $null,
-          [string]$ExecutionEngine = $env:RIG_VM_EXECUTION_ENGINE, [switch]$No3D = ($env:RIG_VM_NO_3D -eq '1'))
+          [string]$ExecutionEngine = $env:RIG_VM_EXECUTION_ENGINE, [switch]$No3D = ($env:RIG_VM_NO_3D -eq '1'),
+          [switch]$Offline, [string[]]$Installers = @())
     Assert-RigVm
     $eng = Get-M2Engine -Engine $Engine
     if ($Run -cnotmatch '^[a-z0-9][a-z0-9_.-]*$') { throw "bad run name '$Run'" }
     $t = Get-Date
-    $rec = [ordered]@{ run = $Run; mode = $Mode; snapshot = $Snapshot; vm = $script:VmName; engine = $eng; ok = $false; error = $null; start = $t.ToString('o'); end = $null
+    $rec = [ordered]@{ run = $Run; mode = $Mode; snapshot = $Snapshot; vm = $script:VmName; engine = $eng; network_mode = $null; ok = $false; error = $null; start = $t.ToString('o'); end = $null
         seconds = $null; stages = @(); pulled = 0; started = $null; failed_phases = @(); after = $null }
     $logs = @()
     try {
         $null = Move-RunToOld -Run $Run
-        if (-not $NoRestore) { Restore-Base -Snapshot $Snapshot -ExecutionEngine $ExecutionEngine -No3D:$No3D } else { Wait-Agent -TimeoutSec 120 }
-        Push-Tools -Engine $eng
+        $script:LastNetworkMode = $null
+        if (-not $NoRestore) {
+            Restore-Base -Snapshot $Snapshot -ExecutionEngine $ExecutionEngine -No3D:$No3D -Offline:$Offline
+            $appliedMode = if ($script:LastNetworkMode) { $script:LastNetworkMode } else { if ($Offline) { 'offline' } else { 'online' } }
+        } else {
+            $appliedMode = Set-VmNicLinkState -State $(if ($Offline) { 'off' } else { 'on' })
+            Wait-Agent -TimeoutSec 120
+        }
+        $rec.network_mode = $appliedMode
+        $appliedOffline = ($appliedMode -eq 'offline')
+        Push-Tools -Engine $eng -Installers $Installers
         Push-M2Install
         $isNull = $(if ($Opts -is [System.Collections.IDictionary]) { [bool]$Opts['null'] } else { [bool]$Opts.null })
         $null = Push-M2Ambient -None:$isNull
-        $j = Invoke-M2Job -Run $Run -Mode $Mode -Opts $Opts -Template $Template -TimeoutSec $TimeoutSec -HardPowerOff:$HardPowerOff
+        $j = Invoke-M2Job -Run $Run -Mode $Mode -Opts $Opts -Template $Template -TimeoutSec $TimeoutSec -HardPowerOff:$HardPowerOff -Offline:$appliedOffline
         $rec.stages = @($j.stages); $logs = @($j.logs)
         if ($j.error) { $rec.error = $j.error }
         if ($After -and $j.done) { $rec.after = & $After $rec }

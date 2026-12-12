@@ -606,10 +606,10 @@ function Invoke-M2Fidelity([string]`$Before, [string]`$After, [string]`$Journal,
         function Get-PwFile { 'pw' }
         function Remove-PwTemp { }
         function Move-RunToOld { param([string]$Run) $null }
-        function Restore-Base { param([string]$Snapshot, [string]$ExecutionEngine, [switch]$No3D) }
+        function Restore-Base { param([string]$Snapshot, [string]$ExecutionEngine, [switch]$No3D, [switch]$Offline) }
         function Push-Tools { param([string]$Engine, [switch]$NoBaselines, [string[]]$Installers, [switch]$HideExact, [switch]$ViewFile) }
         function Get-CachedRunFiles { param([string]$Id) @() }
-        function Invoke-Run { param([string]$Id, [string]$RunPrefix, [switch]$Engine, [switch]$ExtraChecks, $M1b, [string]$ExpectTrust, [string]$Flow, [switch]$NoUninstaller) [pscustomobject]@{ run = "$RunPrefix$Id"; done = $true; seconds = 1; pulled = @('run.json') } }
+        function Invoke-Run { param([string]$Id, [string]$RunPrefix, [switch]$Engine, [switch]$ExtraChecks, $M1b, [string]$ExpectTrust, [string]$Flow, [switch]$NoUninstaller, [switch]$Offline) [pscustomobject]@{ run = "$RunPrefix$Id"; done = $true; seconds = 1; pulled = @('run.json') } }
         function Test-RunResult { param([string]$Run, [datetime]$NotBefore) [pscustomobject]@{ ok = $true; started = '2026-12-12T00:00:00Z'; failed_phases = @(); error = $null } }
 
         $tStart = Get-Date
@@ -628,6 +628,52 @@ function Invoke-M2Fidelity([string]`$Before, [string]`$After, [string]`$Journal,
         Check 'R3 M5: Copy-C2CampaignLogs archives campaign log and summary into evidence\campaigns' (
             $copied.Count -ge 2 -and (@($copied | Where-Object { $_ -like '*m4ext-npp-campaign-*.log' }).Count -ge 1)
         ) ($copied -join ', ')
+
+        # Offline default for C2: Resolve-C2NetworkMode, Resolve-C2InnoSetupInstaller, Test-C2StartConditions offline traps,
+        # and Assert-C2OfflineBatchPreflight (baked apps pass, uncached C1 app or missing Inno installer refused before boot).
+        $nmDef = Resolve-C2NetworkMode
+        $nmOn  = Resolve-C2NetworkMode -Online $true
+        Check 'C2 offline default: Resolve-C2NetworkMode defaults offline and honours -Online opt-out' (
+            $nmDef.offline -eq $true -and $nmDef.mode -ceq 'offline' -and
+            $nmOn.offline -eq $false -and $nmOn.mode -ceq 'online'
+        )
+        Expect-Throw 'C2 offline default: both -Offline and -Online refused' { Resolve-C2NetworkMode -Offline $true -Online $true -ExplicitOffline $true } 'not both'
+
+        $noInnoOffline = Test-C2StartConditions -Items $plan -VmName 'Inbound-Win11-Test' -SnapshotsPresent @('rig-base', 'm2-base') -RunningVms @() `
+            -CFreeGiB 20 -EFreeGiB 21 -RamFreeGiB 8 -HasPwFile $true -EnginePath 'C:\e.exe' -ExecEnginePath 'C:\rx.exe' -Offline $true -HasInnoInstaller $false
+        Check 'C2 offline default: Test-C2StartConditions refuses offline traps without cached Inno installer' (
+            (-not $noInnoOffline.ok) -and (($noInnoOffline.errors -join '; ') -match 'innosetup-6\.7\.4\.exe')
+        )
+
+        $offCache = Join-Path $Work 'c2-offline-cache'
+        New-Item -ItemType Directory -Force $offCache | Out-Null
+        $fakeInno = Join-Path $offCache 'innosetup-6.7.4.exe'
+        [IO.File]::WriteAllText($fakeInno, 'not-real-inno')
+        Check 'C2 offline default: Resolve-C2InnoSetupInstaller auto-discovers cached innosetup-6.7.4.exe' (
+            (Resolve-C2InnoSetupInstaller '' $offCache) -ceq $fakeInno
+        )
+        # Preflight refuses traps with missing Inno or wrong SHA-256, and refuses uncached non-baked C1 app (obs).
+        $planBakedExt = @(New-C2WorkPlan -Stage 'ext' -Apps @('npp', '7zip'))
+        $null = Assert-C2OfflineBatchPreflight -Items $planBakedExt -CacheDir $offCache
+        Check 'C2 offline preflight: baked apps (npp, 7zip) pass preflight without extra cache files' $true
+        $planObs = @(New-C2WorkPlan -Stage 'ext' -Apps @('obs'))
+        Expect-Throw 'C2 offline preflight: uncached C1 app (obs) refused with OFFLINE_PREFLIGHT_MISSING' {
+            Assert-C2OfflineBatchPreflight -Items $planObs -CacheDir $offCache
+        } 'OFFLINE_PREFLIGHT_MISSING'
+        $planTraps = @(New-C2WorkPlan -Stage 'traps')
+        Expect-Throw 'C2 offline preflight: traps without cached Inno refused with OFFLINE_PREFLIGHT_MISSING' {
+            Assert-C2OfflineBatchPreflight -Items $planTraps -CacheDir $offCache -InnoInstallerPath ''
+        } 'OFFLINE_PREFLIGHT_MISSING'
+        Expect-Throw 'C2 offline preflight: traps with wrong Inno SHA-256 refused with OFFLINE_PREFLIGHT_MISSING' {
+            Assert-C2OfflineBatchPreflight -Items $planTraps -CacheDir $offCache -InnoInstallerPath $fakeInno
+        } 'OFFLINE_PREFLIGHT_MISSING'
+        $c2Src = [IO.File]::ReadAllText((Join-Path $Vm 'rig-m4-c2.ps1'))
+        Check 'C2 offline default: rig-m4-c2.ps1 threads -Offline:$C2.offline and records network_mode' (
+            $c2Src.Contains('[switch] $Offline = $true') -and
+            $c2Src.Contains('Assert-C2OfflineBatchPreflight') -and
+            $c2Src.Contains('-Offline:$C2.offline') -and
+            $c2Src.Contains('network_mode = $C2.network_mode')
+        )
     }
 }
 

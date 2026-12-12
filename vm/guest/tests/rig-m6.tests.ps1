@@ -257,6 +257,58 @@ Check 'm6-r2-cases.json covers all hostile targets from plan' ($missingH.Count -
         $rigM6Text.Contains("'starting', 'stopping', 'saving', 'restoring'") -and
         $rigM6Text.Contains('for ($i = 1; $i -le 6 -and -not $restored; $i++)')
     )
+
+    # Offline default for M6 (Package E): Resolve-M6NetworkMode, Resolve-M6InnoSetupInstaller, Test-M6StartConditions,
+    # and Assert-M6OfflineBatchPreflight (R2 baked apps pass; R3 requires cached Inno with matching SHA-256).
+    $m6Def = Resolve-M6NetworkMode
+    $m6On  = Resolve-M6NetworkMode -Online $true
+    Check 'M6 offline default: Resolve-M6NetworkMode defaults offline and honours -Online opt-out' (
+        $m6Def.offline -eq $true -and $m6Def.mode -ceq 'offline' -and
+        $m6On.offline -eq $false -and $m6On.mode -ceq 'online'
+    )
+    Expect-Throw 'M6 offline default: both -Offline and -Online refused' { Resolve-M6NetworkMode -Offline $true -Online $true -ExplicitOffline $true } 'not both'
+
+    $noInnoR3 = Test-M6StartConditions -VmName 'Inbound-Win11-Test' -SnapshotsPresent @('rig-base') -RunningVms @() -CFreeGiB 20 -EFreeGiB 12 -RamFreeGiB 8 -Offline $true -NeedsInno $true -HasInnoInstaller $false
+    Check 'M6 offline default: Test-M6StartConditions refuses offline R3 without cached Inno installer' (
+        (-not $noInnoR3.ok) -and (($noInnoR3.errors -join '; ') -match 'innosetup-6\.7\.4\.exe')
+    )
+    $m6Cache = Join-Path $Work 'm6-offline-cache'
+    New-Item -ItemType Directory -Force $m6Cache | Out-Null
+    $m6FakeInno = Join-Path $m6Cache 'innosetup-6.7.4.exe'
+    [IO.File]::WriteAllText($m6FakeInno, 'wrong-bytes')
+    Check 'M6 offline default: Resolve-M6InnoSetupInstaller auto-discovers cached innosetup-6.7.4.exe' (
+        (Resolve-M6InnoSetupInstaller '' $m6Cache) -ceq $m6FakeInno
+    )
+    & {
+        . (Join-Path $Vm 'rig.ps1')
+        $planR2 = @(Get-M6RunPlan 'r2' @() $cases)
+        # thunderbird.exe is NOT baked in rig-base; empty host cache must refuse R2 offline preflight!
+        Expect-Throw 'M6 offline preflight: R2 refused when pre-app thunderbird.exe is missing from host cache' {
+            Assert-M6OfflineBatchPreflight -Plan $planR2 -CacheDir $m6Cache -Snapshot 'rig-base'
+        } 'OFFLINE_PREFLIGHT_MISSING'
+        # Once cache-sources.json + thunderbird.exe are cached, R2 preflight passes (7zip/npp/git are baked in rig-base).
+        [IO.File]::WriteAllText((Join-Path $m6Cache 'cache-sources.json'), '{}')
+        [IO.File]::WriteAllText((Join-Path $m6Cache 'thunderbird.exe'), 'tb')
+        $null = Assert-M6OfflineBatchPreflight -Plan $planR2 -CacheDir $m6Cache -Snapshot 'rig-base'
+        Check 'M6 offline preflight: R2 passes once thunderbird.exe is cached (7zip/npp/git baked)' $true
+        $planAll = @(Get-M6RunPlan 'all' @() $cases)
+        Expect-Throw 'M6 offline preflight: R3 without cached Inno refused with OFFLINE_PREFLIGHT_MISSING' {
+            Assert-M6OfflineBatchPreflight -Plan $planAll -CacheDir $m6Cache -Snapshot 'rig-base' -InnoInstallerPath ''
+        } 'OFFLINE_PREFLIGHT_MISSING'
+        Expect-Throw 'M6 offline preflight: R3 with wrong Inno SHA-256 refused with OFFLINE_PREFLIGHT_MISSING' {
+            Assert-M6OfflineBatchPreflight -Plan $planAll -CacheDir $m6Cache -Snapshot 'rig-base' -InnoInstallerPath $m6FakeInno
+        } 'OFFLINE_PREFLIGHT_MISSING'
+        $planUncached = @(Get-M6RunPlan 'r2' @('obs') $cases)
+        Expect-Throw 'M6 offline preflight: uncached R2 app (obs) refused with OFFLINE_PREFLIGHT_MISSING' {
+            Assert-M6OfflineBatchPreflight -Plan $planUncached -CacheDir $m6Cache -Snapshot 'rig-base'
+        } 'OFFLINE_PREFLIGHT_MISSING'
+    }
+    Check 'M6 offline default: rig-m6.ps1 threads -Offline:$M6.offline and records network_mode' (
+        $rigM6Text.Contains('[switch] $Offline = $true') -and
+        $rigM6Text.Contains('Assert-M6OfflineBatchPreflight') -and
+        $rigM6Text.Contains('-Offline:$M6.offline') -and
+        $rigM6Text.Contains('network_mode = $M6.network_mode')
+    )
 }
 
 # ------------------------------------------------------------------------ 7. m6-r2-score.ps1 --self-test + 8-row mutation proof
