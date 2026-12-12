@@ -575,11 +575,20 @@ function Invoke-FidelityMode {
 
 # Real app round trip (stage 'app'): the plan of the M1a engine run <app_run> (installed, engine/vendor uninstall,
 # post scan), executed with its default selection (Safe + preselected), execdiff, undo, fidelity.
+# Creates %ProgramData%\Purge (admin-only) without deploying purge-engine.exe into Program Files,
+# because install.ps1 -EngineOnly rejects rig-exec builds (review H2); Get-M2EngineExe uses C:\cr\bin\purge-engine.exe.
+function Step-DataRootOnly {
+    $r1 = Invoke-M2Script $RigInstallScript ('-DataRootOnly -ReportPath ' + (Q (F 'install-dataroot.json')))
+    Set-M2Result $R 'install' ([ordered]@{ mode = 'data-root-only'; exit = $r1.exit })
+    $S.engine.exe = Get-M2EngineExe
+    if ($r1.exit -ne 0) { throw "install.ps1 -DataRootOnly exited $($r1.exit)" }
+}
+
 function Invoke-AppStage {
     $app = "$(Get-M2Opt $Opts 'app' '')"; $appRun = "$(Get-M2Opt $Opts 'app_run' '')"
     if ($app -cnotmatch '^[a-z0-9][a-z0-9_-]*$' -or $appRun -cnotmatch '^[a-z0-9][a-z0-9_.-]*$') { throw "app stage needs opts app / app_run ('$app', '$appRun')" }
-    if (-not (Test-Path -LiteralPath $RigEngineInstalled -PathType Leaf) -and (Get-M2Opt $Opts 'install_if_missing' $false)) {
-        Phase 'install' { Step-Install } $S
+    if ((Get-M2Opt $Opts 'data_root_only' $false) -or (Get-M2Opt $Opts 'install_if_missing' $false)) {
+        Phase 'install-dataroot' { Step-DataRootOnly } $S
     }
     $tag = "app-$app"
     $script:AppRec = $null

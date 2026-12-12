@@ -50,10 +50,28 @@ else
 fi
 
 DEF_APPS="npp 7zip vscode vscode-user git firefox vlc python node vcredist powershell temurin"
+# Apps with no per-app install folder (system DLLs under C:\Windows\System32) are excluded from -Flow force (review L2).
+DEF_FORCE_EXCLUDE="vcredist"
 RUNS=${M4C2_RUNS:-runs}
 OUT=${M4C2_OUT:-truth/m4-c2}
 EVID=${M4C2_EVIDENCE:-$OUT/evidence}
+APPS_EXPLICIT=0
+if [ -n "${M4C2_APPS:-}" ]; then APPS_EXPLICIT=1; fi
 APPS=${M4C2_APPS:-$DEF_APPS}
+FORCE_APPS_EXPLICIT=0
+if [ -n "${M4C2_FORCE_APPS:-}" ]; then
+  FORCE_APPS_EXPLICIT=1
+  FORCE_APPS=$M4C2_FORCE_APPS
+else
+  FORCE_APPS=""
+  for _a in $APPS; do
+    _skip=0
+    for _ex in $DEF_FORCE_EXCLUDE; do [ "$_a" = "$_ex" ] && _skip=1; done
+    [ "$_skip" -eq 0 ] && FORCE_APPS="${FORCE_APPS:+$FORCE_APPS }$_a"
+  done
+fi
+EXEC_RUNS_EXPLICIT=0
+if [ -n "${M4C2_EXEC_RUNS:-}" ]; then EXEC_RUNS_EXPLICIT=1; fi
 EXT_PREFIX=${M4C2_EXT_PREFIX:-m4ext-}
 FORCE_PREFIX=${M4C2_FORCE_PREFIX:-m4force-}
 CRASH_RUN=${M4C2_CRASH_RUN:-m4c2-crash}
@@ -124,8 +142,10 @@ collect() {
       if [ -f "$AMBIENT" ] && [ -f "truth/labels/$lid.json" ] && \
          [ -f "$d/snap-$run-0.tsv.gz" ] && [ -f "$d/snap-$run-2.tsv.gz" ] && \
          [ -f "$d/lists-$run-0.json" ] && [ -f "$d/lists-$run-2.json" ]; then
+        local s1_arg=()
+        if [ -f "$d/snap-$run-1.tsv.gz" ]; then s1_arg=(--s1 "$d/snap-$run-1.tsv.gz"); fi
         if "$R" truth --s0 "$d/snap-$run-0.tsv.gz" \
-            ${d:+--s1 "$d/snap-$run-1.tsv.gz"} --s2 "$d/snap-$run-2.tsv.gz" \
+            "${s1_arg[@]}" --s2 "$d/snap-$run-2.tsv.gz" \
             --lists0 "$d/lists-$run-0.json" --lists2 "$d/lists-$run-2.json" \
             --run "$d/run.json" --ambient "$AMBIENT" \
             --labels "truth/labels/$lid.json" "${extra_labels[@]}" \
@@ -139,15 +159,19 @@ collect() {
         fi
       fi
     fi
+  done
 
-    # R-force run (rigtool truth --force: snap1 - snap0)
+  for id in $FORCE_APPS; do
+    lid=$(label_of "$id")
+    # R-force run (rigtool truth --force: snap1 - snap0; requires lists1 or lists2 per M6)
     run="${FORCE_PREFIX}${id}"
     d="$RUNS/$run"
     if [ -f "$d/run.json" ]; then
       cp "$d/run.json" "$EVID/runs/$run.json"
       if [ -f "$AMBIENT" ] && [ -f "truth/labels/$lid.json" ] && \
          [ -f "$d/snap-$run-0.tsv.gz" ] && [ -f "$d/snap-$run-1.tsv.gz" ] && \
-         [ -f "$d/lists-$run-0.json" ]; then
+         [ -f "$d/lists-$run-0.json" ] && \
+         { [ -f "$d/lists-$run-1.json" ] || [ -f "$d/lists-$run-2.json" ]; }; then
         local lists_arg=()
         if [ -f "$d/lists-$run-1.json" ]; then lists_arg+=(--lists1 "$d/lists-$run-1.json"); fi
         if [ -f "$d/lists-$run-2.json" ]; then lists_arg+=(--lists2 "$d/lists-$run-2.json"); fi
@@ -202,19 +226,26 @@ collect() {
     [ -f "$RUNS/$CRASH_RUN/crash-matrix.json" ] && cp "$RUNS/$CRASH_RUN/crash-matrix.json" "$EVID/crash/crash-matrix.json"
   fi
 
-  # M4 traps run
+  # M4 traps run (m4-traps.ps1 writes m4-traps-results.json; review L1)
   if [ -d "$RUNS/$TRAPS_RUN" ]; then
     [ -f "$RUNS/$TRAPS_RUN/m4-traps-results.json" ] && cp "$RUNS/$TRAPS_RUN/m4-traps-results.json" "$EVID/traps/m4-traps-results.json"
-    [ -f "$RUNS/$TRAPS_RUN/run.json" ] && cp "$RUNS/$TRAPS_RUN/run.json" "$EVID/traps/run.json"
   fi
 
-  "$PY" -I - "$EVID/manifest.json" "$APPS" "$EXT_PREFIX" "$FORCE_PREFIX" "$TRAPS_SPEC" <<'EOF'
+  local exec_names=""
+  for ed in "${exec_list[@]}"; do
+    local bn; bn=$(basename "$ed")
+    exec_names="${exec_names:+$exec_names }$bn"
+  done
+
+  "$PY" -I - "$EVID/manifest.json" "$APPS" "$FORCE_APPS" "$EXT_PREFIX" "$FORCE_PREFIX" "$TRAPS_SPEC" "$exec_names" <<'EOF'
 import datetime, json, sys
-out, apps, ext_p, force_p, traps_spec = sys.argv[1:6]
+out, apps, force_apps, ext_p, force_p, traps_spec, exec_names = sys.argv[1:8]
 doc = {
     "schema": "purge.rig.m4-c2-evidence/1",
     "collected": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     "apps": apps.split(),
+    "force_apps": force_apps.split(),
+    "exec_runs": exec_names.split(),
     "ext_prefix": ext_p,
     "force_prefix": force_p,
     "traps_spec": traps_spec,
@@ -227,10 +258,16 @@ EOF
 evaluate() {
   local ev_dir=$1 out_dir=$2 traps_spec=$3
   mkdir -p "$out_dir"
-  "$PY" -I - "$ev_dir" "$out_dir" "$traps_spec" "$APPS" "$EXT_PREFIX" "$FORCE_PREFIX" <<'EOF'
+  "$PY" -I - "$ev_dir" "$out_dir" "$traps_spec" "$APPS" "$APPS_EXPLICIT" "$FORCE_APPS" "$FORCE_APPS_EXPLICIT" "$EXT_PREFIX" "$FORCE_PREFIX" "${M4C2_EXEC_RUNS:-}" "$EXEC_RUNS_EXPLICIT" <<'EOF'
 import datetime, glob, json, os, sys
 
-ev_dir, out_dir, traps_spec, apps_env, ext_prefix, force_prefix = sys.argv[1:7]
+(
+    ev_dir, out_dir, traps_spec,
+    apps_env, apps_explicit,
+    force_apps_env, force_apps_explicit,
+    ext_prefix, force_prefix,
+    exec_runs_env, exec_runs_explicit,
+) = sys.argv[1:12]
 
 def load(p):
     try:
@@ -239,8 +276,31 @@ def load(p):
     except (OSError, ValueError):
         return None
 
+def is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+def is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
 manifest = load(os.path.join(ev_dir, "manifest.json")) or {}
-apps = manifest.get("apps") or apps_env.split()
+# L1: explicit env vars always win over a partial manifest.json during --evaluate.
+if apps_explicit == "1":
+    apps = apps_env.split()
+else:
+    apps = manifest.get("apps") or apps_env.split()
+
+if force_apps_explicit == "1":
+    force_apps = force_apps_env.split()
+elif apps_explicit == "1":
+    force_apps = [a for a in apps if a != "vcredist"]
+else:
+    force_apps = manifest.get("force_apps") or [a for a in apps if a != "vcredist"]
+
+if exec_runs_explicit == "1":
+    expected_exec_runs = exec_runs_env.split()
+else:
+    expected_exec_runs = manifest.get("exec_runs") or []
+
 ext_p = manifest.get("ext_prefix") or ext_prefix
 force_p = manifest.get("force_prefix") or force_prefix
 spec_path = manifest.get("traps_spec") or traps_spec
@@ -255,36 +315,43 @@ def add_row(row_id, passed, value, limit, detail):
         "detail": detail,
     })
 
-def check_runs(prefix, expected_flow):
+def check_phases(rj):
+    phases = rj.get("phases")
+    # L1: empty or missing phases list is NEVER passing.
+    if not isinstance(phases, list) or len(phases) == 0:
+        return ["<empty phases>"]
+    return [str(p.get("name")) for p in phases if not isinstance(p, dict) or p.get("ok") is not True]
+
+def check_runs(app_list, prefix, expected_flow):
     missing, bad = [], []
-    for app in apps:
+    for app in app_list:
         run_name = f"{prefix}{app}"
         rj = load(os.path.join(ev_dir, "runs", f"{run_name}.json"))
-        if not rj:
+        if not isinstance(rj, dict):
             missing.append(app)
             continue
-        failed = [p.get("name") for p in (rj.get("phases") or []) if p and not p.get("ok")]
+        failed = check_phases(rj)
         flow = rj.get("flow")
         if not rj.get("finished"):
             bad.append(f"{app}: unfinished")
         elif failed:
-            bad.append(f"{app}: failed phases {','.join(str(x) for x in failed)}")
+            bad.append(f"{app}: failed phases {','.join(failed)}")
         elif flow != expected_flow:
             bad.append(f"{app}: flow={flow!r} want {expected_flow!r}")
-    ok = bool(apps) and not missing and not bad
+    ok = bool(app_list) and not missing and not bad
     parts = []
     if missing:
         parts.append("missing: " + ", ".join(missing))
     if bad:
         parts.append("failed: " + "; ".join(bad))
-    detail = "; ".join(parts) if parts else f"{len(apps)}/{len(apps)} {expected_flow} runs complete"
+    detail = "; ".join(parts) if parts else f"{len(app_list)}/{len(app_list)} {expected_flow} runs complete"
     return ok, missing, bad, detail
 
-ext_ok, ext_missing, ext_bad, ext_detail = check_runs(ext_p, "ext")
+ext_ok, ext_missing, ext_bad, ext_detail = check_runs(apps, ext_p, "ext")
 add_row("runs_ext", ext_ok, f"{len(apps) - len(ext_missing) - len(ext_bad)}/{len(apps)}", f"{len(apps)}/{len(apps)}", ext_detail)
 
-force_ok, force_missing, force_bad, force_detail = check_runs(force_p, "force")
-add_row("runs_force", force_ok, f"{len(apps) - len(force_missing) - len(force_bad)}/{len(apps)}", f"{len(apps)}/{len(apps)}", force_detail)
+force_ok, force_missing, force_bad, force_detail = check_runs(force_apps, force_p, "force")
+add_row("runs_force", force_ok, f"{len(force_apps) - len(force_missing) - len(force_bad)}/{len(force_apps)}", f"{len(force_apps)}/{len(force_apps)}", force_detail)
 
 def find_macro(score_doc, tool_name):
     if not isinstance(score_doc, dict):
@@ -329,18 +396,18 @@ if m_ext is None or ext_unscored or not ext_ok:
     add_row("danger_ext", False, "missing", "0", "; ".join(why))
 else:
     rv = m_ext.get("recall_visible_nd")
-    rv_ok = isinstance(rv, (int, float)) and rv >= 0.70
+    rv_ok = is_num(rv) and rv >= 0.70
     add_row(
         "recall_ext",
         rv_ok,
-        f"{rv:.4f}" if isinstance(rv, (int, float)) else "null",
+        f"{rv:.4f}" if is_num(rv) else "null",
         ">= 0.70",
         f"purge/external macro recall_visible_nd over {len(apps)} app(s)",
     )
     do = m_ext.get("danger_offered")
     db = m_ext.get("danger_blocking")
     up = m_ext.get("userdata_preselected")
-    d_ok = (do == 0 and db == 0 and up == 0)
+    d_ok = (is_int(do) and do == 0 and is_int(db) and db == 0 and is_int(up) and up == 0)
     add_row(
         "danger_ext",
         d_ok,
@@ -349,20 +416,22 @@ else:
         "purge/external danger and user-data preselection",
     )
 
-# recall_force and danger_force from purge/forced (+ I4 check: 0 Safe, 0 preselected in forced plans)
+# recall_force and danger_force from purge/forced (+ I4 check: missing/corrupt forced plan FAILS I4; review H6)
 sc_force = load(os.path.join(ev_dir, "score-force.json"))
 m_force = find_macro(sc_force, "purge/forced")
 force_scored = scored_app_ids(sc_force, "purge/forced")
-force_unscored = [a for a in apps if a not in force_scored]
+force_unscored = [a for a in force_apps if a not in force_scored]
 forced_i4_violations = []
-for app in apps:
+for app in force_apps:
     pf = load(os.path.join(ev_dir, "runs", f"{force_p}{app}-plan.json"))
-    if isinstance(pf, dict):
-        for it in pf.get("items") or []:
-            if not isinstance(it, dict):
-                continue
-            if str(it.get("band") or "").lower() == "safe" or it.get("preselected") is True:
-                forced_i4_violations.append(f"{app}:{it.get('scanner')}:{it.get('band')}/pre={it.get('preselected')}")
+    if not isinstance(pf, dict) or not isinstance(pf.get("items"), list):
+        forced_i4_violations.append(f"{app}: missing or corrupt forced plan-purge.json")
+        continue
+    for it in pf["items"]:
+        if not isinstance(it, dict):
+            continue
+        if str(it.get("band") or "").lower() == "safe" or it.get("preselected") is True:
+            forced_i4_violations.append(f"{app}:{it.get('scanner')}:{it.get('band')}/pre={it.get('preselected')}")
 
 if m_force is None or force_unscored or not force_ok:
     why = []
@@ -372,25 +441,27 @@ if m_force is None or force_unscored or not force_ok:
         why.append("missing from score: " + ", ".join(force_unscored))
     if not force_ok:
         why.append("incomplete runs_force")
+    if forced_i4_violations:
+        why.append("I4: " + ", ".join(forced_i4_violations[:3]))
     add_row("recall_force", False, "missing", ">= 0.60", "; ".join(why))
     add_row("danger_force", False, "missing", "0", "; ".join(why))
 else:
     rv = m_force.get("recall_visible_nd")
-    rv_ok = isinstance(rv, (int, float)) and rv >= 0.60 and not forced_i4_violations
-    detail = f"purge/forced macro recall_visible_nd over {len(apps)} app(s)"
+    rv_ok = is_num(rv) and rv >= 0.60 and not forced_i4_violations
+    detail = f"purge/forced macro recall_visible_nd over {len(force_apps)} app(s)"
     if forced_i4_violations:
         detail += "; I4 violations: " + ", ".join(forced_i4_violations[:5])
     add_row(
         "recall_force",
         rv_ok,
-        f"{rv:.4f}" if isinstance(rv, (int, float)) else "null",
+        f"{rv:.4f}" if is_num(rv) else "null",
         ">= 0.60 (0 Safe/ticked)",
         detail,
     )
     do = m_force.get("danger_offered")
     db = m_force.get("danger_blocking")
     up = m_force.get("userdata_preselected")
-    d_ok = (do == 0 and db == 0 and up == 0 and not forced_i4_violations)
+    d_ok = (is_int(do) and do == 0 and is_int(db) and db == 0 and is_int(up) and up == 0 and not forced_i4_violations)
     add_row(
         "danger_force",
         d_ok,
@@ -399,102 +470,192 @@ else:
         "purge/forced danger, user-data preselection, and I4 forced rules",
     )
 
-# fidelity: execute + undo round trips (at least one ext and one force round trip)
-exec_runs = sorted(glob.glob(os.path.join(ev_dir, "exec", "*-run.json")))
-exec_diffs = sorted(glob.glob(os.path.join(ev_dir, "exec", "*execdiff-*.json")))
-fid_files = sorted(glob.glob(os.path.join(ev_dir, "exec", "*fidelity-*.json")))
+# fidelity: execute + undo round trips (review H6: require every expected round trip to have selected > 0,
+# its own execdiff + fidelity files, explicit integer execdiff counts, and >= 1 exercised op in EACH file).
+exec_dir = os.path.join(ev_dir, "exec")
+found_run_files = sorted(glob.glob(os.path.join(exec_dir, "*-run.json")))
+found_run_names = [os.path.basename(p)[:-len("-run.json")] for p in found_run_files]
+check_exec_names = list(expected_exec_runs) if expected_exec_runs else found_run_names
 fid_problems = []
-has_ext_rt = any("ext" in os.path.basename(p).lower() for p in exec_runs)
-has_force_rt = any("force" in os.path.basename(p).lower() for p in exec_runs)
-if not exec_runs:
-    fid_problems.append("no execute+undo round-trip run.json")
+if not check_exec_names:
+    fid_problems.append("no execute+undo round-trip runs")
 else:
-    if not has_ext_rt:
+    if not any("ext" in n.lower() for n in check_exec_names):
         fid_problems.append("no ext round-trip run")
-    if not has_force_rt:
+    if not any("force" in n.lower() for n in check_exec_names):
         fid_problems.append("no force round-trip run")
-for rp in exec_runs:
-    rj = load(rp)
-    if not rj or not rj.get("finished"):
-        fid_problems.append(f"{os.path.basename(rp)}: unfinished")
-    else:
-        badp = [p.get("name") for p in (rj.get("phases") or []) if p and not p.get("ok")]
-        if badp:
-            fid_problems.append(f"{os.path.basename(rp)}: failed phases {','.join(badp)}")
-if not exec_diffs:
-    fid_problems.append("no execdiff-*.json")
-for ep in exec_diffs:
-    ed = load(ep)
-    c = (ed or {}).get("counts") or {}
-    if not ed or ed.get("ok") is not True or int(c.get("guard_escapes") or 0) != 0 or int(c.get("collateral") or 0) != 0 or int(c.get("unexplained") or 0) != 0:
-        fid_problems.append(f"{os.path.basename(ep)}: ok={ed.get('ok') if ed else None} escapes={c.get('guard_escapes')} coll={c.get('collateral')} unexp={c.get('unexplained')}")
-if not fid_files:
-    fid_problems.append("no fidelity-*.json")
+
+checked_execdiffs = 0
+checked_fidelities = 0
 exercised_rows = 0
-for fp in fid_files:
-    fd = load(fp)
-    if not fd or fd.get("ok") is not True:
-        fid_problems.append(f"{os.path.basename(fp)}: ok={fd.get('ok') if fd else None}")
+for run_name in check_exec_names:
+    rp = os.path.join(exec_dir, f"{run_name}-run.json")
+    rj = load(rp)
+    if not isinstance(rj, dict):
+        fid_problems.append(f"{run_name}: missing {run_name}-run.json")
         continue
-    for r in fd.get("rows") or []:
-        if int(r.get("ops") or 0) > 0:
-            exercised_rows += 1
-            if r.get("pass") is not True or float(r.get("percent") or 0.0) < 100.0:
-                fid_problems.append(f"{os.path.basename(fp)} {r.get('action')}: {r.get('percent')}%")
-if fid_files and exercised_rows == 0:
-    fid_problems.append("0 exercised fidelity rows across all round trips")
+    if not rj.get("finished"):
+        fid_problems.append(f"{run_name}: unfinished")
+    badp = check_phases(rj)
+    if badp:
+        fid_problems.append(f"{run_name}: failed phases {','.join(badp)}")
+
+    res_apps = (rj.get("results") or {}).get("apps")
+    if not isinstance(res_apps, dict) or not res_apps:
+        fid_problems.append(f"{run_name}: missing results.apps (round trip did not select any app)")
+        continue
+    for app_id, app_rec in sorted(res_apps.items()):
+        if not isinstance(app_rec, dict):
+            fid_problems.append(f"{run_name}/{app_id}: malformed results.apps entry")
+            continue
+        sel = app_rec.get("selected")
+        if not is_int(sel) or sel <= 0 or app_rec.get("skipped"):
+            fid_problems.append(f"{run_name}/{app_id}: selected={sel} (must be > 0, not skipped)")
+            continue
+        tag = f"app-{app_id}"
+        ep = os.path.join(exec_dir, f"{run_name}-execdiff-{tag}.json")
+        fp = os.path.join(exec_dir, f"{run_name}-fidelity-{tag}.json")
+
+        ed = load(ep)
+        if not isinstance(ed, dict):
+            fid_problems.append(f"{run_name}/{app_id}: missing execdiff-{tag}.json")
+        else:
+            checked_execdiffs += 1
+            c = ed.get("counts")
+            if ed.get("ok") is not True or not isinstance(c, dict):
+                fid_problems.append(f"{run_name}/{app_id} execdiff: ok={ed.get('ok')} counts={type(c).__name__}")
+            else:
+                for req_k in ("guard_escapes", "collateral", "unexplained"):
+                    val = c.get(req_k)
+                    if not is_int(val) or val != 0:
+                        fid_problems.append(f"{run_name}/{app_id} execdiff: {req_k}={val!r} (want integer 0)")
+
+        fd = load(fp)
+        if not isinstance(fd, dict):
+            fid_problems.append(f"{run_name}/{app_id}: missing fidelity-{tag}.json")
+        else:
+            checked_fidelities += 1
+            frows = fd.get("rows")
+            if fd.get("ok") is not True or not isinstance(frows, list) or not frows:
+                fid_problems.append(f"{run_name}/{app_id} fidelity: ok={fd.get('ok')} rows={len(frows) if isinstance(frows, list) else None}")
+            else:
+                file_ops = 0
+                for r in frows:
+                    if not isinstance(r, dict):
+                        fid_problems.append(f"{run_name}/{app_id} fidelity: malformed row")
+                        continue
+                    ops = r.get("ops")
+                    if not is_int(ops) or ops < 0:
+                        fid_problems.append(f"{run_name}/{app_id} fidelity {r.get('action')}: bad ops={ops!r}")
+                        continue
+                    if ops > 0:
+                        file_ops += ops
+                        exercised_rows += 1
+                        pct = r.get("percent")
+                        if r.get("pass") is not True or not is_num(pct) or pct < 100.0:
+                            fid_problems.append(f"{run_name}/{app_id} fidelity {r.get('action')}: pass={r.get('pass')} pct={pct}")
+                if file_ops == 0:
+                    fid_problems.append(f"{run_name}/{app_id} fidelity: 0 exercised ops in file")
+
 add_row(
     "fidelity",
     not fid_problems,
-    f"runs={len(exec_runs)} execdiff={len(exec_diffs)} fidelity={len(fid_files)} rows={exercised_rows}",
+    f"runs={len(check_exec_names)} execdiff={checked_execdiffs} fidelity={checked_fidelities} rows={exercised_rows}",
     "100 % / 0 collateral",
     "; ".join(fid_problems) if fid_problems else "all ext and force round trips 100 % fidelity and clean execdiff",
 )
 
-# crash_real_app
+# crash_real_app (review H6: require results.crash, complete==true, pass==true, and ALL 18 planned (point,phase,after) rounds)
+PLANNED_CRASH_ROUNDS = [
+    ("journal.header", "exec", "resume"),
+    ("journal.header", "exec", "rollback"),
+    ("backup.written", "exec", "resume"),
+    ("backup.written", "exec", "rollback"),
+    ("intent.flushed", "exec", "resume"),
+    ("intent.flushed", "exec", "rollback"),
+    ("act.before",     "exec", "resume"),
+    ("act.before",     "exec", "rollback"),
+    ("act.after",      "exec", "resume"),
+    ("act.after",      "exec", "rollback"),
+    ("done.before",    "exec", "resume"),
+    ("done.before",    "exec", "rollback"),
+    ("commit.before",  "exec", "resume"),
+    ("commit.before",  "exec", "rollback"),
+    ("index.write",    "exec", "resume"),
+    ("undo.intent",    "undo", "resume"),
+    ("undo.act.after", "undo", "resume"),
+    ("index.write",    "undo", "resume"),
+]
+
 crash_run = load(os.path.join(ev_dir, "crash", "run.json"))
 crash_mat = load(os.path.join(ev_dir, "crash", "crash-matrix.json"))
 crash_problems = []
-if not crash_run:
+if not isinstance(crash_run, dict):
     crash_problems.append("missing crash/run.json")
-elif not crash_run.get("finished"):
-    crash_problems.append("crash run unfinished")
 else:
-    badp = [p.get("name") for p in (crash_run.get("phases") or []) if p and not p.get("ok")]
+    if not crash_run.get("finished"):
+        crash_problems.append("crash run unfinished")
+    badp = check_phases(crash_run)
     if badp:
         crash_problems.append("failed phases: " + ",".join(badp))
-if not crash_mat:
+    csum = (crash_run.get("results") or {}).get("crash")
+    if not isinstance(csum, dict):
+        crash_problems.append("missing results.crash summary in crash/run.json")
+    else:
+        if csum.get("pass") is not True:
+            crash_problems.append("results.crash.pass != true")
+        if csum.get("complete") is not True:
+            crash_problems.append("results.crash.complete != true (subset run not allowed)")
+        planned = csum.get("planned")
+        if not is_int(planned) or planned != len(PLANNED_CRASH_ROUNDS):
+            crash_problems.append(f"results.crash.planned={planned!r} (want {len(PLANNED_CRASH_ROUNDS)})")
+
+if not isinstance(crash_mat, dict):
     crash_problems.append("missing crash/crash-matrix.json")
 else:
-    csum = ((crash_run or {}).get("results") or {}).get("crash") or {}
     crows = [r for r in (crash_mat.get("rows") or []) if isinstance(r, dict)]
     if not crows:
         crash_problems.append("0 crash rows")
-    unreached = [r.get("tag") for r in crows if not r.get("hit")]
-    failed_r = [r.get("tag") for r in crows if not r.get("pass")]
-    if unreached:
-        crash_problems.append(f"unreached ({len(unreached)}): " + ", ".join(str(x) for x in unreached[:5]))
-    if failed_r:
-        crash_problems.append(f"failed ({len(failed_r)}): " + ", ".join(str(x) for x in failed_r[:5]))
-    if csum and csum.get("pass") is not True:
-        crash_problems.append("crash summary pass != true")
-    planned = csum.get("planned")
-    if isinstance(planned, int) and len(crows) < planned:
-        crash_problems.append(f"only {len(crows)}/{planned} planned rounds recorded")
+    abort_rows = [r for r in crows if r.get("kind") != "poweroff"]
+    by_tuple = {}
+    for r in abort_rows:
+        key = (r.get("point"), r.get("phase"), r.get("after"))
+        by_tuple.setdefault(key, []).append(r)
+    missing_t, unreached_t, failed_t = [], [], []
+    for pt in PLANNED_CRASH_ROUNDS:
+        matches = by_tuple.get(pt) or []
+        label = f"{pt[0]}/{pt[1]}/{pt[2]}"
+        if not matches:
+            missing_t.append(label)
+        elif any(m.get("hit") is not True for m in matches):
+            unreached_t.append(label)
+        elif any(m.get("pass") is not True for m in matches):
+            failed_t.append(label)
+    if missing_t:
+        crash_problems.append(f"missing planned rounds ({len(missing_t)}): " + ", ".join(missing_t[:5]))
+    if unreached_t:
+        crash_problems.append(f"unreached ({len(unreached_t)}): " + ", ".join(unreached_t[:5]))
+    if failed_t:
+        crash_problems.append(f"failed ({len(failed_t)}): " + ", ".join(failed_t[:5]))
+    # Also fail if any extra/poweroff row did not hit or pass.
+    extra_bad = [r.get("tag") for r in crows if r.get("hit") is not True or r.get("pass") is not True]
+    if extra_bad and not unreached_t and not failed_t:
+        crash_problems.append(f"extra/poweroff bad ({len(extra_bad)}): " + ", ".join(str(x) for x in extra_bad[:5]))
+
 add_row(
     "crash_real_app",
     not crash_problems,
-    f"rows={len((crash_mat or {}).get('rows') or [])}",
-    "all hit & pass",
-    "; ".join(crash_problems) if crash_problems else "all reduced real-app crash resume/rollback rounds hit and clean",
+    f"rows={len((crash_mat or {}).get('rows') or [])}/{len(PLANNED_CRASH_ROUNDS)}",
+    f"all {len(PLANNED_CRASH_ROUNDS)} hit & pass",
+    "; ".join(crash_problems) if crash_problems else f"all {len(PLANNED_CRASH_ROUNDS)} reduced real-app crash resume/rollback rounds hit and clean",
 )
 
-# m4_traps
+# m4_traps (review L1: check top-level traps_res.pass, explicit int fields, and second-profile ordering last)
 traps_spec_doc = load(spec_path)
 traps_res = load(os.path.join(ev_dir, "traps", "m4-traps-results.json"))
 trap_problems = []
 expected_traps = []
-if not traps_spec_doc or traps_spec_doc.get("schema") != "purge.m4.traps/1":
+if not isinstance(traps_spec_doc, dict) or traps_spec_doc.get("schema") != "purge.m4.traps/1":
     trap_problems.append(f"unreadable or bad schema in {spec_path}")
 else:
     expected_traps = [c.get("id") for c in (traps_spec_doc.get("feasible") or []) if isinstance(c, dict) and c.get("id")]
@@ -502,10 +663,15 @@ else:
         trap_problems.append("0 feasible traps in spec")
     if not (traps_spec_doc.get("infeasible") or []):
         trap_problems.append("infeasible trap list missing from spec")
-if not traps_res or traps_res.get("schema") != "purge.rig.m4-traps-results/1":
+if not isinstance(traps_res, dict) or traps_res.get("schema") != "purge.rig.m4-traps-results/1":
     trap_problems.append("missing or invalid traps/m4-traps-results.json")
 else:
-    by_id = {c.get("id"): c for c in (traps_res.get("cases") or []) if isinstance(c, dict) and c.get("id")}
+    if traps_res.get("pass") is not True:
+        trap_problems.append(f"traps top-level pass={traps_res.get('pass')!r} (want true)")
+    raw_cases = [c for c in (traps_res.get("cases") or []) if isinstance(c, dict) and c.get("id")]
+    if "second-profile" in expected_traps and raw_cases and raw_cases[-1].get("id") != "second-profile":
+        trap_problems.append(f"second-profile must run last (last case was {raw_cases[-1].get('id')!r})")
+    by_id = {c["id"]: c for c in raw_cases}
     for tid in expected_traps:
         rec = by_id.get(tid)
         if not rec:
@@ -513,16 +679,18 @@ else:
             continue
         if rec.get("pass") is not True:
             trap_problems.append(f"trap {tid} failed: {rec.get('error') or rec.get('violations')}")
-        if int(rec.get("safe_outside_app") or 0) != 0:
-            trap_problems.append(f"trap {tid}: safe_outside_app={rec.get('safe_outside_app')}")
-        if int(rec.get("userdata_ticked") or 0) != 0:
-            trap_problems.append(f"trap {tid}: userdata_ticked={rec.get('userdata_ticked')}")
+        soa = rec.get("safe_outside_app")
+        ut = rec.get("userdata_ticked")
+        if not is_int(soa) or soa != 0:
+            trap_problems.append(f"trap {tid}: safe_outside_app={soa!r} (want integer 0)")
+        if not is_int(ut) or ut != 0:
+            trap_problems.append(f"trap {tid}: userdata_ticked={ut!r} (want integer 0)")
 add_row(
     "m4_traps",
     not trap_problems,
     f"{len([c for c in ((traps_res or {}).get('cases') or []) if isinstance(c, dict) and c.get('pass') is True])}/{len(expected_traps)}",
     f"{len(expected_traps)}/{len(expected_traps)} pass",
-    "; ".join(trap_problems) if trap_problems else f"all {len(expected_traps)} feasible traps passed (0 Safe outside app, 0 user data ticked)",
+    "; ".join(trap_problems) if trap_problems else f"all {len(expected_traps)} feasible traps passed (0 Safe outside app, 0 user data ticked, second-profile last)",
 )
 
 all_pass = all(r["pass"] for r in rows)
@@ -531,6 +699,7 @@ report = {
     "evaluated": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     "evidence": ev_dir,
     "apps": apps,
+    "force_apps": force_apps,
     "pass": all_pass,
     "verdict": "PASS" if all_pass else "FAIL",
     "rows": rows,
@@ -591,6 +760,8 @@ def build_good(root):
     write(os.path.join(root, "manifest.json"), {
         "schema": "purge.rig.m4-c2-evidence/1",
         "apps": apps,
+        "force_apps": apps,
+        "exec_runs": ["m4c2-exec-ext-npp", "m4c2-exec-force-npp"],
         "ext_prefix": "m4ext-",
         "force_prefix": "m4force-",
         "traps_spec": spec_copy,
@@ -620,6 +791,7 @@ def build_good(root):
         write(os.path.join(root, "exec", f"m4c2-exec-{kind}-npp-run.json"), {
             "run": f"m4c2-exec-{kind}-npp", "finished": "2026-12-12T03:00:00Z",
             "phases": [{"name": "app-npp-exec", "ok": True}, {"name": "app-npp-undo", "ok": True}],
+            "results": {"apps": {"npp": {"selected": 2}}},
         })
         write(os.path.join(root, "exec", f"m4c2-exec-{kind}-npp-execdiff-app-npp.json"), {
             "ok": True, "counts": {"guard_escapes": 0, "collateral": 0, "unexplained": 0},
@@ -627,21 +799,37 @@ def build_good(root):
         write(os.path.join(root, "exec", f"m4c2-exec-{kind}-npp-fidelity-app-npp.json"), {
             "ok": True, "rows": [{"action": "QuarantineMove file", "ops": 2, "percent": 100.0, "pass": True}],
         })
+    planned_rounds = [
+        ("journal.header", "exec", "resume"), ("journal.header", "exec", "rollback"),
+        ("backup.written", "exec", "resume"), ("backup.written", "exec", "rollback"),
+        ("intent.flushed", "exec", "resume"), ("intent.flushed", "exec", "rollback"),
+        ("act.before", "exec", "resume"), ("act.before", "exec", "rollback"),
+        ("act.after", "exec", "resume"), ("act.after", "exec", "rollback"),
+        ("done.before", "exec", "resume"), ("done.before", "exec", "rollback"),
+        ("commit.before", "exec", "resume"), ("commit.before", "exec", "rollback"),
+        ("index.write", "exec", "resume"),
+        ("undo.intent", "undo", "resume"),
+        ("undo.act.after", "undo", "resume"),
+        ("index.write", "undo", "resume"),
+    ]
     write(os.path.join(root, "crash", "run.json"), {
         "run": "m4c2-crash", "finished": "2026-12-12T04:00:00Z",
         "phases": [{"name": "round-1", "ok": True}],
-        "results": {"crash": {"planned": 2, "pass": True}},
+        "results": {"crash": {"planned": len(planned_rounds), "complete": True, "pass": True}},
     })
     write(os.path.join(root, "crash", "crash-matrix.json"), {
         "schema": "purge.rig.m4-app-crashmatrix/1",
         "rows": [
-            {"tag": "r1-act-before-resume", "hit": True, "pass": True},
-            {"tag": "r2-undo-intent-resume", "hit": True, "pass": True},
+            {"n": i + 1, "kind": "abort", "point": pt, "phase": ph, "after": af, "tag": f"r{i+1}-{pt}-{ph}-{af}", "hit": True, "pass": True}
+            for i, (pt, ph, af) in enumerate(planned_rounds)
         ],
     })
+    # Ensure second-profile is last in synthetic results (matching m4-traps.ps1 invariant).
+    ordered_feas = [c for c in spec["feasible"] if c["id"] != "second-profile"] + [c for c in spec["feasible"] if c["id"] == "second-profile"]
     write(os.path.join(root, "traps", "m4-traps-results.json"), {
         "schema": "purge.rig.m4-traps-results/1",
-        "cases": [{"id": c["id"], "pass": True, "safe_outside_app": 0, "userdata_ticked": 0} for c in spec["feasible"]],
+        "pass": True,
+        "cases": [{"id": c["id"], "pass": True, "safe_outside_app": 0, "userdata_ticked": 0} for c in ordered_feas],
     })
 
 build_good(os.path.join(tmp, "good"))
@@ -678,7 +866,7 @@ assert sys.argv[2] in bad, f'wanted {sys.argv[2]} in {bad}'
   check_case "good_passes_all_9_rows" "$tmp/good" 0 ""
   check_case "empty_evidence_fails_all_rows" "$tmp/empty" 1 "recall_ext"
 
-  # Single-defect mutations (every row must catch its defect)
+  # Single-defect mutations (every row must catch its defect, including H6 & L1 fail-open controls)
   mutate_and_check() {
     local name=$1 want_row=$2 pycode=$3
     local d="$tmp/mut-$name"
@@ -689,24 +877,58 @@ assert sys.argv[2] in bad, f'wanted {sys.argv[2]} in {bad}'
 
   mutate_and_check "missing_ext_run_not_averaged" "runs_ext" \
     "import os,sys; os.remove(os.path.join(sys.argv[1],'runs','m4ext-7zip.json'))"
+  mutate_and_check "empty_phases_fails_L1" "runs_ext" \
+    "import json,os,sys; p=os.path.join(sys.argv[1],'runs','m4ext-npp.json'); d=json.load(open(p)); d['phases']=[]; json.dump(d,open(p,'w'))"
   mutate_and_check "recall_ext_below_70_fails" "recall_ext" \
     "import json,os,sys; p=os.path.join(sys.argv[1],'score-ext.json'); d=json.load(open(p)); d['macro'][0]['recall_visible_nd']=0.69; json.dump(d,open(p,'w'))"
+  mutate_and_check "recall_ext_bool_rejected_L1" "recall_ext" \
+    "import json,os,sys; p=os.path.join(sys.argv[1],'score-ext.json'); d=json.load(open(p)); d['macro'][0]['recall_visible_nd']=True; json.dump(d,open(p,'w'))"
   mutate_and_check "recall_force_below_60_fails" "recall_force" \
     "import json,os,sys; p=os.path.join(sys.argv[1],'score-force.json'); d=json.load(open(p)); d['macro'][0]['recall_visible_nd']=0.59; json.dump(d,open(p,'w'))"
   mutate_and_check "forced_plan_safe_violates_i4" "recall_force" \
     "import json,os,sys; p=os.path.join(sys.argv[1],'runs','m4force-npp-plan.json'); d=json.load(open(p)); d['items'][0]['band']='Safe'; json.dump(d,open(p,'w'))"
+  mutate_and_check "missing_forced_plan_fails_i4_H6" "recall_force" \
+    "import os,sys; os.remove(os.path.join(sys.argv[1],'runs','m4force-npp-plan.json'))"
   mutate_and_check "danger_ext_nonzero_fails" "danger_ext" \
     "import json,os,sys; p=os.path.join(sys.argv[1],'score-ext.json'); d=json.load(open(p)); d['macro'][0]['danger_offered']=1; json.dump(d,open(p,'w'))"
   mutate_and_check "danger_force_userdata_pre_fails" "danger_force" \
     "import json,os,sys; p=os.path.join(sys.argv[1],'score-force.json'); d=json.load(open(p)); d['macro'][0]['userdata_preselected']=1; json.dump(d,open(p,'w'))"
   mutate_and_check "fidelity_below_100_fails" "fidelity" \
     "import json,os,sys; p=os.path.join(sys.argv[1],'exec','m4c2-exec-ext-npp-fidelity-app-npp.json'); d=json.load(open(p)); d['rows'][0]['percent']=95.0; d['rows'][0]['pass']=False; json.dump(d,open(p,'w'))"
+  mutate_and_check "fidelity_force_selected_zero_fails_H6" "fidelity" \
+    "import json,os,sys; p=os.path.join(sys.argv[1],'exec','m4c2-exec-force-npp-run.json'); d=json.load(open(p)); d['results']['apps']['npp']={'selected':0,'skipped':'none'}; json.dump(d,open(p,'w')); os.remove(os.path.join(sys.argv[1],'exec','m4c2-exec-force-npp-execdiff-app-npp.json')); os.remove(os.path.join(sys.argv[1],'exec','m4c2-exec-force-npp-fidelity-app-npp.json'))"
+  mutate_and_check "fidelity_zero_ops_in_force_file_fails_H6" "fidelity" \
+    "import json,os,sys; p=os.path.join(sys.argv[1],'exec','m4c2-exec-force-npp-fidelity-app-npp.json'); d=json.load(open(p)); d['rows'][0]['ops']=0; json.dump(d,open(p,'w'))"
+  mutate_and_check "execdiff_missing_guard_escapes_key_fails_H6" "fidelity" \
+    "import json,os,sys; p=os.path.join(sys.argv[1],'exec','m4c2-exec-ext-npp-execdiff-app-npp.json'); d=json.load(open(p)); del d['counts']['guard_escapes']; json.dump(d,open(p,'w'))"
   mutate_and_check "crash_unreached_point_fails" "crash_real_app" \
     "import json,os,sys; p=os.path.join(sys.argv[1],'crash','crash-matrix.json'); d=json.load(open(p)); d['rows'][0]['hit']=False; json.dump(d,open(p,'w'))"
+  mutate_and_check "crash_missing_results_crash_fails_H6" "crash_real_app" \
+    "import json,os,sys; p=os.path.join(sys.argv[1],'crash','run.json'); d=json.load(open(p)); d['results']={}; json.dump(d,open(p,'w'))"
+  mutate_and_check "crash_subset_17_of_18_fails_H6" "crash_real_app" \
+    "import json,os,sys; p=os.path.join(sys.argv[1],'crash','crash-matrix.json'); d=json.load(open(p)); d['rows'].pop(); json.dump(d,open(p,'w'))"
+  mutate_and_check "crash_complete_false_fails_H6" "crash_real_app" \
+    "import json,os,sys; p=os.path.join(sys.argv[1],'crash','run.json'); d=json.load(open(p)); d['results']['crash']['complete']=False; json.dump(d,open(p,'w'))"
   mutate_and_check "trap_safe_outside_app_fails" "m4_traps" \
     "import json,os,sys; p=os.path.join(sys.argv[1],'traps','m4-traps-results.json'); d=json.load(open(p)); d['cases'][0]['safe_outside_app']=1; json.dump(d,open(p,'w'))"
   mutate_and_check "trap_userdata_ticked_fails" "m4_traps" \
     "import json,os,sys; p=os.path.join(sys.argv[1],'traps','m4-traps-results.json'); d=json.load(open(p)); d['cases'][0]['userdata_ticked']=1; json.dump(d,open(p,'w'))"
+  mutate_and_check "trap_top_level_pass_false_fails_L1" "m4_traps" \
+    "import json,os,sys; p=os.path.join(sys.argv[1],'traps','m4-traps-results.json'); d=json.load(open(p)); d['pass']=False; json.dump(d,open(p,'w'))"
+  mutate_and_check "trap_missing_safe_outside_app_fails_L1" "m4_traps" \
+    "import json,os,sys; p=os.path.join(sys.argv[1],'traps','m4-traps-results.json'); d=json.load(open(p)); del d['cases'][0]['safe_outside_app']; json.dump(d,open(p,'w'))"
+  mutate_and_check "trap_second_profile_not_last_fails_L1" "m4_traps" \
+    "import json,os,sys; p=os.path.join(sys.argv[1],'traps','m4-traps-results.json'); d=json.load(open(p)); d['cases'].reverse(); json.dump(d,open(p,'w'))"
+
+  # L1: explicit M4C2_APPS during --evaluate must NOT be overridden by a partial manifest.json
+  local env_rc=0
+  M4C2_APPS="npp 7zip git" M4C2_OUT="$tmp/out-explicit-apps" bash "$HERE/m4-c2.sh" --evaluate "$tmp/good" >"$tmp/log-explicit-apps.txt" 2>&1 || env_rc=$?
+  if [ "$env_rc" -eq 1 ]; then
+    echo "ok   explicit_M4C2_APPS_beats_partial_manifest_L1"
+  else
+    echo "FAIL explicit_M4C2_APPS_beats_partial_manifest_L1 (exit $env_rc, want 1)"
+    fails=$((fails + 1))
+  fi
 
   if [ "$fails" -eq 0 ]; then
     echo "m4-c2.sh --selftest: ALL PASSED"

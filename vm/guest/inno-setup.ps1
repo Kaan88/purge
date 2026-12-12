@@ -5,6 +5,16 @@ $RigInnoVersion = '6.7.4'
 $RigInnoFile = 'innosetup-6.7.4.exe'
 $RigInnoUrl = 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe'
 $RigInnoSha256 = 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c'
+$RigInnoSize = 10604576
+$RigInnoSigner = 'Pyrsys B.V.'
+$RigInnoVmComputers = @('INBOUND-WIN11-T', 'PURGE-CLEANPRO')
+
+function Assert-RigInnoVm([string]$Name = "$env:COMPUTERNAME") {
+    $n = "$Name".ToUpperInvariant()
+    if ($RigInnoVmComputers -notcontains $n) {
+        throw "inno-setup: computer '$n' is not a rig VM ($($RigInnoVmComputers -join ', ')); refusing to install Inno Setup"
+    }
+}
 
 function Get-RigInnoSilentArguments([string]$Log) {
     "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$Log`""
@@ -16,6 +26,8 @@ function Get-RigInnoMetadata {
         file = $RigInnoFile
         url = $RigInnoUrl
         sha256 = $RigInnoSha256
+        size = $RigInnoSize
+        signer = $RigInnoSigner
     }
 }
 
@@ -38,6 +50,7 @@ function Find-RigInnoCompiler([string]$InstallDir = 'C:\cr\tools\inno6') {
 # Ensures Inno Setup 6 (ISCC.exe) is installed in the guest under $InstallDir (default C:\cr\tools\inno6, rig-owned).
 # Verifies the official vendor installer SHA-256 against $RigInnoSha256 before running it.
 function Install-RigInnoCompiler([string]$InstallDir = 'C:\cr\tools\inno6', [string]$InstDir = 'C:\cr\inst') {
+    Assert-RigInnoVm
     $existing = Find-RigInnoCompiler $InstallDir
     if ($existing) { return $existing }
     New-Item -ItemType Directory -Force $InstDir | Out-Null

@@ -83,28 +83,60 @@ Check 'ascii m4-traps.json' (-not ([IO.File]::ReadAllText($trapsJsonPath) -match
     $r4 = & $headRun $tPost @('-Flow', 'bogus')
     Check 'run-app head: bad -Flow exits 2' ($r4.code -eq 2 -and $r4.out -match 'bad flow') "$($r4.code): $($r4.out)"
 
-    # Static check: run-app.ps1 calls --mode external for ext, --mode forced for force, and refuses broad dirs in force delete.
+    # Static check: run-app.ps1 calls --mode external for ext, --mode forced for force, guards destructive flows with Assert-RigVmComputer & Test-ForceSafeInstallDir (H1).
     $raText = [IO.File]::ReadAllText((Join-Path $Guest 'run-app.ps1'))
-    Check 'run-app.ps1 wires vendor-external, force-delete-install-dir, and scan mode switch' (
+    Check 'run-app.ps1 wires vendor-external, force-delete-install-dir, Assert-RigVmComputer, and scan mode switch' (
         $raText.Contains("vendor-external") -and $raText.Contains("force-delete-install-dir") -and
-        $raText.Contains("'ext' { 'external' } 'force' { 'forced' }") -and $raText.Contains('Test-ForceSafeInstallDir')
+        $raText.Contains("'ext' { 'external' } 'force' { 'forced' }") -and
+        $raText.Contains('Test-ForceSafeInstallDir') -and $raText.Contains('Assert-RigVmComputer')
     )
 
-    # Test Test-ForceSafeInstallDir directly (extract function text).
-    $tok = $null; $err = $null
-    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $Guest 'run-app.ps1'), [ref]$tok, [ref]$err)
-    $fnAst = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-ForceSafeInstallDir' }, $true)
-    . ([scriptblock]::Create($fnAst.Extent.Text))
+    # H1: hardened Test-ForceSafeInstallDir, Resolve-ForceInstallDirs, and Assert-RigVmComputer (in riglib.ps1).
+    . (Join-Path $Guest 'riglib.ps1')
+    Expect-Throw 'H1: Assert-RigVmComputer refuses this dev PC' { Assert-RigVmComputer } 'not a rig VM'
+    Check 'H1: Assert-RigVmComputer accepts Inbound and CleanPro' (& { Assert-RigVmComputer 'INBOUND-WIN11-T'; Assert-RigVmComputer 'PURGE-CLEANPRO'; $true })
     Check 'Test-ForceSafeInstallDir accepts C:\Program Files\Notepad++' (Test-ForceSafeInstallDir 'C:\Program Files\Notepad++')
-    Check 'Test-ForceSafeInstallDir refuses broad/system folders' (
+    Check 'H1: Test-ForceSafeInstallDir rejects .., /, protected subtrees, user folders, and roots (fails on old code)' (
         (-not (Test-ForceSafeInstallDir 'C:\')) -and
         (-not (Test-ForceSafeInstallDir 'C:\Windows')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Windows\System32')) -and
         (-not (Test-ForceSafeInstallDir 'C:\Program Files')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\Common Files')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\Common Files\Vendor')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\App\..\..')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\App\..')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files/Notepad++')) -and
         (-not (Test-ForceSafeInstallDir 'C:\ProgramData')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\ProgramData\Foo')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\cr')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\cr\guest')) -and
         (-not (Test-ForceSafeInstallDir $env:USERPROFILE)) -and
+        (-not (Test-ForceSafeInstallDir (Join-Path $env:USERPROFILE 'Documents'))) -and
+        (-not (Test-ForceSafeInstallDir (Join-Path $env:USERPROFILE 'Documents\Notes'))) -and
         (-not (Test-ForceSafeInstallDir $env:APPDATA)) -and
-        (-not (Test-ForceSafeInstallDir 'C:\cr'))
+        (-not (Test-ForceSafeInstallDir (Join-Path $env:APPDATA 'SomeApp'))) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Users\tester\AppData')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Users\tester\Documents'))
     )
+
+    # H1: reparse point (NTFS junction) is rejected even under an allowed parent.
+    $jTarget = Join-Path $Work 'j-target'
+    New-Item -ItemType Directory -Force $jTarget | Out-Null
+    $jLink = Join-Path $env:LOCALAPPDATA ('PurgeTestJunction_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    try {
+        $null = & cmd.exe /c "mklink /J `"$jLink`" `"$jTarget`"" 2>&1
+        if (Test-Path -LiteralPath $jLink) {
+            Check 'H1: Test-ForceSafeInstallDir rejects NTFS junction reparse point' (-not (Test-ForceSafeInstallDir $jLink))
+        }
+    } finally {
+        if (Test-Path -LiteralPath $jLink) { $null = & cmd.exe /c "rmdir `"$jLink`"" 2>&1 }
+    }
+
+    # H1: Resolve-ForceInstallDirs restricts fp.json roots to the app's own resolved install dir.
+    $fpTmp = Join-Path $Work 'fp-anchor.json'
+    [IO.File]::WriteAllText($fpTmp, '{"roots":[{"kind":"InstallRoot","path":"C:\\Program Files\\Notepad++"},{"kind":"InstallRoot","path":"C:\\Program Files\\OtherApp"},{"kind":"InstallRoot","path":"C:\\Windows\\System32"}]}')
+    $resolved = @(Resolve-ForceInstallDirs $fpTmp $null ([pscustomobject]@{ loc = 'C:\Program Files\Notepad++' }))
+    Check 'H1: Resolve-ForceInstallDirs keeps only the app own install dir' ($resolved.Count -eq 1 -and $resolved[0] -ceq 'C:\Program Files\Notepad++') ($resolved -join ', ')
 }
 
 # ------------------------------------------------------------------------ 3. riglib New-M2ExecArgs -Fp & exec-run.ps1 -PlanFile/-Fp
@@ -175,6 +207,13 @@ function Invoke-M2Fidelity([string]`$Before, [string]`$After, [string]`$Journal,
     Check 'exec-run.ps1 app stage excludes ReportOnly items from selection' (
         $selJson.Contains('c-a') -and -not $selJson.Contains('c-ro')
     ) $selJson
+
+    # H2: exec-run.ps1 app stage uses install.ps1 -DataRootOnly (not -EngineOnly, which rejects rig-exec builds).
+    $exText = [IO.File]::ReadAllText((Join-Path $Guest 'exec-run.ps1'))
+    Check 'H2: exec-run.ps1 app stage uses Step-DataRootOnly (-DataRootOnly) instead of Step-Install (-EngineOnly)' (
+        $exText.Contains('function Step-DataRootOnly') -and $exText.Contains('-DataRootOnly -ReportPath') -and
+        $exText.Contains("Phase 'install-dataroot' { Step-DataRootOnly }")
+    )
 }
 
 # ------------------------------------------------------------------------ 4. inno-setup.ps1 + live ISCC.exe / csc.exe compile
@@ -187,6 +226,14 @@ function Invoke-M2Fidelity([string]`$Before, [string]`$After, [string]`$Journal,
         $meta.version -ceq '6.7.4' -and
         $meta.url -ceq 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -and
         $meta.sha256 -cmatch '^[0-9a-f]{64}$'
+    )
+    # M8: Install-RigInnoCompiler has its own rig-VM guard, and c2e-cache-sources.json matches inno-setup.ps1.
+    Expect-Throw 'M8: Install-RigInnoCompiler refuses to run on this dev PC' { Install-RigInnoCompiler } 'not a rig VM'
+    $csPath = Join-Path $Vm 'truth\c2e-cache-sources.json'
+    $cs = [IO.File]::ReadAllText($csPath) | ConvertFrom-Json
+    $csInno = $cs.'innosetup-6.7.4.exe'
+    Check 'M8: truth/c2e-cache-sources.json records Inno Setup 6.7.4 matching inno-setup.ps1' (
+        $null -ne $csInno -and $csInno.sha256 -ceq $meta.sha256 -and $csInno.url -ceq $meta.url -and [int]$csInno.size -eq $meta.size
     )
     Check 'Get-RigInnoSilentArguments preserved' ((Get-RigInnoSilentArguments 'C:\a.log') -ceq '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="C:\a.log"')
 
@@ -251,11 +298,19 @@ function Invoke-M2Fidelity([string]`$Before, [string]`$After, [string]`$Journal,
     $subOrdered = @(Select-M4TrapCases @('second-profile', 'update-named'))
     Check 'm4-traps: second-profile stays LAST even when requested first in -Case' ($subOrdered[0].id -ceq 'update-named' -and $subOrdered[1].id -ceq 'second-profile')
 
-    # Rig VM guard: first statement of every Invoke-M4Trap* function is Assert-M4TrapRigVm, and host refuses.
+    # Rig VM guard (L3): first statement of every Invoke-M4Trap* function AND every mutating helper is Assert-M4TrapRigVm.
     $trapFns = @($fns | Where-Object { $_.Name -like 'Invoke-M4Trap*' -and $_.Name -ne 'Invoke-M4TrapDocumentsCore' })
     $noGuard = @($trapFns | Where-Object { "$(@($_.Body.EndBlock.Statements)[0].Extent.Text)".Trim() -ne 'Assert-M4TrapRigVm' } | ForEach-Object { $_.Name })
     Check 'm4-traps: every trap function starts with Assert-M4TrapRigVm' ($trapFns.Count -eq 11 -and $noGuard.Count -eq 0) ($noGuard -join ', ')
+    $mutHelpers = @('Set-M4RegSz', 'Remove-M4RegTree', 'Write-M4File', 'Build-And-InstallInnoTrap', 'Plant-UpdateNeighbours', 'Remove-UpdateNeighbours', 'Invoke-M4TrapDocumentsCore')
+    $noMutGuard = @($mutHelpers | ForEach-Object {
+        $h = $_
+        $fn = $fns | Where-Object { $_.Name -eq $h } | Select-Object -First 1
+        if ((-not $fn) -or ("$(@($fn.Body.EndBlock.Statements)[0].Extent.Text)".Trim() -ne 'Assert-M4TrapRigVm')) { $h }
+    })
+    Check 'L3: every mutating helper in m4-traps.ps1 starts with Assert-M4TrapRigVm' ($noMutGuard.Count -eq 0) ($noMutGuard -join ', ')
     Expect-Throw 'm4-traps: Assert-M4TrapRigVm refuses this dev PC' { Assert-M4TrapRigVm } 'not a rig VM'
+    Expect-Throw 'L3: Write-M4File refuses this dev PC even under -Library' { Write-M4File (Join-Path $Work 'nope.txt') 'x' } 'not a rig VM'
     Check 'm4-traps: Assert-M4TrapRigVm accepts Inbound and CleanPro' (& { Assert-M4TrapRigVm 'INBOUND-WIN11-T'; Assert-M4TrapRigVm 'PURGE-CLEANPRO'; $true })
 
     # Pure invariant evaluator Test-M4TrapScan: passes clean scan and catches every violation class.
@@ -314,6 +369,18 @@ function Invoke-M2Fidelity([string]`$Before, [string]`$After, [string]`$Journal,
         (Test-M4CutMidRun (Get-M4JournalFacts $openJ) 'exec' 'intent.flushed').ok -and
         (-not (Test-M4CutMidRun (Get-M4JournalFacts $commJ) 'exec' 'intent.flushed').ok)
     )
+
+    # H1, H2, M5 static checks on m4-app-crash.ps1.
+    $crashText = [IO.File]::ReadAllText((Join-Path $Guest 'm4-app-crash.ps1'))
+    Check 'H1/H2/M5: m4-app-crash.ps1 uses Assert-RigVmComputer, Resolve-ForceInstallDirs, -DataRootOnly, WaitTree, and install_il' (
+        $crashText.Contains('Assert-RigVmComputer') -and
+        $crashText.Contains('Resolve-ForceInstallDirs') -and
+        $crashText.Contains('-DataRootOnly -ReportPath') -and
+        (-not ($crashText -match "Invoke-M2Script\s+\`$RigInstallScript[^\r\n]*-EngineOnly")) -and
+        $crashText.Contains("install_il -eq 'medium'") -and
+        $crashText.Contains('WaitTree -Since') -and
+        $crashText.Contains('Test-RegKey $key')
+    )
 }
 
 # ------------------------------------------------------------------------ 7. rig-m4-c2.ps1 overnight resumable driver
@@ -326,17 +393,45 @@ function Invoke-M2Fidelity([string]`$Before, [string]`$After, [string]`$Journal,
         $plan.Count -eq 8 -and $plan[0].id -ceq 'traps:m4' -and $plan[1].id -ceq 'exec-ext:npp' -and $plan[2].id -ceq 'exec-force:npp' -and $plan[3].id -ceq 'crash:npp'
     ) (($plan | ForEach-Object { $_.id }) -join ', ')
 
-    # Resume merges passed items out of pending queue and preserves failed unless -RetryFailed.
+    # L2: vcredist is excluded from -Flow force (no per-app install dir), while still included in -Flow ext.
+    $planVc = @(New-C2WorkPlan -Stage 'all' -Apps @('npp', 'vcredist') -ExecApps @('npp') -CrashApp 'npp')
+    $vcIds = @($planVc | ForEach-Object { $_.id })
+    Check 'L2: New-C2WorkPlan includes ext:vcredist and excludes force:vcredist' (
+        ($vcIds -contains 'ext:vcredist') -and ($vcIds -notcontains 'force:vcredist') -and ($vcIds -contains 'force:npp')
+    ) ($vcIds -join ', ')
+
+    # Resume merges passed items out of pending queue, preserves failed unless -RetryFailed, and retries interrupted (M3).
     $prior = [pscustomobject]@{
         items = @(
             [pscustomobject]@{ id = 'traps:m4'; status = 'passed'; started = 't1'; ended = 't2'; seconds = 100; error = $null }
             [pscustomobject]@{ id = 'exec-ext:npp'; status = 'failed'; started = 't3'; ended = 't4'; seconds = 50; error = 'boom' }
+            [pscustomobject]@{ id = 'exec-force:npp'; status = 'interrupted'; started = 't5'; ended = 't6'; seconds = 20; error = 'reserve' }
         )
     }
     $m1 = @(Merge-C2ResumeState $plan $prior)
     $m2 = @(Merge-C2ResumeState $plan $prior -RetryFailed)
-    Check 'Merge-C2ResumeState skips passed and preserves failed without -RetryFailed' ($m1[0].status -ceq 'passed' -and $m1[1].status -ceq 'failed' -and $m1[2].status -ceq 'pending')
+    Check 'Merge-C2ResumeState skips passed, preserves failed, and retries interrupted on -Resume (M3)' (
+        $m1[0].status -ceq 'passed' -and $m1[1].status -ceq 'failed' -and $m1[2].status -ceq 'pending'
+    )
     Check 'Merge-C2ResumeState retries failed with -RetryFailed while still skipping passed' ($m2[0].status -ceq 'passed' -and $m2[1].status -ceq 'pending')
+
+    # M1: -NoUninstaller on force/traps requires -ExecEngine (rig-exec build).
+    $forceOnly = @(New-C2WorkPlan -Stage 'force' -Apps @('npp'))
+    $noExecForNoUninst = Test-C2StartConditions -Items $forceOnly -VmName 'Inbound-Win11-Test' -SnapshotsPresent @('rig-base') -RunningVms @() `
+        -CFreeGiB 20 -EFreeGiB 12 -RamFreeGiB 8 -HasPwFile $true -EnginePath 'C:\e.exe' -ExecEnginePath '' -NoUninstaller
+    Check 'M1: Test-C2StartConditions refuses -NoUninstaller without -ExecEngine' ((-not $noExecForNoUninst.ok) -and (($noExecForNoUninst.errors -join '; ') -match 'ExecEngine'))
+    $withExecForNoUninst = Test-C2StartConditions -Items $forceOnly -VmName 'Inbound-Win11-Test' -SnapshotsPresent @('rig-base') -RunningVms @() `
+        -CFreeGiB 20 -EFreeGiB 12 -RamFreeGiB 8 -HasPwFile $true -EnginePath '' -ExecEnginePath 'C:\rx.exe' -NoUninstaller
+    Check 'M1: Test-C2StartConditions accepts -Stage force -NoUninstaller with -ExecEngine only' $withExecForNoUninst.ok ($withExecForNoUninst.errors -join '; ')
+
+    # M2, M4, M8 static checks on rig-m4-c2.ps1.
+    $c2Text = [IO.File]::ReadAllText((Join-Path $Vm 'rig-m4-c2.ps1'))
+    Check 'M2/M4/M8: rig-m4-c2.ps1 imports inno-setup.ps1, tracks $activeSnap = $null, and does not pass Inno through Push-Tools -Installers' (
+        $c2Text.Contains('Get-RigInnoMetadata') -and
+        $c2Text.Contains('$activeSnap = $null') -and
+        $c2Text.Contains('if ($activeSnap) { Stop-C2VmToSnapshot $activeSnap }') -and
+        (-not $c2Text.Contains('-Installers $extraInst'))
+    )
 
     # Start conditions: m2-base + 19 GiB on E: enforced!
     $okStart = Test-C2StartConditions -Items $plan -VmName 'Inbound-Win11-Test' -SnapshotsPresent @('rig-base', 'm2-base') -RunningVms @() `

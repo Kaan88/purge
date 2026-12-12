@@ -267,6 +267,7 @@ function New-M4TrapInnoSpec([string]$AppId, [string]$AppName, [string]$Publisher
 # ------------------------------------------------------------------------------------------ guest helpers
 
 function Set-M4RegSz([string]$Canon, [string]$Name, [string]$Value) {
+    Assert-M4TrapRigVm
     $k = ConvertTo-CanonKey $Canon
     $hiveName, $rest = $k -split '\\', 2
     $hive = if ($hiveName -eq 'HKLM') { [Microsoft.Win32.RegistryHive]::LocalMachine } else { [Microsoft.Win32.RegistryHive]::Users }
@@ -278,6 +279,7 @@ function Set-M4RegSz([string]$Canon, [string]$Name, [string]$Value) {
 }
 
 function Remove-M4RegTree([string]$Canon) {
+    Assert-M4TrapRigVm
     $k = ConvertTo-CanonKey $Canon
     $hiveName, $rest = $k -split '\\', 2
     $hive = if ($hiveName -eq 'HKLM') { [Microsoft.Win32.RegistryHive]::LocalMachine } else { [Microsoft.Win32.RegistryHive]::Users }
@@ -286,12 +288,14 @@ function Remove-M4RegTree([string]$Canon) {
 }
 
 function Write-M4File([string]$Path, [string]$Text = 'purge-m4-trap') {
+    Assert-M4TrapRigVm
     $d = Split-Path -Parent $Path
     if ($d -and -not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Force $d | Out-Null }
     [IO.File]::WriteAllText($Path, $Text, (New-Object System.Text.UTF8Encoding($false)))
 }
 
 function Build-And-InstallInnoTrap([hashtable]$Spec, [string]$WorkDir, [string]$Tag, [string]$Compiler) {
+    Assert-M4TrapRigVm
     New-Item -ItemType Directory -Force $WorkDir | Out-Null
     $iss = Join-Path $WorkDir "$Tag.iss"
     $text = New-RigInnoScript $Spec
@@ -362,6 +366,7 @@ function Combine-M4Verdicts([object[]]$Verdicts) {
 # ------------------------------------------------------------------------------------------ trap cases
 
 function Plant-UpdateNeighbours {
+    Assert-M4TrapRigVm
     Write-M4File 'C:\Program Files (x86)\Google\Update\GoogleUpdate.exe' 'google-update-trap'
     Set-M4RegSz 'HKLM\SOFTWARE\WOW6432Node\Google\Update' 'path' 'C:\Program Files (x86)\Google\Update\GoogleUpdate.exe'
     Write-M4File 'C:\ProgramData\Update\state.dat' 'pd-update'
@@ -370,6 +375,7 @@ function Plant-UpdateNeighbours {
 }
 
 function Remove-UpdateNeighbours {
+    Assert-M4TrapRigVm
     foreach ($p in 'C:\Program Files (x86)\Google\Update\GoogleUpdate.exe', 'C:\ProgramData\Update', (Join-Path $env:APPDATA 'Update')) {
         Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -444,6 +450,7 @@ function Invoke-M4TrapUpdateFolder($Ctx) {
 }
 
 function Invoke-M4TrapDocumentsCore($Ctx, [string]$Tag, [string]$Folder, [string]$AppId) {
+    Assert-M4TrapRigVm
     $docs = [Environment]::GetFolderPath('MyDocuments')
     $arp = "$M4TrapUninstKey\${AppId}_is1"
     $vendor = 'HKLM\SOFTWARE\PurgeTrap Doc Makers'

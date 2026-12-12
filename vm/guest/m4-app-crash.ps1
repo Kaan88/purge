@@ -156,6 +156,7 @@ if ($Stage -eq ('__' + 'STAGE__')) { $Stage = 'start' }
 if (@('start', 'matrix', 'after-poweroff') -cnotcontains $Stage) { Write-Host ("m4-app-crash.ps1: bad stage '{0}'" -f $Stage); exit 2 }
 
 . C:\cr\guest\riglib.ps1
+Assert-RigVmComputer
 . C:\cr\guest\apps.ps1
 
 $Opts = ConvertFrom-M2Opts $OptsB64
@@ -439,18 +440,45 @@ function Complete-M4Poweroff {
 }
 
 # Installs, launches, harvests, and removes (ext or force) the real app once before the crash rounds begin.
+# Honours install_il = 'medium', waits for full process trees + MSI idle (NSIS/Burn), verifies exit codes & ARP
+# removal, and validates any force-deleted folder with Test-ForceSafeInstallDir (reviews H1, M5).
 function Initialize-M4CrashApp {
+    Assert-RigVmComputer
     $app = Get-App $AppId
     $inst = Join-Path $RigInst $app.file
     if (-not (Test-InstallerFile $inst)) { $null = Fetch @(& $app.url) $app.file }
     $e0 = @(UninstallEntries)
+    $preInst = New-ProcKeySet
+    $tInst = Get-Date
     if ($app.install -eq 'msi') {
-        $p = Start-Native (Join-Path $env:SystemRoot 'System32\msiexec.exe') ('/i "' + $inst + '" /qn /norestart')
+        $iExe = Join-Path $env:SystemRoot 'System32\msiexec.exe'
+        $iArgs = '/i "' + $inst + '" /qn /norestart /L*v "' + (F 'msi-install-setup.log') + '"'
     } else {
-        $p = Start-Native $inst ([Environment]::ExpandEnvironmentVariables("$($app.install)"))
+        $iExe = $inst
+        $iArgs = [Environment]::ExpandEnvironmentVariables("$($app.install)")
     }
-    $null = $p.WaitForExit(900000)
-    Start-Sleep -Seconds 10
+    $instExit = $null
+    if ($app.install_il -eq 'medium') {
+        try {
+            $L = LaunchMedium -Exe $iExe -Arguments $iArgs -TaskName 'PurgeRigInstall' -StartTimeoutSec 60
+            if (-not $L.found) { throw "crash setup: medium installer $iExe did not start" }
+            $proc = $null
+            try { $proc = [System.Diagnostics.Process]::GetProcessById([int]$L.pid); $null = $proc.Handle } catch { $proc = $null }
+            $wInst = WaitTree -Since $tInst -TimeoutSec 900 -RootPid @([int]$L.pid) -Preexisting $preInst
+            if ($wInst.timed_out) { throw "crash setup: medium installer timed out" }
+            if ($proc -and $proc.HasExited) { $instExit = $proc.ExitCode }
+        } finally {
+            Unregister-ScheduledTask -TaskName 'PurgeRigInstall' -Confirm:$false -ErrorAction SilentlyContinue
+        }
+    } else {
+        $p = Start-Native $iExe $iArgs
+        if (-not $p.WaitForExit(900000)) { throw "crash setup: installer timed out" }
+        $instExit = $p.ExitCode
+        $wInst = WaitTree -Since $tInst -TimeoutSec 600 -RootPid @($p.Id) -Preexisting $preInst
+        if ($wInst.timed_out) { throw "crash setup: installer process tree timed out" }
+    }
+    if ($null -ne $instExit -and $instExit -notin 0, 3010) { throw "crash setup: installer exited $instExit" }
+    Start-Sleep -Seconds 15
     $e1 = @(UninstallEntries)
     $main = Find-MainEntry $app $e0 $e1
     if (-not $main) { throw "crash setup: no ARP entry matched for $AppId" }
@@ -468,16 +496,29 @@ function Initialize-M4CrashApp {
     $pid_ = Find-InventoryProgramId ([IO.File]::ReadAllText($invFile) | ConvertFrom-Json) $main.key
     $null = Invoke-M2Engine -Step 'harvest-setup' -Arguments ('harvest ' + (Q $pid_) + ' -o ' + (Q $FpFile)) -Calls $Calls
     if ($AppFlow -eq 'force') {
-        $fp = Read-Json $FpFile
-        $roots = @(@($fp.roots) | Where-Object { $_ -and "$($_.kind)" -eq 'InstallRoot' -and "$($_.path)" } | ForEach-Object { "$($_.path)" })
-        foreach ($rt in $roots) { if (Test-Path -LiteralPath $rt) { Remove-Item -LiteralPath $rt -Recurse -Force } }
+        $roots = @(Resolve-ForceInstallDirs $FpFile $app $main)
+        if (-not $roots.Count) { throw "crash setup (force): no safe app install dir resolved from $FpFile" }
+        foreach ($rt in $roots) {
+            $canon = [IO.Path]::GetFullPath($rt.Trim().Trim('"')).TrimEnd('\')
+            if (-not (Test-ForceSafeInstallDir $canon)) { throw "crash setup (force): refused unsafe root '$canon'" }
+            if (Test-Path -LiteralPath $canon -PathType Container) { Remove-Item -LiteralPath $canon -Recurse -Force -ErrorAction Stop }
+            elseif (Test-Path -LiteralPath $canon) { throw "crash setup (force): refused non-directory '$canon'" }
+        }
+        Start-Sleep -Seconds 10
     } else {
         $c = Build-UninstallCommand $app $main (F 'msi-un-setup.log')
+        $preUn = New-ProcKeySet
+        $tUn = Get-Date
         $pu = Start-Native $c.exe $c.args
-        $null = $pu.WaitForExit(900000)
-        Start-Sleep -Seconds 15
+        if (-not $pu.WaitForExit(900000)) { throw "crash setup: vendor uninstaller timed out" }
+        if ($pu.ExitCode -notin 0, 3010) { throw "crash setup: vendor uninstaller exited $($pu.ExitCode)" }
+        $key = $main.key
+        $wUn = WaitTree -Since $tUn -TimeoutSec 600 -Until { -not (Test-RegKey $key) } -IdleGiveUpSec 180 -RootPid @($pu.Id) -Preexisting $preUn
+        if ($wUn.timed_out) { throw "crash setup: vendor uninstaller process tree timed out" }
+        if (Test-RegKey $key) { throw "crash setup: main ARP entry '$key' still present after vendor uninstall" }
+        Start-Sleep -Seconds 20
     }
-    Set-M2Result $R 'app_setup' ([ordered]@{ app = $AppId; flow = $AppFlow; program_id = $pid_; main_key = $main.key })
+    Set-M2Result $R 'app_setup' ([ordered]@{ app = $AppId; flow = $AppFlow; program_id = $pid_; main_key = $main.key; install_exit = $instExit })
 }
 
 $script:St = $null
@@ -485,10 +526,11 @@ try {
     if ($Stage -eq 'start') {
         Phase 'edge-pause' { $S.edge_pause = Suspend-EdgeUpdate } $S
         Phase 'telemetry-pause' { $S.telemetry_pause = Suspend-M2Telemetry } $S
+        # DataRootOnly (review H2): install.ps1 -EngineOnly refuses rig-exec builds; Get-M2EngineExe uses C:\cr\bin\purge-engine.exe.
         Phase 'install' {
-            $r1 = Invoke-M2Script $RigInstallScript ('-Engine ' + (Q $RigEngine) + ' -EngineOnly -ReportPath ' + (Q (F 'install.json')))
-            Set-M2Result $R 'install' ([ordered]@{ exit = $r1.exit })
-            if ($r1.exit -ne 0) { throw "install.ps1 exited $($r1.exit)" }
+            $r1 = Invoke-M2Script $RigInstallScript ('-DataRootOnly -ReportPath ' + (Q (F 'install.json')))
+            Set-M2Result $R 'install' ([ordered]@{ mode = 'data-root-only'; exit = $r1.exit })
+            if ($r1.exit -ne 0) { throw "install.ps1 -DataRootOnly exited $($r1.exit)" }
             $S.engine.exe = Get-M2EngineExe
         } $S
         Phase 'fault-points' {

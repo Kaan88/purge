@@ -48,7 +48,7 @@ param(
     [switch] $RetryFailed,
     [int] $MaxMinutes = 540,
     [int] $MaxItems = 0,
-    [int] $MinEGiB = 19,
+    [int] $MinEGiB = 8,
     [int] $MinCGiB = 8,
     [int] $MinRamGiB = 6,
     [switch] $NoUninstaller,
@@ -58,7 +58,11 @@ $ErrorActionPreference = 'Stop'
 
 $C2Vm = 'Inbound-Win11-Test'
 $C2DefaultApps = @('npp', '7zip', 'vscode', 'vscode-user', 'git', 'firefox', 'vlc', 'python', 'node', 'vcredist', 'powershell', 'temurin')
-$C2PinnedInnoSha256 = 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c'
+# Apps with no per-app install folder (system runtime DLLs under C:\Windows\System32) are excluded from -Flow force (review L2).
+$C2ForceExclude = @('vcredist')
+# Single source of truth for the official Inno Setup 6.7.4 pin (review M8).
+. (Join-Path $PSScriptRoot 'guest\inno-setup.ps1')
+$C2PinnedInnoSha256 = (Get-RigInnoMetadata).sha256
 
 # ------------------------------------------------------------------------------------------ pure helpers
 
@@ -90,6 +94,7 @@ function New-C2WorkPlan {
             }
             'force' {
                 foreach ($a in $appList) {
+                    if ($C2ForceExclude -contains $a) { continue }
                     [void]$plan.Add([ordered]@{ id = "force:$a"; kind = 'force'; app = $a; snapshot = 'rig-base'; run = "m4force-$a"; status = 'pending'; started = $null; ended = $null; seconds = $null; error = $null })
                 }
             }
@@ -110,7 +115,8 @@ function New-C2WorkPlan {
     @($plan)
 }
 
-# Pure: merges a saved c2-state.json into a freshly built work plan so -Resume skips passed items.
+# Pure: merges a saved c2-state.json into a freshly built work plan so -Resume skips passed items,
+# retries 'interrupted' (reserve-stop) and 'running' items automatically (review M3), and preserves 'failed' unless -RetryFailed.
 function Merge-C2ResumeState([object[]]$Plan, $PriorState, [switch]$RetryFailed) {
     $byId = @{}
     if ($PriorState -and $PriorState.items) {
@@ -132,6 +138,7 @@ function Merge-C2ResumeState([object[]]$Plan, $PriorState, [switch]$RetryFailed)
                 $copy.seconds = $old.seconds
                 $copy.error = $old.error
             }
+            # 'interrupted' (reserve stop) or 'running' (killed mid-run) reset cleanly to 'pending' so -Resume retries them.
         }
         [void]$out.Add($copy)
     }
@@ -149,12 +156,13 @@ function Test-C2StartConditions {
         [double]$EFreeGiB,
         [double]$RamFreeGiB,
         [int]$MinCGiB = 8,
-        [int]$MinEGiB = 19,
+        [int]$MinEGiB = 8,
         [int]$MinRamGiB = 6,
         [bool]$HasPwFile = $true,
         [string]$EnginePath = '',
         [string]$ExecEnginePath = '',
-        [string]$InnoSha256 = ''
+        [string]$InnoSha256 = '',
+        [switch]$NoUninstaller
     )
     $errs = New-Object 'System.Collections.Generic.List[string]'
     if ($VmName -cne $C2Vm) { [void]$errs.Add("VM must be $C2Vm (got '$VmName')") }
@@ -174,10 +182,11 @@ function Test-C2StartConditions {
     if ($EFreeGiB -lt $effMinE) { [void]$errs.Add(("E: free {0:N2} GiB < {1} GiB (m2-base requires 19 GiB)" -f $EFreeGiB, $effMinE)) }
     if ($RamFreeGiB -lt $MinRamGiB) { [void]$errs.Add(("free RAM {0:N2} GiB < {1} GiB" -f $RamFreeGiB, $MinRamGiB)) }
 
-    $needScanEng = @($pending | Where-Object { $_.kind -in 'ext', 'force', 'traps' }).Count -gt 0
-    $needExecEng = @($pending | Where-Object { $_.kind -in 'exec-ext', 'exec-force', 'crash' }).Count -gt 0
-    if ($needScanEng -and -not $EnginePath) { [void]$errs.Add('missing -Engine for ext/force/traps work items') }
-    if ($needExecEng -and -not $ExecEnginePath) { [void]$errs.Add('missing -ExecEngine (rig-exec build) for exec/crash work items') }
+    # -NoUninstaller requires the rig-exec engine for force and traps too (review M1).
+    $needScanEng = @($pending | Where-Object { $_.kind -eq 'ext' -or ((-not $NoUninstaller) -and ($_.kind -in 'force', 'traps')) }).Count -gt 0
+    $needExecEng = @($pending | Where-Object { ($_.kind -in 'exec-ext', 'exec-force', 'crash') -or ($NoUninstaller -and ($_.kind -in 'force', 'traps')) }).Count -gt 0
+    if ($needScanEng -and -not $EnginePath) { [void]$errs.Add('missing -Engine for release scan work items') }
+    if ($needExecEng -and -not $ExecEnginePath) { [void]$errs.Add('missing -ExecEngine (rig-exec build) for exec/crash/-NoUninstaller work items') }
     if ($InnoSha256 -and $InnoSha256.ToLowerInvariant() -ne $C2PinnedInnoSha256) {
         [void]$errs.Add("Inno Setup installer sha256 $InnoSha256 != pinned $C2PinnedInnoSha256")
     }
@@ -252,12 +261,17 @@ function Stop-C2VmToSnapshot([string]$Snap) {
     }
     try {
         $st = Get-VmState
-        if ($st -in 'running', 'paused', 'stuck', 'starting', 'stopping', 'saving', 'restoring') {
+        if (@('running', 'paused', 'stuck', 'starting', 'stopping', 'saving', 'restoring', 'livesnapshotting', 'teleporting') -contains $st) {
             $null = Invoke-VBox @('controlvm', $C2Vm, 'poweroff')
             $null = Wait-VmState @('poweroff', 'aborted', 'saved') 120
         }
-        $r = Invoke-VBox @('snapshot', $C2Vm, 'restore', $Snap)
-        if ($r.code -ne 0) { Write-RigLog "  !! restore $Snap failed: $($r.out -join ' ')"; return $false }
+        # The session lock can linger for a moment after poweroff: retry the restore as rig.ps1 does.
+        $ok = $false
+        for ($i = 1; $i -le 6 -and -not $ok; $i++) {
+            $r = Invoke-VBox @('snapshot', $C2Vm, 'restore', $Snap)
+            if ($r.code -eq 0) { $ok = $true } else { Write-RigLog "  restore try $i failed: $($r.out -join ' ')"; Start-Sleep -Seconds 3 }
+        }
+        if (-not $ok) { return $false }
         Write-RigLog "  VM $C2Vm powered off and restored to $Snap"
         return $true
     } catch {
@@ -280,7 +294,7 @@ if ($C2.engine) { $scanEng = (Get-EnginePush -Engine $C2.engine).engine }
 elseif ((Get-EnginePush).engine) { $scanEng = (Get-EnginePush).engine }
 
 $execEng = ''
-if (@($workItems | Where-Object { $_.status -eq 'pending' -and $_.kind -in 'exec-ext', 'exec-force', 'crash' }).Count -gt 0) {
+if (@($workItems | Where-Object { $_.status -eq 'pending' -and (($_.kind -in 'exec-ext', 'exec-force', 'crash') -or ($C2.no_uninst -and ($_.kind -in 'force', 'traps'))) }).Count -gt 0) {
     $execEng = Get-M2Engine -Engine $C2.exec_engine
 }
 
@@ -301,7 +315,7 @@ $hasPw = [bool]($env:VMPWFILE -and (Test-Path -LiteralPath $env:VMPWFILE -PathTy
 
 $gate = Test-C2StartConditions -Items $workItems -VmName $C2Vm -SnapshotsPresent $snapsPresent -RunningVms $runningVms `
     -CFreeGiB $cFree -EFreeGiB $eFree -RamFreeGiB $ramFree -MinCGiB $C2.min_c -MinEGiB $C2.min_e -MinRamGiB $C2.min_ram `
-    -HasPwFile $hasPw -EnginePath $scanEng -ExecEnginePath $execEng -InnoSha256 $innoSha
+    -HasPwFile $hasPw -EnginePath $scanEng -ExecEnginePath $execEng -InnoSha256 $innoSha -NoUninstaller:$C2.no_uninst
 if (-not $gate.ok) {
     Write-Host "REFUSED: C2 start conditions not met:`n  $($gate.errors -join "`n  ")"
     exit 2
@@ -315,7 +329,8 @@ Write-RigLog ("rig-m4-c2 stage={0} resume={1} pending={2}/{3} C={4:N2}GiB E={5:N
 $batchStart = Get-Date
 $ranCount = 0
 $pauseReason = $null
-$lastSnap = 'm2-base'
+# Track the snapshot actually booted (review M2): $null until a work item boots a VM.
+$activeSnap = $null
 $failedCount = 0
 
 try {
@@ -329,7 +344,7 @@ try {
             Write-RigLog "pausing batch before $($it.id): $pauseReason (elapsed $([int]$elapsed) min, ran $ranCount item(s))"
             break
         }
-        $lastSnap = "$($it.snapshot)"
+        $activeSnap = "$($it.snapshot)"
         $t0 = Get-Date
         $it.started = $t0.ToString('o')
         $it.status = 'running'
@@ -342,7 +357,9 @@ try {
                     if (-not ($res.Count -eq 1 -and $res[0].ok)) { throw "ext campaign failed: $($res[0].error)" }
                 }
                 'force' {
-                    $res = @(Invoke-Campaign -Ids @($it.app) -Nulls 0 -Snapshot 'rig-base' -RunPrefix 'm4force-' -Engine $scanEng -Flow 'force' -NoUninstaller:$C2.no_uninst -No3D)
+                    # -NoUninstaller requires the rig-exec engine (review M1).
+                    $forceEng = if ($C2.no_uninst) { $execEng } else { $scanEng }
+                    $res = @(Invoke-Campaign -Ids @($it.app) -Nulls 0 -Snapshot 'rig-base' -RunPrefix 'm4force-' -Engine $forceEng -Flow 'force' -NoUninstaller:$C2.no_uninst -No3D)
                     if (-not ($res.Count -eq 1 -and $res[0].ok)) { throw "force campaign failed: $($res[0].error)" }
                 }
                 { $_ -in 'exec-ext', 'exec-force' } {
@@ -356,8 +373,9 @@ try {
                     $x = Invoke-Run -Id $it.app -RunPrefix "$($it.run)-scan-" -Engine -Flow $flow -NoUninstaller:($flow -eq 'force' -and $C2.no_uninst)
                     $chkScan = Test-RunResult -Run $x.run -NotBefore $t0
                     if (-not $chkScan.ok) { throw "scan run $($x.run): $($chkScan.error)" }
+                    # data_root_only (review H2): install.ps1 -EngineOnly rejects rig-exec builds.
                     $j = Invoke-M2Job -Run $it.run -Mode 'm2-fidelity' -Stage 'app' -Opts ([ordered]@{
-                        mode = 'm2-fidelity'; app = $it.app; app_run = $x.run; plan_file = 'plan-purge.json'; fp = 'fp.json'; install_if_missing = $true
+                        mode = 'm2-fidelity'; app = $it.app; app_run = $x.run; plan_file = 'plan-purge.json'; fp = 'fp.json'; data_root_only = $true
                     }) -TimeoutSec 7200
                     $null = Pull-Run -Run $it.run
                     if ($j.error) { throw "exec-run failed: $($j.error)" }
@@ -373,11 +391,13 @@ try {
                 'traps' {
                     $null = Move-RunToOld -Run $it.run
                     Restore-Base -Snapshot 'm2-base' -No3D -DiagDir (Join-Path $C2.evidence 'boot-diag')
-                    $extraInst = if ($C2.inno_inst) { @($C2.inno_inst) } else { @() }
-                    Push-Tools -Engine $scanEng -Installers $extraInst
+                    # -NoUninstaller requires rig-exec (review M1); push Inno directly without -Installers (review M4).
+                    $trapsEng = if ($C2.no_uninst) { $execEng } else { $scanEng }
+                    Push-Tools -Engine $trapsEng
                     if ($C2.inno_inst) {
                         $null = Invoke-Guest @('mkdir', '--parents', 'C:\cr\inst')
-                        $null = Invoke-Guest @('copyto', $C2.inno_inst, 'C:\cr\inst\innosetup-6.7.4.exe')
+                        $rCopy = Invoke-Guest @('copyto', $C2.inno_inst, 'C:\cr\inst\innosetup-6.7.4.exe')
+                        if ($rCopy.code -ne 0) { throw "copy inno installer failed: $($rCopy.out -join ' ')" }
                     }
                     $trCmd = "& 'C:\cr\guest\m4-traps.ps1' -OutDir 'C:\cr\out\$($it.run)'$(if ($C2.no_uninst) { ' -UseNoUninstaller' })"
                     $j = Invoke-GuestJob -Text $trCmd -Name $it.run -TimeoutSec 7200 -LogCopy (Join-Path $C2.evidence 'traps.log')
@@ -392,14 +412,17 @@ try {
             $it.status = 'passed'
             $it.error = $null
         } catch {
-            $it.status = 'failed'
             $it.error = $_.Exception.Message
-            $failedCount++
-            Write-RigLog "!! C2 item $($it.id) failed: $($it.error)"
             if ($script:RigDiskStop -or $script:RigRamStop) {
+                # Mark reserve-stopped item 'interrupted' so -Resume retries it automatically (review M3).
+                $it.status = 'interrupted'
                 $pauseReason = 'reserve_stop'
+                Write-RigLog "!! C2 item $($it.id) interrupted by laptop reserve: $($it.error)"
                 break
             }
+            $it.status = 'failed'
+            $failedCount++
+            Write-RigLog "!! C2 item $($it.id) failed: $($it.error)"
         } finally {
             $it.ended = (Get-Date).ToString('o')
             $it.seconds = [int]((Get-Date) - $t0).TotalSeconds
@@ -408,9 +431,9 @@ try {
         }
     }
 } finally {
-    $restored = Stop-C2VmToSnapshot $lastSnap
+    $restored = if ($activeSnap) { Stop-C2VmToSnapshot $activeSnap } else { $true }
     Remove-PwTemp
-    $remaining = @($workItems | Where-Object { $_.status -eq 'pending' } | ForEach-Object { $_.id })
+    $remaining = @($workItems | Where-Object { $_.status -in 'pending', 'interrupted' } | ForEach-Object { $_.id })
     $finalStatus = if ($script:RigDiskStop -or $script:RigRamStop) { 'reserve_stop' } elseif ($remaining.Count -gt 0) { "paused_$pauseReason" } elseif ($failedCount -gt 0) { 'failed' } else { 'completed' }
     Save-C2State $workItems $finalStatus
     $summary = [ordered]@{
@@ -427,7 +450,7 @@ try {
         remaining = $remaining
         state_file = $C2.state
         snapshot_restored = $restored
-        last_snapshot = $lastSnap
+        last_snapshot = $activeSnap
         items = @($workItems)
     }
     [IO.File]::WriteAllText((Join-Path $C2.evidence 'summary.json'), (ConvertTo-Json -InputObject $summary -Depth 8), (New-Object System.Text.UTF8Encoding($false)))

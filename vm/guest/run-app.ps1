@@ -178,47 +178,9 @@ if ($Engine) {
     if ($Extra) { $S.engine.files.plan_live = 'plan-live.json'; $S.engine.files.plan_b = 'plan-purge-b.json' }
 }
 
-# Pure safety guard for -Flow force: refuses any drive root or shared/system container before deleting an install folder.
-function Test-ForceSafeInstallDir([string]$Path) {
-    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
-    $p = $Path.Trim().Trim('"').TrimEnd('\')
-    if ($p -notmatch '^[A-Za-z]:\\.+') { return $false }
-    $deny = @(
-        $env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData,
-        $env:USERPROFILE, $env:APPDATA, $env:LOCALAPPDATA, $env:PUBLIC, 'C:\Users', 'C:\cr'
-    ) | Where-Object { $_ } | ForEach-Object { "$_".Trim().TrimEnd('\') }
-    if ($env:LOCALAPPDATA) { $deny += (Join-Path $env:LOCALAPPDATA 'Programs').TrimEnd('\') }
-    foreach ($d in $deny) {
-        if ($p -ieq $d) { return $false }
-    }
-    $segs = @($p.Split('\') | Where-Object { $_ })
-    if ($segs.Count -lt 3) { return $false }
-    $true
-}
-
-# Resolves the app's install folder(s) for -Flow force from fp.json InstallRoot entries first, then main.loc / launch exe.
+# Resolves ONLY the app's own install folder(s) for -Flow force (delegates to riglib Resolve-ForceInstallDirs).
 function Get-ForceInstallDirs([string]$FpPath, $App, $Main) {
-    $dirs = New-Object System.Collections.ArrayList
-    $add = {
-        param([string]$Cand)
-        if (-not (Test-ForceSafeInstallDir $Cand)) { return }
-        $norm = $Cand.Trim().Trim('"').TrimEnd('\')
-        if (@($dirs | Where-Object { $_ -ieq $norm }).Count -eq 0) { [void]$dirs.Add($norm) }
-    }
-    if ($FpPath -and (Test-Path -LiteralPath $FpPath -PathType Leaf)) {
-        try {
-            $fp = [IO.File]::ReadAllText($FpPath) | ConvertFrom-Json
-            foreach ($r in @($fp.roots)) {
-                if ($r -and "$($r.kind)" -eq 'InstallRoot' -and "$($r.path)") { & $add "$($r.path)" }
-            }
-        } catch { Log "!! force dir lookup: could not read ${FpPath}: $($_.Exception.Message)" }
-    }
-    if ($dirs.Count -eq 0 -and $Main -and "$($Main.loc)".Trim()) { & $add "$($Main.loc)" }
-    if ($dirs.Count -eq 0 -and $App -and $App.launch -and $Main) {
-        $exe = Resolve-LaunchExe $App $Main
-        if ($exe) { & $add (Split-Path -Parent $exe) }
-    }
-    @($dirs)
+    @(Resolve-ForceInstallDirs $FpPath $App $Main)
 }
 
 function Get-OsString {
@@ -653,6 +615,7 @@ Phase 'uninstall' {
     if ($Engine -and $Flow -eq 'force') {
         # R-force (M4 C2): do not run any uninstaller; delete the app's validated install folder(s) instead,
         # leaving the ARP entry and all other footprint behind for `scan --fp --mode forced`.
+        Assert-RigVmComputer
         $S.uninstall.via = 'force-delete-install-dir'
         $t0 = Get-Date
         $S.uninstall.t0 = $t0.ToString('o')
@@ -660,7 +623,8 @@ Phase 'uninstall' {
         if (-not $dirs.Count) { throw 'force flow: no safe install folder resolved from fp.json or main entry' }
         $deleted = @(); $errors = @()
         foreach ($d in $dirs) {
-            if (Test-Path -LiteralPath $d) {
+            if (-not (Test-ForceSafeInstallDir $d)) { throw "force flow: refused unsafe path '$d'" }
+            if (Test-Path -LiteralPath $d -PathType Container) {
                 Log "force flow: deleting install folder $d"
                 try {
                     Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction Stop
@@ -669,6 +633,8 @@ Phase 'uninstall' {
                     $errors += "$d`: $($_.Exception.Message)"
                     Log "  !! force delete ${d}: $($_.Exception.Message)"
                 }
+            } elseif (Test-Path -LiteralPath $d) {
+                throw "force flow: refused non-directory path '$d'"
             } else {
                 Log "force flow: install folder already absent: $d"
                 $deleted += $d
@@ -735,7 +701,10 @@ Phase 'uninstall' {
         if ($engineError) { throw $engineError }
     } else {
         # M0 vendor uninstall, or R-ext (-Flow ext): run the vendor uninstaller directly; fp.json is untouched.
-        if ($Engine -and $Flow -eq 'ext') { $S.uninstall.via = 'vendor-external' }
+        if ($Engine -and $Flow -eq 'ext') {
+            Assert-RigVmComputer
+            $S.uninstall.via = 'vendor-external'
+        }
         $c = Build-UninstallCommand $e.app $main (Join-Path $Dir 'msi-uninstall.log')
         $S.uninstall.cmd = $c.display
         Log "uninstall: exe=[$($c.exe)] args=[$($c.args)]"

@@ -210,7 +210,11 @@ fn run(argv: Vec<String>) -> Result<()> {
             let force = a.has("--force");
             let s1 = if force { Some(a.req("--s1")?) } else { a.path("--s1") };
             let s2 = if force { a.path("--s2") } else { Some(a.req("--s2")?) };
+            let lists1 = a.path("--lists1");
             let lists2 = if force { a.path("--lists2") } else { Some(a.req("--lists2")?) };
+            if force && lists1.is_none() && lists2.is_none() {
+                bail!("truth --force requires --lists1 or --lists2\n\n{USAGE}");
+            }
             truth::cmd_truth(&truth::TruthArgs {
                 s0: a.req("--s0")?,
                 s1,
@@ -218,7 +222,7 @@ fn run(argv: Vec<String>) -> Result<()> {
                 force,
                 // Required: kept_owner anchors come from lists-2 (or lists-1 in --force) minus lists-0 and run.json's entries_left.
                 lists0: Some(a.req("--lists0")?),
-                lists1: a.path("--lists1"),
+                lists1,
                 lists2,
                 run: Some(a.req("--run")?),
                 ambient: a.path("--ambient"),

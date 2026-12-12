@@ -860,7 +860,17 @@ pub fn cmd_truth(a: &TruthArgs) -> Result<()> {
         Some(p) => jsonio::read(p)?,
         None => Value::Null,
     };
-    let after_lists = if a.force && !lists1.is_null() { &lists1 } else { &lists2 };
+    let after_lists = if a.force {
+        if !lists1.is_null() {
+            &lists1
+        } else if !lists2.is_null() {
+            &lists2
+        } else {
+            bail!("truth --force requires --lists1 or --lists2");
+        }
+    } else {
+        &lists2
+    };
     let sid = a
         .sid
         .clone()

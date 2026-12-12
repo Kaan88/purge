@@ -211,7 +211,7 @@ fn truth_force_diffs_snap1_minus_snap0_and_excludes_main_from_kept_owner() {
         "non-force uses snap2 so deleted install dir is absent"
     );
 
-    // 3. --force without --s1 is refused.
+    // 3. --force without --s1 is refused, and --force without both --lists1 and --lists2 is refused (M6).
     let bad_out = dir.path("truth-bad.json");
     let (code, err) = rigtool(&[
         &"truth",
@@ -222,6 +222,8 @@ fn truth_force_diffs_snap1_minus_snap0_and_excludes_main_from_kept_owner() {
         &s2,
         &"--lists0",
         &lists0,
+        &"--lists2",
+        &lists2,
         &"--run",
         &run,
         &"-o",
@@ -229,6 +231,23 @@ fn truth_force_diffs_snap1_minus_snap0_and_excludes_main_from_kept_owner() {
     ]);
     assert_ne!(code, 0);
     assert!(err.contains("--s1"), "{err}");
+
+    let (code, err) = rigtool(&[
+        &"truth",
+        &"--force",
+        &"--s0",
+        &s0,
+        &"--s1",
+        &s1,
+        &"--lists0",
+        &lists0,
+        &"--run",
+        &run,
+        &"-o",
+        &bad_out,
+    ]);
+    assert_ne!(code, 0, "truth --force without --lists1 or --lists2 must fail");
+    assert!(err.contains("--lists1"), "{err}");
 
     // 4. Scoring a forced plan (mode = "forced") against truth --force yields tool label "purge/forced"
     //    with 3/4 = 75% recall_visible_nd (AppData + HKLM key + ARP key; install dir was deleted) and 0 danger.
