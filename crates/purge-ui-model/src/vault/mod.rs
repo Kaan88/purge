@@ -664,6 +664,11 @@ impl VaultModel {
                     format!("{} deleted for good", text::items(result.purged))
                 });
                 self.action_info = (result.kept > 0).then(|| text::kept(result.kept));
+                // The purge result gives only counts, so an open item list may now be stale;
+                // close it rather than guessing which rows survived intact.
+                self.close_items();
+                // A completed delete ends the broker; the next click starts a new one.
+                calls.extend(self.drop_broker());
             }
             Deleting::DeleteNow { target, only } => {
                 // The backups are counted apart: a deleted registry backup is not "an item

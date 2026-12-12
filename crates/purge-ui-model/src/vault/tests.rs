@@ -556,6 +556,74 @@ fn review_and_delete_asks_the_broker_what_expired_and_purges_it_through_its_dial
 }
 
 #[test]
+fn review_and_delete_drops_the_broker_after_a_completed_purge() {
+    let mut rig = Rig::new(
+        git_index(),
+        vec![
+            Broker::listing(held_expired()).purging(purged(1, 0, 0, Outcome::Complete)),
+            Broker::new(),
+        ],
+    );
+    let mut model = rig.loaded();
+
+    // Step through the Review purge to inspect on_purged's calls directly.
+    let calls = model.review_expired();
+    assert_eq!(calls, [VaultCall::Launch]);
+    let calls = model.on_launch(BrokerLaunch::started());
+    assert_eq!(calls, [VaultCall::Expiring(ExpiringParams::default())]);
+    let calls = model.on_expiring(Ok(held_expired()), &clock());
+    assert!(matches!(
+        calls.as_slice(),
+        [VaultCall::AllowForeground, VaultCall::Purge(_)]
+    ));
+
+    let calls = model.on_purged(Ok(purged(1, 0, 0, Outcome::Complete)));
+    assert!(
+        calls.contains(&VaultCall::DropBroker),
+        "completed review purge must emit DropBroker, got {calls:?}"
+    );
+    assert!(!model.broker_is_live());
+
+    // Through the full rig: the completed purge disposes broker[0] and the next click launches a
+    // fresh broker instead of reusing the draining one.
+    let mut model = rig.loaded();
+    rig.act(&mut model, VaultModel::review_expired);
+    assert!(rig.brokers[0].disposed);
+    assert!(!model.broker_is_live());
+    rig.brokers[0].expiring_error = Some(CallError::Rpc(ErrorObject::runtime(
+        "the broker is closing",
+    )));
+
+    rig.act(&mut model, VaultModel::review_expired);
+    assert_eq!(rig.launches, 2);
+    assert_eq!(rig.brokers[1].expiring_calls, 1);
+    assert!(model.action_error().is_none());
+}
+
+#[test]
+fn review_and_delete_closes_an_open_item_list_after_deleting() {
+    let mut list = held();
+    // Mark one quarantined item of the listed cleanup as due so Review purges it.
+    list.items[1].due = true;
+    let broker = Broker::listing(list).purging(purged(1, 0, 0, Outcome::Complete));
+    let mut rig = Rig::git(broker);
+    let mut model = rig.loaded();
+    let session = sid(GIT_SESSION);
+
+    rig.act(&mut model, |m| m.show_items(&session));
+    assert_eq!(model.items_for(), Some(&session));
+    assert_eq!(model.items().len(), 2);
+
+    rig.act(&mut model, VaultModel::review_expired);
+
+    assert!(model.items_for().is_none());
+    assert!(model.items().is_empty());
+    assert!(model.delete_item_now(eid(1)).is_empty());
+    assert!(rig.brokers[0].disposed);
+    assert!(!model.broker_is_live());
+}
+
+#[test]
 fn another_writer_says_nothing_was_deleted() {
     let broker = Broker::listing(held_expired())
         .failing(rpc(ErrorData::Busy, "another writer holds the store"));
