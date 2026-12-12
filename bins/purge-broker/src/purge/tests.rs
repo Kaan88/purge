@@ -774,7 +774,7 @@ fn all_user_data_items_go_in_one_dialog_naming_every_item() {
     let last = pages.last().unwrap();
     assert_eq!(
         last.verification.as_deref(),
-        Some("I reviewed the 3 items marked \u{26A0}")
+        Some("I reviewed the 4 items and files marked \u{26A0}")
     );
     assert_eq!(last.buttons[0].label, "Delete 3 items for good");
     live.consent.answer(Outcome::Approved);
@@ -1779,7 +1779,7 @@ fn a_user_data_backup_that_is_not_due_gets_a_dialog_of_its_own() {
     let last = pages.last().unwrap();
     assert_eq!(
         last.verification.as_deref(),
-        Some("I reviewed the 2 backups marked \u{26A0}")
+        Some("I reviewed the 4 backup files marked \u{26A0}")
     );
     assert_eq!(
         last.buttons[0].label,

@@ -1563,7 +1563,7 @@ fn purge_view(
     units: &[PurgeUnit<'_>],
     instruction: String,
     button: String,
-    box_text: String,
+    user_data: bool,
 ) -> Result<ConsentView, ViewError> {
     if units.is_empty() {
         return Err(ViewError::NothingToRun);
@@ -1580,6 +1580,21 @@ fn purge_view(
     }
     transcribed_note(flags, &mut summary);
     let code = purge_code(units);
+    let box_text = if !user_data {
+        format!("I reviewed the items and files marked {MARK}")
+    } else if entries.len() == 1 {
+        format!("I reviewed the item marked {MARK}")
+    } else if counts.files > 0 {
+        format!(
+            "I reviewed the {} items and files marked {MARK}",
+            grouped(entries.len() as u64)
+        )
+    } else {
+        format!(
+            "I reviewed the {} marked {MARK}",
+            items(entries.len() as u32)
+        )
+    };
     Ok(ConsentView {
         variant: Variant::Purge,
         code,
@@ -1614,7 +1629,7 @@ pub fn view_purge(units: &[PurgeUnit<'_>]) -> Result<ConsentView, ViewError> {
             count(units.len() as u64, "expired item", "expired items")
         ),
         format!("Delete {} for good", items(units.len() as u32)),
-        format!("I reviewed the items and files marked {MARK}"),
+        false,
     )
 }
 
@@ -1634,16 +1649,11 @@ pub fn view_purge_user_data(units: &[PurgeUnit<'_>]) -> Result<ConsentView, View
             count(n, "user-data item", "user-data items")
         )
     };
-    let box_text = if n == 1 {
-        format!("I reviewed the item marked {MARK}")
-    } else {
-        format!("I reviewed the {} marked {MARK}", items(units.len() as u32))
-    };
     purge_view(
         units,
         instruction,
         format!("Delete {} for good", items(units.len() as u32)),
-        box_text,
+        true,
     )
 }
 
@@ -1800,7 +1810,7 @@ fn delete_backups_now_view(
     units: &[PurgeUnit<'_>],
     instruction: String,
     button: String,
-    box_text: String,
+    user_data: bool,
 ) -> Result<ConsentView, ViewError> {
     if units.is_empty() {
         return Err(ViewError::NothingToRun);
@@ -1879,6 +1889,25 @@ fn delete_backups_now_view(
     }
     transcribed_note(flags, &mut summary);
     let code = delete_backups_now_code(units);
+    let box_text = if !user_data {
+        if one {
+            format!("I reviewed the backup marked {MARK}")
+        } else {
+            format!("I reviewed the backups marked {MARK}")
+        }
+    } else if entries.len() == 1 {
+        format!("I reviewed the backup marked {MARK}")
+    } else if entries.len() == units.len() {
+        format!(
+            "I reviewed the {} marked {MARK}",
+            count(entries.len() as u64, "backup", "backups")
+        )
+    } else {
+        format!(
+            "I reviewed the {} marked {MARK}",
+            count(entries.len() as u64, "backup file", "backup files")
+        )
+    };
     Ok(ConsentView {
         variant: Variant::DeleteBackupsNow,
         code,
@@ -1911,11 +1940,6 @@ pub fn view_delete_backups_now(units: &[PurgeUnit<'_>]) -> Result<ConsentView, V
         return Err(ViewError::UserDataMisplaced(u.id().to_string()));
     }
     let n = units.len() as u64;
-    let box_text = if n == 1 {
-        format!("I reviewed the backup marked {MARK}")
-    } else {
-        format!("I reviewed the backups marked {MARK}")
-    };
     delete_backups_now_view(
         units,
         format!(
@@ -1933,7 +1957,7 @@ pub fn view_delete_backups_now(units: &[PurgeUnit<'_>]) -> Result<ConsentView, V
             "Delete {} now, for good",
             count(n, "registry backup", "registry backups")
         ),
-        box_text,
+        false,
     )
 }
 
@@ -1957,14 +1981,6 @@ pub fn view_delete_backups_now_user_data(
             count(n, "registry backup", "registry backups")
         )
     };
-    let box_text = if n == 1 {
-        format!("I reviewed the backup marked {MARK}")
-    } else {
-        format!(
-            "I reviewed the {} marked {MARK}",
-            count(n, "backup", "backups")
-        )
-    };
     delete_backups_now_view(
         units,
         instruction,
@@ -1972,7 +1988,7 @@ pub fn view_delete_backups_now_user_data(
             "Delete {} now, for good",
             count(n, "registry backup", "registry backups")
         ),
-        box_text,
+        true,
     )
 }
 

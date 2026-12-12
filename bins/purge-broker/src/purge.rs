@@ -476,16 +476,24 @@ impl Purger {
             }
         }
 
-        if !personal.is_empty()
-            && !ctx.lost()
-            && let Ok(page_view) = view::view_purge_user_data(&personal)
-            && dialog::ask(ctx, &page_view) == Outcome::Approved
-        {
-            for unit in &personal {
-                named.push(unit.id().clone());
-                confirmed.push(unit.id().clone());
-                if let PurgeUnit::Backup(backup) = unit {
-                    files.push((backup.id.clone(), backup.files.clone()));
+        if !personal.is_empty() && !ctx.lost() {
+            match view::view_purge_user_data(&personal) {
+                Ok(page_view) => {
+                    if dialog::ask(ctx, &page_view) == Outcome::Approved {
+                        for unit in &personal {
+                            named.push(unit.id().clone());
+                            confirmed.push(unit.id().clone());
+                            if let PurgeUnit::Backup(backup) = unit {
+                                files.push((backup.id.clone(), backup.files.clone()));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "internal error: failed to build purge user-data consent view for {} unit(s): {e}",
+                        personal.len()
+                    );
                 }
             }
         }
@@ -501,15 +509,23 @@ impl Purger {
                 named.push(unit.id().clone());
                 early.push(unit.id().clone());
             }
-            if !now_personal.is_empty()
-                && !ctx.lost()
-                && let Ok(page_view) = view::view_delete_now_user_data(&now_personal)
-                && dialog::ask(ctx, &page_view) == Outcome::Approved
-            {
-                for unit in &now_personal {
-                    named.push(unit.id().clone());
-                    confirmed.push(unit.id().clone());
-                    early.push(unit.id().clone());
+            if !now_personal.is_empty() && !ctx.lost() {
+                match view::view_delete_now_user_data(&now_personal) {
+                    Ok(page_view) => {
+                        if dialog::ask(ctx, &page_view) == Outcome::Approved {
+                            for unit in &now_personal {
+                                named.push(unit.id().clone());
+                                confirmed.push(unit.id().clone());
+                                early.push(unit.id().clone());
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "internal error: failed to build delete-now user-data consent view for {} unit(s): {e}",
+                            now_personal.len()
+                        );
+                    }
                 }
             }
         }
@@ -536,14 +552,22 @@ impl Purger {
             for unit in &backups_bulk {
                 approve(unit);
             }
-            if !backups_personal.is_empty()
-                && !ctx.lost()
-                && let Ok(page_view) = view::view_delete_backups_now_user_data(&backups_personal)
-                && dialog::ask(ctx, &page_view) == Outcome::Approved
-            {
-                for unit in &backups_personal {
-                    approve(unit);
-                    confirmed.push(unit.id().clone());
+            if !backups_personal.is_empty() && !ctx.lost() {
+                match view::view_delete_backups_now_user_data(&backups_personal) {
+                    Ok(page_view) => {
+                        if dialog::ask(ctx, &page_view) == Outcome::Approved {
+                            for unit in &backups_personal {
+                                approve(unit);
+                                confirmed.push(unit.id().clone());
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "internal error: failed to build delete-backups-now user-data consent view for {} unit(s): {e}",
+                            backups_personal.len()
+                        );
+                    }
                 }
             }
         }

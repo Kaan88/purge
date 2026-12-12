@@ -1303,6 +1303,105 @@ fn delete_after_asks_for_user_data_in_one_dialog() {
     assert!(store.left().contains(&format!("{}/3", session_id())));
 }
 
+/// Approving the grouped user-data "Delete now" dialog of `delete_after` deletes all moved items,
+/// setting `early` on every item and `confirm_user_data` on every user-data item.
+#[test]
+fn delete_after_approving_grouped_user_data_deletes_all_with_early_and_confirmed() {
+    let store = MovedStore::after_run(&[(1, false), (2, true), (3, true)]);
+    let rig = Rig::start_over(store.clone());
+    let c = rig.client();
+    let p = planned(&rig, &c, &[broker_id()]);
+
+    c.send_line(&request(5, "plan.execute", &execute_then_delete(&p.plan)));
+    let (seen, _) = rig.consent.next_dialog(0, SECS).expect("the move dialog");
+    rig.consent.answer(Answer::Approved);
+    let (seen, _) = rig.consent.next_dialog(seen, SECS).expect("the bulk");
+    rig.consent.answer(Answer::Approved);
+    let (seen, pages) = rig.consent.next_dialog(seen, SECS).expect("the user data");
+    let text = text_of(&pages);
+    assert!(
+        text.contains("Delete 2 user-data items now, before their retention ends?"),
+        "{text}"
+    );
+    assert!(
+        text.contains("moved-2") && text.contains("moved-3") && !text.contains("moved-1"),
+        "{text}"
+    );
+    rig.consent.answer(Answer::Approved);
+    assert!(
+        rig.consent
+            .next_dialog(seen, Duration::from_millis(150))
+            .is_none(),
+        "only one user-data dialog for delete_after"
+    );
+
+    let reply = answer_of(&c);
+    assert_eq!(reply["result"]["outcome"], "complete", "{reply}");
+    assert_eq!(
+        reply["result"]["delete_after"],
+        json!({ "outcome": "deleted", "purged": 3, "kept": 0 }),
+        "{reply}"
+    );
+    assert_eq!(store.purged_ids(), vec![moved_ids(&[1, 2, 3])]);
+    let purges = store.purges.lock().unwrap();
+    assert_eq!(purges.len(), 1);
+    let recorded: Vec<(String, bool, bool)> = purges[0]
+        .iter()
+        .map(|(id, early, confirmed)| (id.to_string(), *early, *confirmed))
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![
+            (format!("{}/1", session_id()), true, false),
+            (format!("{}/2", session_id()), true, true),
+            (format!("{}/3", session_id()), true, true),
+        ]
+    );
+    assert_eq!(store.left(), vec![format!("{}/1", other_session())]);
+}
+
+/// When `delete_after` moves only user-data items, declining their single user-data dialog leaves
+/// everything in quarantine with `delete_after.outcome == "declined"`.
+#[test]
+fn delete_after_user_data_only_decline_leaves_everything_in_quarantine() {
+    let store = MovedStore::after_run(&[(1, true), (2, true)]);
+    let rig = Rig::start_over(store.clone());
+    let c = rig.client();
+    let p = planned(&rig, &c, &[broker_id()]);
+
+    c.send_line(&request(5, "plan.execute", &execute_then_delete(&p.plan)));
+    let (seen, _) = rig.consent.next_dialog(0, SECS).expect("the move dialog");
+    rig.consent.answer(Answer::Approved);
+    let (seen, pages) = rig.consent.next_dialog(seen, SECS).expect("the user data");
+    let text = text_of(&pages);
+    assert!(
+        text.contains("Delete 2 user-data items now, before their retention ends?"),
+        "{text}"
+    );
+    assert!(
+        text.contains("moved-1") && text.contains("moved-2"),
+        "{text}"
+    );
+    rig.consent.answer(Answer::Declined);
+    assert!(
+        rig.consent
+            .next_dialog(seen, Duration::from_millis(150))
+            .is_none(),
+        "only one user-data dialog"
+    );
+
+    let reply = answer_of(&c);
+    assert_eq!(reply["result"]["outcome"], "complete", "{reply}");
+    assert_eq!(
+        reply["result"]["delete_after"],
+        json!({ "outcome": "declined", "purged": 0, "kept": 2 }),
+        "{reply}"
+    );
+    assert!(store.purged_ids().is_empty());
+    assert!(store.left().contains(&format!("{}/1", session_id())));
+    assert!(store.left().contains(&format!("{}/2", session_id())));
+}
+
 /// Without `delete_after` there is one dialog, it says nothing of a second prompt, the store is never
 /// listed and the answer has no `delete_after`. A declined move with `delete_after` runs nothing and
 /// asks nothing more.

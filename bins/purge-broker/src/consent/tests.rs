@@ -1458,7 +1458,7 @@ fn user_data_gets_a_dialog_of_its_own() {
     assert_eq!(many.button, "Delete 3 items for good");
     assert_eq!(
         many.verification.as_deref(),
-        Some("I reviewed the 3 items marked \u{26A0}")
+        Some("I reviewed the 3 items and files marked \u{26A0}")
     );
     assert_eq!((many.counts.items, many.counts.files), (3, 1));
     assert_eq!(many.attention.len(), 3);
@@ -1487,6 +1487,133 @@ fn user_data_gets_a_dialog_of_its_own() {
     assert_eq!(last.gated_button, Some(PRIMARY));
     assert_eq!(last.verification, many.verification);
     taskdialog::check(&pages, PRIMARY).unwrap();
+
+    // When a user-data backup has several files, the checkbox counts every marked ⚠ entry honestly.
+    let multi_file_backup =
+        expiring_backup(5, &[r"reg\000005.regbackup.json", r"def\000005.json"], true);
+    let mixed = view_purge_user_data(&[
+        PurgeUnit::Item(&items[1]),
+        PurgeUnit::Item(&items[2]),
+        PurgeUnit::Backup(&multi_file_backup),
+    ])
+    .unwrap();
+    assert_eq!((mixed.counts.items, mixed.counts.files), (3, 2));
+    assert_eq!(mixed.attention.len(), 4);
+    assert_eq!(
+        mixed.verification.as_deref(),
+        Some("I reviewed the 4 items and files marked \u{26A0}")
+    );
+}
+
+#[test]
+fn user_data_long_lists_page_every_item_and_backup_file_once() {
+    let items: Vec<ExpiringItem> = (1..=250)
+        .map(|op| expiring_item(op, &format!(r"C:\Users\u\Documents\item-{op:03}.dat"), true))
+        .collect();
+    let item_units: Vec<PurgeUnit<'_>> = items.iter().map(PurgeUnit::Item).collect();
+
+    for (name, v) in [
+        (
+            "purge-user-data",
+            view_purge_user_data(&item_units).unwrap(),
+        ),
+        (
+            "delete-now-user-data",
+            view_delete_now_user_data(&item_units).unwrap(),
+        ),
+    ] {
+        assert_eq!(v.attention.len(), 250, "{name}");
+        assert!(v.others.is_empty() && v.others_more.is_none(), "{name}");
+        assert_eq!(
+            v.verification.as_deref(),
+            Some("I reviewed the 250 items marked \u{26A0}"),
+            "{name}"
+        );
+        let pages = dialog::pages(&v);
+        assert!(pages.len() > 30, "{name} should span many pages");
+        taskdialog::check(&pages, PRIMARY).unwrap();
+        for (i, page) in pages.iter().enumerate() {
+            let last = i + 1 == pages.len();
+            assert_eq!(page.verification.is_some(), last, "{name} page {i}");
+            assert_eq!(
+                page.gated_button,
+                last.then_some(PRIMARY),
+                "{name} page {i}"
+            );
+        }
+        for op in 1..=250 {
+            let needle = format!("item-{op:03}.dat");
+            let hits = pages.iter().filter(|p| p.content.contains(&needle)).count();
+            assert_eq!(hits, 1, "{name}: {needle} must appear on exactly one page");
+        }
+    }
+
+    // Over 40 user-data backups (45 backups, 46 files) page across 40-entry pages.
+    let backups: Vec<ExpiringBackup> = (1..=44)
+        .map(|op| expiring_backup(op, &[&format!(r"reg\{op:06}.regbackup.json")], true))
+        .chain(std::iter::once(expiring_backup(
+            45,
+            &[r"reg\000045.regbackup.json", r"def\000045.json"],
+            true,
+        )))
+        .collect();
+    let backup_units: Vec<PurgeUnit<'_>> = backups.iter().map(PurgeUnit::Backup).collect();
+    let bv = view_delete_backups_now_user_data(&backup_units).unwrap();
+    assert_eq!(bv.attention.len(), 46);
+    assert!(bv.others.is_empty() && bv.others_more.is_none());
+    assert_eq!(
+        bv.verification.as_deref(),
+        Some("I reviewed the 46 backup files marked \u{26A0}")
+    );
+    let pages = dialog::pages(&bv);
+    assert_eq!(page_counts(&bv), [40, 6]);
+    taskdialog::check(&pages, PRIMARY).unwrap();
+    for backup in &backups {
+        for file in &backup.files {
+            let hits = pages.iter().filter(|p| p.content.contains(file)).count();
+            assert_eq!(hits, 1, "{file} must appear on exactly one page");
+        }
+    }
+
+    // Mixed long list (200 items + 45 backups = 246 ⚠ lines) in expired user-data purge.
+    let mixed_backups: Vec<ExpiringBackup> = (301..=344)
+        .map(|op| expiring_backup(op, &[&format!(r"reg\{op:06}.regbackup.json")], true))
+        .chain(std::iter::once(expiring_backup(
+            345,
+            &[r"reg\000345.regbackup.json", r"def\000345.json"],
+            true,
+        )))
+        .collect();
+    let mixed_units: Vec<PurgeUnit<'_>> = items[..200]
+        .iter()
+        .map(PurgeUnit::Item)
+        .chain(mixed_backups.iter().map(PurgeUnit::Backup))
+        .collect();
+    let mv = view_purge_user_data(&mixed_units).unwrap();
+    assert_eq!(mv.attention.len(), 246);
+    assert_eq!(
+        mv.verification.as_deref(),
+        Some("I reviewed the 246 items and files marked \u{26A0}")
+    );
+    let pages = dialog::pages(&mv);
+    taskdialog::check(&pages, PRIMARY).unwrap();
+    for op in 1..=200 {
+        let needle = format!("item-{op:03}.dat");
+        let hits = pages.iter().filter(|p| p.content.contains(&needle)).count();
+        assert_eq!(
+            hits, 1,
+            "mixed purge: {needle} must appear on exactly one page"
+        );
+    }
+    for backup in &mixed_backups {
+        for file in &backup.files {
+            let hits = pages.iter().filter(|p| p.content.contains(file)).count();
+            assert_eq!(
+                hits, 1,
+                "mixed purge: {file} must appear on exactly one page"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1961,6 +2088,13 @@ fn delete_backups_now_keeps_user_data_apart_and_refuses_quarantined_items() {
         view_delete_backups_now_user_data(&[PurgeUnit::Backup(&backups[0])]),
         Err(ViewError::UserDataMisplaced(expiry(1).to_string()))
     );
+    assert_eq!(
+        view_delete_backups_now_user_data(&[
+            PurgeUnit::Backup(&backups[1]),
+            PurgeUnit::Backup(&backups[0])
+        ]),
+        Err(ViewError::UserDataMisplaced(expiry(1).to_string()))
+    );
     // A quarantined item is deleted early through the Delete now dialog, never through this one.
     assert_eq!(
         view_delete_backups_now(&[PurgeUnit::Backup(&backups[0]), PurgeUnit::Item(&item)]),
@@ -1969,6 +2103,13 @@ fn delete_backups_now_keeps_user_data_apart_and_refuses_quarantined_items() {
     let personal_item = expiring_item(5, r"C:\Users\u\Documents\Vendor", true);
     assert_eq!(
         view_delete_backups_now_user_data(&[PurgeUnit::Item(&personal_item)]),
+        Err(ViewError::NotABackup(expiry(5).to_string()))
+    );
+    assert_eq!(
+        view_delete_backups_now_user_data(&[
+            PurgeUnit::Backup(&backups[1]),
+            PurgeUnit::Item(&personal_item)
+        ]),
         Err(ViewError::NotABackup(expiry(5).to_string()))
     );
     assert_eq!(view_delete_backups_now(&[]), Err(ViewError::NothingToRun));
@@ -1983,10 +2124,22 @@ fn delete_backups_now_keeps_user_data_apart_and_refuses_quarantined_items() {
         ]),
         Err(ViewError::DuplicateUnit(expiry(1).to_string()))
     );
+    assert_eq!(
+        view_delete_backups_now_user_data(&[
+            PurgeUnit::Backup(&backups[1]),
+            PurgeUnit::Backup(&backups[1])
+        ]),
+        Err(ViewError::DuplicateUnit(expiry(2).to_string()))
+    );
     let empty = expiring_backup(6, &[], false);
     assert_eq!(
         view_delete_backups_now(&[PurgeUnit::Backup(&empty)]),
         Err(ViewError::NoFiles(expiry(6).to_string()))
+    );
+    let personal_empty = expiring_backup(8, &[], true);
+    assert_eq!(
+        view_delete_backups_now_user_data(&[PurgeUnit::Backup(&personal_empty)]),
+        Err(ViewError::NoFiles(expiry(8).to_string()))
     );
 
     let v = view_delete_backups_now_user_data(&[PurgeUnit::Backup(&backups[1])]).unwrap();
@@ -2142,6 +2295,10 @@ fn delete_now_keeps_user_data_apart_and_refuses_backups() {
         view_delete_now_user_data(&[PurgeUnit::Item(&items[0])]),
         Err(ViewError::UserDataMisplaced(expiry(1).to_string()))
     );
+    assert_eq!(
+        view_delete_now_user_data(&[PurgeUnit::Item(&items[1]), PurgeUnit::Item(&items[0])]),
+        Err(ViewError::UserDataMisplaced(expiry(1).to_string()))
+    );
     // A backup is never deleted before its class is due: no "Delete now" dialog can name one.
     assert_eq!(
         view_delete_now(&[PurgeUnit::Item(&items[0]), PurgeUnit::Backup(&backup)]),
@@ -2151,11 +2308,22 @@ fn delete_now_keeps_user_data_apart_and_refuses_backups() {
         view_delete_now_user_data(&[PurgeUnit::Backup(&personal_backup)]),
         Err(ViewError::BackupNotDue(expiry(5).to_string()))
     );
+    assert_eq!(
+        view_delete_now_user_data(&[
+            PurgeUnit::Item(&items[1]),
+            PurgeUnit::Backup(&personal_backup)
+        ]),
+        Err(ViewError::BackupNotDue(expiry(5).to_string()))
+    );
     assert_eq!(view_delete_now(&[]), Err(ViewError::NothingToRun));
     assert_eq!(view_delete_now_user_data(&[]), Err(ViewError::NothingToRun));
     assert_eq!(
         view_delete_now(&[PurgeUnit::Item(&items[0]), PurgeUnit::Item(&items[0])]),
         Err(ViewError::DuplicateUnit(expiry(1).to_string()))
+    );
+    assert_eq!(
+        view_delete_now_user_data(&[PurgeUnit::Item(&items[1]), PurgeUnit::Item(&items[1])]),
+        Err(ViewError::DuplicateUnit(expiry(2).to_string()))
     );
 
     let v = view_delete_now_user_data(&[PurgeUnit::Item(&items[1])]).unwrap();

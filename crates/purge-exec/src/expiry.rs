@@ -337,8 +337,8 @@ pub struct ExpiryListing {
 }
 
 /// The consent for one irreversible [`purge`]: the items the user saw and confirmed, by id, among them
-/// the user-data items confirmed one by one, and for backup files every file by name. Built by the
-/// broker from its own prompt.
+/// the user-data items confirmed per id ([`PurgeConsent::confirm_user_data`]), and for backup files
+/// every file by name. Built by the broker from its own prompt.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PurgeConsent {
     items: BTreeSet<ExpiryId>,
