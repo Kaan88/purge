@@ -249,23 +249,35 @@ namespace E2eProcWatch {
             }
         }
 
+        // WqlEventQuery.ParseQuery rejects column projections on extrinsic events with ManagementStatus.InvalidParameter;
+        // Win32_ProcessStartTrace must be subscribed with SELECT *.
+        public const string TraceQuery = "SELECT * FROM Win32_ProcessStartTrace";
+
+        private static void AppendException(StringBuilder sb, Exception ex) {
+            sb.Append(ex.GetType().Name);
+            var mex = ex as ManagementException;
+            if (mex != null) { sb.Append("(").Append(mex.ErrorCode).Append(")"); }
+            sb.Append(": ").Append((ex.Message ?? "").Trim());
+        }
+
         private void StartTrace() {
             try {
                 var scope = new ManagementScope(@"\\.\root\cimv2");
                 scope.Connect();
-                var query = new WqlEventQuery("SELECT ProcessID, ParentProcessID, ProcessName, SessionID, TIME_CREATED FROM Win32_ProcessStartTrace");
+                var query = new WqlEventQuery(TraceQuery);
                 _watcher = new ManagementEventWatcher(scope, query);
                 _watcher.EventArrived += OnProcessStart;
                 _watcher.Start();
                 TraceActive = true;
             } catch (Exception ex) {
                 TraceActive = false;
-                // The full exception text (type + message + inner), so a failed trace is diagnosable from the file.
+                // The full exception text (type + ManagementStatus code + message + inner), so a failed trace is diagnosable from the file.
                 var sb = new StringBuilder();
-                sb.Append(ex.GetType().Name).Append(": ").Append(ex.Message);
+                AppendException(sb, ex);
                 var inner = ex.InnerException;
                 while (inner != null) {
-                    sb.Append(" <- ").Append(inner.GetType().Name).Append(": ").Append(inner.Message);
+                    sb.Append(" <- ");
+                    AppendException(sb, inner);
                     inner = inner.InnerException;
                 }
                 TraceError = sb.ToString();

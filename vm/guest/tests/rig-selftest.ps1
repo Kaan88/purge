@@ -2255,8 +2255,22 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
         (Test-E2eUninstallerMatch 'custom.exe' 'C:\Program Files\App\custom.exe' 'C:\Program Files\App' 1) -and
         -not (Test-E2eUninstallerMatch 'notepad.exe' 'C:\Windows\notepad.exe' 'C:\Program Files\App' 1)
     )
+    Initialize-E2eProcWatch
+    $traceQ = [E2eProcWatch.Monitor]::TraceQuery
+    $traceQParsed = ''
+    $traceQErr = ''
+    try {
+        $wq = New-Object System.Management.WqlEventQuery($traceQ)
+        $traceQParsed = "$($wq.QueryString)"
+    } catch {
+        $traceQErr = "$($_.Exception.Message)"
+    }
+    Check 'm3-e2e watcher trace query: WqlEventQuery parses SELECT * FROM Win32_ProcessStartTrace without InvalidParameter' (
+        $traceQ -ceq 'SELECT * FROM Win32_ProcessStartTrace' -and $traceQParsed -ieq 'select * from Win32_ProcessStartTrace' -and -not $traceQErr
+    ) "query='$traceQ' parsed='$traceQParsed' err='$traceQErr'"
 
     # Live short-lived uninstaller test (120 ms lifetime, far shorter than the old ~840 ms CIM+300ms poll).
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     $shortDir = Join-Path $Work 'short-watch'
     New-Item -ItemType Directory -Force -Path $shortDir | Out-Null
     $shortCs = Join-Path $shortDir 'short.cs'
@@ -2282,8 +2296,16 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
         # Windows PowerShell 5.1 the PassThru object does not expose ExitCode reliably.
         $wp = Start-Process -FilePath $psExe -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', "& '$runner' 2> '$watchErr'") -PassThru -WindowStyle Hidden
         try {
-            $readyAt = (Get-Date).AddSeconds(15)
-            while (-not (Test-Path -LiteralPath $watchOut -PathType Leaf) -and -not $wp.HasExited -and (Get-Date) -lt $readyAt) { Start-Sleep -Milliseconds 100 }
+            $readyAt = (Get-Date).AddSeconds(20)
+            while (-not $wp.HasExited -and (Get-Date) -lt $readyAt) {
+                if (Test-Path -LiteralPath $watchOut -PathType Leaf) {
+                    try {
+                        $probeDoc = Get-Content -LiteralPath $watchOut -Raw -Encoding UTF8 | ConvertFrom-Json
+                        if ("$($probeDoc.trace_active)" -eq 'True' -or -not [string]::IsNullOrWhiteSpace("$($probeDoc.trace_error)") -or [int]$probeDoc.polls -gt 0) { break }
+                    } catch { }
+                }
+                Start-Sleep -Milliseconds 100
+            }
             $spawnedPids = @()
             for ($k = 0; $k -lt 3; $k++) {
                 $sp = Start-Process -FilePath $shortExe -PassThru -WindowStyle Hidden
@@ -2291,7 +2313,7 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
                 $null = $sp.WaitForExit(5000)
                 Start-Sleep -Milliseconds 80
             }
-            Start-Sleep -Milliseconds 150
+            Start-Sleep -Milliseconds $(if ($isAdmin) { 1500 } else { 150 })
             [IO.File]::WriteAllText($watchStop, 'stop')
             $null = $wp.WaitForExit(15000)
         } finally {
@@ -2311,15 +2333,20 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
         if ($null -ne $wDoc -and $null -ne $wDoc.procs) {
             $caught = @($wDoc.procs | Where-Object { $spawnedPids -contains [int]$_.pid -and "$($_.name)" -ieq 'uninst.exe' -and (Test-E2eKnownIl "$($_.il)") -and "$($_.user)" })
         }
-        $exitCode = $exitCode
-        $traceReported = ($null -ne $wDoc) -and (
-            ("$($wDoc.trace_active)" -eq 'True') -or
-            (-not [string]::IsNullOrWhiteSpace("$($wDoc.trace_error)"))
-        )
+        $traceStateOk = $false
+        if ($null -ne $wDoc) {
+            $tErr = "$($wDoc.trace_error)"
+            if ($isAdmin) {
+                $traceStateOk = ("$($wDoc.trace_active)" -eq 'True') -and [string]::IsNullOrWhiteSpace($tErr) -and ([int]$wDoc.trace_events -ge 3)
+            } else {
+                $traceStateOk = ("$($wDoc.trace_active)" -eq 'False') -and (-not [string]::IsNullOrWhiteSpace($tErr)) -and
+                    ($tErr -notmatch 'InvalidParameter|Invalid parameter|UnparsableQuery') -and ($tErr -match 'AccessDenied|Access denied')
+            }
+        }
         $noWatchError = ($null -ne $wDoc) -and [string]::IsNullOrWhiteSpace("$($wDoc.error)")
-        Check 'm3-e2e watcher live: watch file exists, clean exit under EAP=Stop, trace state reported, catches all 3 120 ms uninst.exe runs with resolved IL and user' (
-            $watchFileExists -and $exitCode -eq 0 -and -not $stderrTxt -and $noWatchError -and $traceReported -and $caught.Count -eq 3 -and "$($wDoc.stopped_by)" -ceq 'stop-file'
-        ) ("exists=$watchFileExists exit=$exitCode caught=$($caught.Count)/3 polls=$(if ($null -ne $wDoc) { $wDoc.polls }) trace=$(if ($null -ne $wDoc) { $wDoc.trace_active }) trace_err='$(if ($null -ne $wDoc) { $wDoc.trace_error })' err='$(if ($null -ne $wDoc) { $wDoc.error })' stderr='$stderrTxt'")
+        Check 'm3-e2e watcher live: watch file exists, clean exit under EAP=Stop, trace active when admin or AccessDenied (not InvalidParameter) when unelevated, catches all 3 120 ms uninst.exe runs with resolved IL and user' (
+            $watchFileExists -and $exitCode -eq 0 -and -not $stderrTxt -and $noWatchError -and $traceStateOk -and $caught.Count -eq 3 -and "$($wDoc.stopped_by)" -ceq 'stop-file'
+        ) ("admin=$isAdmin exists=$watchFileExists exit=$exitCode caught=$($caught.Count)/3 polls=$(if ($null -ne $wDoc) { $wDoc.polls }) trace=$(if ($null -ne $wDoc) { $wDoc.trace_active }) events=$(if ($null -ne $wDoc) { $wDoc.trace_events }) trace_err='$(if ($null -ne $wDoc) { $wDoc.trace_error })' err='$(if ($null -ne $wDoc) { $wDoc.error })' stderr='$stderrTxt'")
     }
 }
 
