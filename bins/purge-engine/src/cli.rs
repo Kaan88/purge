@@ -727,11 +727,44 @@ fn scan(a: &ScanArgs, env: &mut Env<'_>, started: Instant) -> Exit {
         return exit;
     }
     let sidecar: PathBuf = output::sidecar_path(&a.out);
-    env.write_file(
-        &sidecar,
-        &output::json_text(&scanned.built.scan),
-        "scan sidecar",
-    )
+    env.write_file(&sidecar, &sidecar_json(&scanned), "scan sidecar")
+}
+
+/// Serialises the `.scan.json` sidecar. In release builds this is `scanned.built.scan` unchanged;
+/// under `rig-exec`, each item in `items` and `absorbed` also carries `"uncapped": { "band", "preselected" }`
+/// showing what policy would decide without the M4 I5 unvalidated-scanner cap.
+#[cfg(not(feature = "rig-exec"))]
+fn sidecar_json(scanned: &Scanned) -> String {
+    output::json_text(&scanned.built.scan)
+}
+
+#[cfg(feature = "rig-exec")]
+fn sidecar_json(scanned: &Scanned) -> String {
+    let mut doc =
+        serde_json::to_value(&scanned.built.scan).expect("ScanDoc serialises to JSON value");
+    for list in ["items", "absorbed"] {
+        if let Some(arr) = doc.get_mut(list).and_then(serde_json::Value::as_array_mut) {
+            for item in arr {
+                let uncapped = item
+                    .get("target")
+                    .and_then(|t| scanned.rig_uncapped.get(&pipeline::rig_target_key(t)))
+                    .copied()
+                    .or_else(|| {
+                        let d = item.get("decision")?;
+                        let band: purge_model::Band =
+                            serde_json::from_value(d.get("band")?.clone()).ok()?;
+                        let preselected = d.get("preselected")?.as_bool()?;
+                        Some(pipeline::UncappedDecision { band, preselected })
+                    });
+                if let (Some(obj), Some(u)) = (item.as_object_mut(), uncapped)
+                    && let Ok(val) = serde_json::to_value(u)
+                {
+                    obj.insert("uncapped".to_owned(), val);
+                }
+            }
+        }
+    }
+    output::json_text(&doc)
 }
 
 /// One line: items per band and the plan hash.
@@ -1190,5 +1223,178 @@ mod tests {
         let (exit, _, err) = run_line(&format!("plan show {}", missing.display()));
         assert_eq!(exit, Exit::Usage);
         assert!(err.contains("cannot read the plan"), "{err}");
+    }
+
+    #[test]
+    fn sidecar_uncapped_is_written_only_under_rig_exec() {
+        use purge_guard::canon::GuardEnv;
+        use purge_guard::deny::DenyList;
+        use purge_model::{
+            Action, AppRef, BaselineTrust, Candidate, CandidateId, Category, Evidence,
+            EvidenceKind, Facts, Harm, Origin, ProgramId, ResidueBaselineView, Reversibility,
+            ScanMode, Scope, SourceTrust, Target, Tier, VerifyGone, View,
+        };
+        use purge_plan::decide::DecideCtx;
+        use purge_plan::emit::build;
+
+        let deny = DenyList::compile(&GuardEnv::sample());
+        let decide = DecideCtx {
+            deny: &deny,
+            mode: ScanMode::Post,
+            verify_gone: VerifyGone::new(true, true, true),
+            user_sid: Some("S-1-5-21-1-2-3-1000"),
+            long_names_resolved: false,
+            limits: purge_plan::decide::Limits::default(),
+            m1b: purge_plan::decide::M1bDecide::default(),
+            baseline_trust: BaselineTrust::Exact,
+        };
+        let owner = AppRef {
+            program_id: ProgramId::machine(View::K64, "DemoApp").unwrap(),
+            display_name: "DemoApp".into(),
+        };
+        let tier_a_file =
+            |id: &str, scanner: &str, path: &str, cat: Category, ev_kind: EvidenceKind| Candidate {
+                id: CandidateId(id.into()),
+                target: Target::Path { path: path.into() },
+                action: Action::Quarantine,
+                owner: owner.clone(),
+                origin: Origin::Scanner,
+                scanner: scanner.into(),
+                category: cat,
+                evidence: vec![Evidence {
+                    kind: ev_kind,
+                    tier: Tier::A,
+                    scope: Scope::Path,
+                    weight: 8,
+                    trust: SourceTrust::AdminOnly,
+                    source: format!("src:{id}").into(),
+                    detail: Facts::default(),
+                }],
+                blockers: Vec::new(),
+                harm: Harm::Low,
+                reversibility: Reversibility::Full,
+                children: Vec::new(),
+                size_bytes: None,
+                child_count: None,
+                path_kind: None,
+                decision: None,
+                item_fp: None,
+                object_fp: None,
+                display_name: None,
+                owner_program: None,
+            };
+        let candidates = vec![
+            // M4 unvalidated scanner with strong Tier A evidence -> capped Likely, uncapped Safe+preselected.
+            tier_a_file(
+                "m4-prefetch",
+                "FS-PREFETCH",
+                r"C:\Windows\Prefetch\DEMOAPP.EXE-12345678.pf",
+                Category::AppData,
+                EvidenceKind::InsideInstallRoot,
+            ),
+            // UserData from M4 scanner -> stays Likely & unticked even uncapped.
+            tier_a_file(
+                "m4-userdata",
+                "FS-DOTFILES",
+                r"C:\ProgramData\DemoApp\userdata.dat",
+                Category::UserData,
+                EvidenceKind::InsideInstallRoot,
+            ),
+            // X-TRACE stays capped even under rig-exec uncapped (not M4 I5).
+            tier_a_file(
+                "m5-trace",
+                "X-TRACE",
+                r"C:\ProgramData\DemoApp\traced.dat",
+                Category::AppData,
+                EvidenceKind::InsideInstallRoot,
+            ),
+            // I6 KnowledgeRule stays capped even under rig-exec uncapped.
+            tier_a_file(
+                "m4-kb",
+                "X-KB",
+                r"C:\ProgramData\DemoApp\kb.dat",
+                Category::AppData,
+                EvidenceKind::KnowledgeRule,
+            ),
+            // Older validated scanner with M4 location stamp (REG-PRIVACY/M4) -> capped Likely, uncapped Safe+preselected.
+            {
+                let mut c = tier_a_file(
+                    "m4-loc",
+                    "REG-PRIVACY",
+                    r"C:\ProgramData\DemoApp\loc.dat",
+                    Category::AppData,
+                    EvidenceKind::InsideInstallRoot,
+                );
+                c.evidence[0].detail.0.insert(
+                    purge_plan::decide::SCANNER_KEY.into(),
+                    "REG-PRIVACY/M4".into(),
+                );
+                c
+            },
+        ];
+        let built = build("demo", candidates.clone(), &decide);
+        let scanned = Scanned {
+            #[cfg(feature = "rig-exec")]
+            rig_uncapped: pipeline::compute_rig_uncapped(&candidates, &decide),
+            candidates,
+            built,
+            per_scanner: Vec::new(),
+            residue: purge_model::ResidueDoc {
+                schema: purge_model::ResidueSchema,
+                scan_id: String::new(),
+                baseline_view: ResidueBaselineView {
+                    name: "test".into(),
+                    trust: BaselineTrust::Exact,
+                },
+                items: Vec::new(),
+                omitted: 0,
+            },
+            warnings: Vec::new(),
+            baseline_trust: BaselineTrust::Exact,
+            context: None,
+        };
+        let text = sidecar_json(&scanned);
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        // ScanDoc must still deserialize cleanly (no unknown-field breakage).
+        let _parsed: ScanDoc = serde_json::from_str(&text).unwrap();
+        let by_id = |id: &str| {
+            doc["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|it| it["id"] == id)
+                .unwrap()
+        };
+        let pf = by_id("m4-prefetch");
+        assert_eq!(pf["decision"]["band"], "Likely");
+        assert_eq!(pf["decision"]["preselected"], false);
+        #[cfg(feature = "rig-exec")]
+        {
+            assert_eq!(pf["uncapped"]["band"], "Safe");
+            assert_eq!(pf["uncapped"]["preselected"], true);
+            assert_eq!(by_id("m4-loc")["decision"]["band"], "Likely");
+            assert_eq!(by_id("m4-loc")["uncapped"]["band"], "Safe");
+            assert_eq!(by_id("m4-loc")["uncapped"]["preselected"], true);
+            assert_eq!(by_id("m4-userdata")["uncapped"]["band"], "Likely");
+            assert_eq!(by_id("m4-userdata")["uncapped"]["preselected"], false);
+            assert_eq!(by_id("m5-trace")["uncapped"]["band"], "Likely");
+            assert_eq!(by_id("m5-trace")["uncapped"]["preselected"], false);
+            assert_eq!(by_id("m4-kb")["uncapped"]["band"], "Likely");
+            assert_eq!(by_id("m4-kb")["uncapped"]["preselected"], false);
+            // The plan itself is never uncapped.
+            let plan_pf = scanned
+                .built
+                .plan
+                .items
+                .iter()
+                .find(|i| i.scanner == "FS-PREFETCH")
+                .unwrap();
+            assert_eq!(plan_pf.band, purge_model::Band::Likely);
+            assert!(!plan_pf.preselected);
+        }
+        #[cfg(not(feature = "rig-exec"))]
+        {
+            assert!(pf.get("uncapped").is_none());
+        }
     }
 }
