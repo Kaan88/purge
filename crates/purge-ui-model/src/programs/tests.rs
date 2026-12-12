@@ -1762,17 +1762,48 @@ fn pending_reboot_program_is_marked_blocks_uninstall_and_clears_when_gone() {
     assert!(!m.is_pending_reboot(&beta));
 }
 
+#[test]
+fn pending_reboot_survives_the_post_run_list_timestamp_change() {
+    let (mut m, _) = page();
+    let beta = pid("Beta");
+    let list = |seconds| {
+        let mut wire_row = row("Beta", "Beta");
+        wire_row.install_time = Some(FileTime::from_unix_secs(seconds));
+        ProgramEntry::from_list(&[wire_row], &[])
+    };
+    m.on_list(Ok(list(1_795_000_000)));
+    m.mark_pending_reboot(&beta);
+    assert_eq!(
+        m.on_uninstall_run_ended(&beta, false),
+        [ProgramsRequest::List]
+    );
+
+    m.on_list(Ok(list(1_795_000_100)));
+    assert!(m.row(&beta).unwrap().is_pending_reboot());
+    m.on_selection_changed(std::slice::from_ref(&beta), &[]);
+    assert!(!m.view().commands.details_uninstall_enabled);
+}
+
+#[test]
+fn pending_reboot_mark_awaits_the_list_when_the_row_is_missing() {
+    let (mut m, _) = page();
+    let beta = pid("Beta");
+    m.on_list(Ok(Vec::new()));
+    m.mark_pending_reboot(&beta);
+    m.on_list(Ok(entries()));
+    assert!(m.row(&beta).unwrap().is_pending_reboot());
+}
+
 /// M3: reinstalling the program (changed version, display name, or install date/time) clears the
 /// pending-reboot mark and re-enables Uninstall (failed on 2e7f11fc).
 #[test]
 fn m3_pending_reboot_mark_clears_when_reinstalled_with_new_identity() {
-    use purge_model::{FileTime, InstallTimeEvidence, InstallTimeSource};
-
     let (mut m, _) = page();
     let beta = pid("Beta");
 
     // 1. Version change clears the mark.
     m.mark_pending_reboot(&beta);
+    m.on_list(Ok(entries()));
     assert!(m.is_pending_reboot(&beta));
     let mut updated = entries();
     updated
@@ -1791,6 +1822,7 @@ fn m3_pending_reboot_mark_clears_when_reinstalled_with_new_identity() {
 
     // 2. Display name change clears the mark.
     m.mark_pending_reboot(&beta);
+    m.on_list(Ok(entries()));
     assert!(m.is_pending_reboot(&beta));
     let mut renamed = entries();
     renamed
@@ -1807,6 +1839,7 @@ fn m3_pending_reboot_mark_clears_when_reinstalled_with_new_identity() {
 
     // 3. Install date/time change clears the mark.
     m.mark_pending_reboot(&beta);
+    m.on_list(Ok(entries()));
     assert!(m.is_pending_reboot(&beta));
     let mut reinstalled = entries();
     reinstalled

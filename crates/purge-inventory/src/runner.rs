@@ -792,47 +792,54 @@ fn resolve_long_path(raw: &str, fs: &dyn FileSystemSource) -> String {
     fold_path(&cleaned)
 }
 
-fn is_generic_subfolder(seg: &str) -> bool {
-    matches!(
-        seg,
-        "bin" | "app" | "apps" | "lib" | "data" | "uninstall" | "uninstaller" | "setup" | "install"
-    )
-}
-
-fn is_broad_or_generic_dir(folded: &str) -> bool {
-    if folded.len() <= 3 {
-        return true;
+/// Standard shared roots, including the default profile layout. An application directory
+/// beneath one of these roots can still be a clue.
+fn is_standard_broad_dir(folded: &str) -> bool {
+    if let Some(unc) = folded.strip_prefix(r"\\") {
+        return unc.split('\\').count() <= 2;
     }
-    let Some(leaf) = folded.rsplit('\\').next() else {
-        return true;
+    let Some((drive, rest)) = folded.split_once(':') else {
+        return false;
     };
-    if is_generic_subfolder(leaf) {
-        return true;
+    if drive.len() != 1 || !drive.as_bytes()[0].is_ascii_alphabetic() {
+        return false;
     }
-    matches!(
-        leaf,
-        "" | "temp"
-            | "tmp"
-            | "users"
-            | "public"
-            | "windows"
-            | "system32"
-            | "syswow64"
-            | "winsxs"
-            | "program files"
+    let path = rest.trim_start_matches('\\');
+    if matches!(
+        path,
+        "" | "program files"
             | "program files (x86)"
             | "progra~1"
             | "progra~2"
-            | "common files"
+            | r"program files\common files"
+            | r"program files (x86)\common files"
             | "programdata"
             | "progra~3"
-            | "appdata"
-            | "local"
-            | "roaming"
-            | "locallow"
-            | "microsoft"
-            | "windows defender"
-    )
+            | "users"
+            | "windows"
+    ) {
+        return true;
+    }
+    path.strip_prefix(r"users\").is_some_and(|profile| {
+        profile.split_once('\\').is_none_or(|(_, subpath)| {
+            matches!(
+                subpath,
+                "appdata"
+                    | r"appdata\local"
+                    | r"appdata\roaming"
+                    | r"appdata\locallow"
+                    | r"appdata\local\temp"
+            )
+        })
+    })
+}
+
+fn push_dir_aliases(dirs: &mut Vec<String>, raw: &str, fs: &dyn FileSystemSource) {
+    for candidate in [fold_path(raw), resolve_long_path(raw, fs)] {
+        if candidate.len() > 3 && !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    }
 }
 
 fn env_get<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
@@ -867,11 +874,11 @@ fn contains_boundary_token(haystack_low: &str, needle_low: &str) -> bool {
 struct AppRebootClues {
     dirs: Vec<String>,
     files: Vec<String>,
+    broad_dirs: Vec<String>,
     excluded_dirs: Vec<String>,
     arp_key_path: String,
     arp_key_subpath: Option<String>,
     arp_uninstall_tail: String,
-    arp_key_name: Option<String>,
     product_code: Option<(String, String)>,
     msi_packages: Vec<String>,
 }
@@ -886,14 +893,10 @@ impl AppRebootClues {
         user_env: &BTreeMap<String, String>,
         machine_env: &BTreeMap<String, String>,
     ) -> Self {
+        let mut broad_dirs = Vec::new();
+        let mut push_broad = |raw: &str| push_dir_aliases(&mut broad_dirs, raw, fs);
         let mut excluded_dirs = Vec::new();
-        let mut push_excluded = |raw: &str| {
-            for candidate in [fold_path(raw), resolve_long_path(raw, fs)] {
-                if candidate.len() > 3 && !excluded_dirs.iter().any(|e| e == &candidate) {
-                    excluded_dirs.push(candidate);
-                }
-            }
-        };
+        let mut push_excluded = |raw: &str| push_dir_aliases(&mut excluded_dirs, raw, fs);
 
         let windows_dir = env_get(machine_env, "SYSTEMROOT")
             .or_else(|| env_get(user_env, "SYSTEMROOT"))
@@ -901,44 +904,65 @@ impl AppRebootClues {
             .or_else(|| env_get(user_env, "WINDIR"))
             .unwrap_or(r"C:\Windows");
         push_excluded(windows_dir);
-        push_excluded(&format!(r"{}\WinSxS", windows_dir.trim_end_matches('\\')));
-        push_excluded(&format!(r"{}\Temp", windows_dir.trim_end_matches('\\')));
 
         let program_data = env_get(machine_env, "PROGRAMDATA")
             .or_else(|| env_get(user_env, "PROGRAMDATA"))
             .unwrap_or(r"C:\ProgramData");
-        push_excluded(&format!(
-            r"{}\Microsoft",
-            program_data.trim_end_matches('\\')
-        ));
-        push_excluded(&format!(
-            r"{}\Microsoft\Windows Defender",
-            program_data.trim_end_matches('\\')
-        ));
+        push_broad(program_data);
+        let microsoft = format!(r"{}\Microsoft", program_data.trim_end_matches('\\'));
+        push_broad(&microsoft);
+        for subtree in [
+            "Windows",
+            "Windows Defender",
+            "Windows Defender Advanced Threat Protection",
+            "Crypto",
+            "Protect",
+        ] {
+            push_excluded(&format!(r"{microsoft}\{subtree}"));
+        }
 
         let pf = env_get(machine_env, "PROGRAMFILES")
             .or_else(|| env_get(user_env, "PROGRAMFILES"))
             .unwrap_or(r"C:\Program Files");
+        push_broad(pf);
         push_excluded(&format!(r"{}\Windows Defender", pf.trim_end_matches('\\')));
         let pf86 = env_get(machine_env, "PROGRAMFILES(X86)")
             .or_else(|| env_get(user_env, "PROGRAMFILES(X86)"))
             .unwrap_or(r"C:\Program Files (x86)");
+        push_broad(pf86);
         push_excluded(&format!(
             r"{}\Windows Defender",
             pf86.trim_end_matches('\\')
         ));
 
         for env in [user_env, machine_env] {
+            for var in [
+                "PROGRAMW6432",
+                "COMMONPROGRAMFILES",
+                "COMMONPROGRAMFILES(X86)",
+                "COMMONPROGRAMW6432",
+                "PUBLIC",
+                "APPDATA",
+                "LOCALAPPDATA",
+            ] {
+                if let Some(dir) = env_get(env, var) {
+                    push_broad(dir);
+                }
+            }
             for var in ["TEMP", "TMP"] {
                 if let Some(dir) = env_get(env, var) {
                     push_excluded(dir);
                 }
             }
             if let Some(profile) = env_get(env, "USERPROFILE") {
-                push_excluded(&format!(
-                    r"{}\AppData\Local\Temp",
-                    profile.trim_end_matches('\\')
-                ));
+                let profile = profile.trim_end_matches('\\');
+                push_broad(profile);
+                let appdata = format!(r"{profile}\AppData");
+                push_broad(&appdata);
+                for child in ["Local", "Roaming", "LocalLow"] {
+                    push_broad(&format!(r"{appdata}\{child}"));
+                }
+                push_excluded(&format!(r"{appdata}\Local\Temp"));
             }
             if let Some(local) = env_get(env, "LOCALAPPDATA") {
                 push_excluded(&format!(r"{}\Temp", local.trim_end_matches('\\')));
@@ -952,9 +976,6 @@ impl AppRebootClues {
             .filter(|s| !s.is_empty());
         let key_name = entry.program_id.key_name().trim().to_ascii_lowercase();
         let arp_uninstall_tail = format!(r"uninstall\{key_name}");
-        let arp_key_name = (key_name.len() >= 4
-            && !is_broad_or_generic_dir(&format!(r"c:\x\{key_name}")))
-        .then_some(key_name);
 
         let product_code = entry
             .product_code
@@ -990,11 +1011,11 @@ impl AppRebootClues {
         let mut clues = Self {
             dirs: Vec::new(),
             files: Vec::new(),
+            broad_dirs,
             excluded_dirs,
             arp_key_path,
             arp_key_subpath,
             arp_uninstall_tail,
-            arp_key_name,
             product_code,
             msi_packages,
         };
@@ -1026,20 +1047,14 @@ impl AppRebootClues {
     }
 
     fn is_excluded(&self, folded: &str) -> bool {
-        if folded.is_empty() {
-            return true;
-        }
-        if self.excluded_dirs.iter().any(|ex| is_under(folded, ex)) {
-            return true;
-        }
-        // Catch WinSxS or Windows Defender even if environment variables differed from the fixture.
-        folded
-            .split('\\')
-            .any(|seg| matches!(seg, "winsxs" | "windows defender"))
+        folded.is_empty() || self.excluded_dirs.iter().any(|ex| is_under(folded, ex))
     }
 
     fn push_dir_raw(&mut self, folded: String) {
-        if self.is_excluded(&folded) || is_broad_or_generic_dir(&folded) {
+        if self.is_excluded(&folded)
+            || is_standard_broad_dir(&folded)
+            || self.broad_dirs.contains(&folded)
+        {
             return;
         }
         if !self.dirs.iter().any(|d| d == &folded) {
@@ -1057,7 +1072,7 @@ impl AppRebootClues {
         self.push_dir_raw(long);
     }
 
-    fn push_file(&mut self, file: &str, fs: &dyn FileSystemSource, promote_generic_leaf: bool) {
+    fn push_file(&mut self, file: &str, fs: &dyn FileSystemSource, promote_uninstaller_dir: bool) {
         let raw = fold_path(file);
         let long = resolve_long_path(file, fs);
         if raw.is_empty() || self.is_excluded(&raw) || self.is_excluded(&long) {
@@ -1068,12 +1083,10 @@ impl AppRebootClues {
                 self.files.push(candidate.clone());
             }
             if let Some((parent, _)) = candidate.rsplit_once('\\') {
-                if !is_broad_or_generic_dir(parent) {
-                    self.push_dir_raw(parent.to_owned());
-                } else if promote_generic_leaf
-                    && let Some(leaf) = parent.rsplit('\\').next()
-                    && is_generic_subfolder(leaf)
-                    && let Some((grandparent, _)) = parent.rsplit_once('\\')
+                self.push_dir_raw(parent.to_owned());
+                if promote_uninstaller_dir
+                    && let Some((grandparent, leaf)) = parent.rsplit_once('\\')
+                    && matches!(leaf, "uninstall" | "uninstaller")
                 {
                     // `...\AcmeTool\uninstall\uninst.exe` -> `...\AcmeTool` when no
                     // InstallLocation or roots exist.
@@ -1106,7 +1119,7 @@ impl AppRebootClues {
     }
 
     /// True only when a `RunOnce` / `RunOnceEx` command string names this program's files,
-    /// install folders, uninstaller path, ARP key name, or ProductCode.
+    /// install folders, uninstaller path, ARP registry path, or ProductCode.
     fn matches_runonce_command(
         &self,
         raw: &str,
@@ -1135,11 +1148,6 @@ impl AppRebootClues {
                 return true;
             }
             if contains_boundary_token(&low, &self.arp_uninstall_tail) {
-                return true;
-            }
-            if let Some(name) = self.arp_key_name.as_deref()
-                && contains_boundary_token(&low, name)
-            {
                 return true;
             }
             if let Some((braced, bare)) = self.product_code.as_ref()
@@ -3253,7 +3261,72 @@ mod tests {
         assert!(r.pending_reboot, "RunOnceEx naming app exe must match");
     }
 
-    /// H2: PFRO expands 8.3 short paths, promotes generic-leaf uninstaller folders when no roots
+    #[test]
+    fn reboot_path_clues_accept_app_folders_and_reject_shared_roots() {
+        let mut app = entry(View::K64, "AcmeTool", InstallerKind::Unknown);
+        let fs = Fixture::new();
+        let command = QuietCommand {
+            exe: "msiexec.exe".into(),
+            args: String::new(),
+            generated: false,
+            kind: InstallerKind::Unknown,
+        };
+        let env = BTreeMap::from([
+            ("USERPROFILE".into(), r"D:\Profiles\tester".into()),
+            (
+                "LOCALAPPDATA".into(),
+                r"D:\Profiles\tester\AppData\Local".into(),
+            ),
+            ("TEMP".into(), r"D:\Scratch".into()),
+        ]);
+        for (dir, expected) in [
+            (r"C:\Program Files\AcmeTool\App", true),
+            (r"C:\Program Files\AcmeTool\bin", true),
+            (r"C:\Program Files\AcmeTool\Temp", true),
+            (r"D:\Profiles\tester\AppData\Local\AcmeTool\data", true),
+            (r"C:\ProgramData\Microsoft\AcmeTool", true),
+            (r"C:\", false),
+            (r"C:\Program Files (x86)", false),
+            (r"C:\ProgramData", false),
+            (r"C:\ProgramData\Microsoft", false),
+            (r"C:\Users", false),
+            (r"D:\Profiles\tester", false),
+            (r"D:\Profiles\tester\AppData", false),
+            (r"D:\Profiles\tester\AppData\Local", false),
+            (r"D:\Scratch", false),
+            (r"C:\Windows", false),
+            (r"C:\ProgramData\Microsoft\Windows\AcmeTool", false),
+            (r"C:\ProgramData\Microsoft\Windows Defender\AcmeTool", false),
+            (
+                r"C:\ProgramData\Microsoft\Windows Defender Advanced Threat Protection\AcmeTool",
+                false,
+            ),
+        ] {
+            app.install_location = Some(dir.into());
+            let clues = AppRebootClues::from_run(&app, &[], &[], &command, &fs, &env, &env);
+            let file = format!(r"\??\{}\pending.dll", dir.trim_end_matches('\\'));
+            assert_eq!(clues.matches_path(&file, &fs), expected, "{dir}");
+        }
+    }
+
+    #[test]
+    fn runonce_requires_a_qualified_arp_key_reference() {
+        let app = entry(View::K64, "Update", InstallerKind::Unknown);
+        let fs = Fixture::new();
+        let command = QuietCommand {
+            exe: "msiexec.exe".into(),
+            args: String::new(),
+            generated: false,
+            kind: InstallerKind::Unknown,
+        };
+        let env = BTreeMap::new();
+        let clues = AppRebootClues::from_run(&app, &[], &[], &command, &fs, &env, &env);
+        assert!(!clues.matches_runonce_command("EdgeUpdate.exe /update", &env, &fs));
+        assert!(clues.matches_runonce_command(r"cleanup.exe uninstall\Update", &env, &fs));
+        assert!(clues.matches_runonce_command(&format!("cleanup.exe {}", app.key_path), &env, &fs));
+    }
+
+    /// H2: PFRO expands 8.3 short paths, promotes dedicated uninstaller folders when no roots
     /// exist, never matches ancestors, excluded OS/temp/Defender locations, or loose segments.
     #[test]
     fn h2_pfro_expands_short_paths_promotes_generic_leaf_and_blocks_false_positives() {
@@ -3312,7 +3385,7 @@ mod tests {
         // 2. False positives must all be rejected (failed on 2e7f11fc):
         //    - ancestor of tracked file (`C:\Program Files (x86)`)
         //    - %TEMP% containing the app's name
-        //    - WinSxS / ProgramData\Microsoft / Windows Defender containing the app's name
+        //    - WinSxS / Windows Defender, or an untracked ProgramData\Microsoft folder with the app's name
         //    - unrelated drive/folder sharing a segment name
         for bad_pfro in [
             r"\??\C:\Program Files (x86)",
@@ -3351,7 +3424,7 @@ mod tests {
             assert!(!r.pending_reboot, "must not match PFRO entry {bad_pfro}");
         }
 
-        // 3. Generic-leaf uninstaller (`...\AcmeTool\uninstall\uninst.exe`) with NO InstallLocation
+        // 3. Dedicated uninstaller folder (`...\AcmeTool\uninstall\uninst.exe`) with NO InstallLocation
         //    and NO roots promotes `AcmeTool` as a dir clue (failed on 2e7f11fc).
         let mut c = Case::new(secs(2), 0, None);
         c.entry = entry(View::K64, "AcmeTool", InstallerKind::Unknown);
@@ -3392,7 +3465,7 @@ mod tests {
             run_uninstall(&mut c.host, &reg, &acme_before, &acme_before, &req, &c.opts).unwrap();
         assert!(
             r.pending_reboot,
-            "generic-leaf uninstaller should promote AcmeTool parent dir clue"
+            "dedicated uninstaller folder should promote AcmeTool parent dir clue"
         );
     }
 
