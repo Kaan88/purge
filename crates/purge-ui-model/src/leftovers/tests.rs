@@ -3074,8 +3074,8 @@ fn a_group_of_only_user_data_rows_ticks_and_clears() {
     assert!(!checked(&model, 1) && !checked(&model, 2));
 }
 
-/// DECISIONS 2026-12-12: a group holding only never-preselected suggestions (new scanner,
-/// knowledge pack, score-0 Privacy traces) has an enabled group box that ticks and clears them
+/// DECISIONS 2026-12-12: a group holding only never-preselected suggestions (`NEW_SCANNER` and
+/// `KB_PACK`, with no plain unmarked row) has an enabled group box that ticks and clears them
 /// while still never preselecting them at review start.
 #[test]
 fn a_group_of_only_never_preselected_suggestions_ticks_and_clears() {
@@ -3097,21 +3097,20 @@ fn a_group_of_only_never_preselected_suggestions_ticks_and_clears() {
             row_mark::KB_PACK,
             "From a knowledge pack",
         ),
-        row(3, Band::Likely, Category::Privacy, ItemKind::File, false),
     ]);
     let mut model = scanned_default(&mut broker);
     let g = model.group_named(text::GROUP_PRIVACY).expect("privacy");
-    for n in 1..=3 {
+    for n in 1..=2 {
         assert!(!checked(&model, n), "suggestion {n} starts unticked");
     }
     assert!(model.group_can_tick(g));
     let head = model.group_header(g, 0).expect("header");
     assert!(head.tick_visible && head.tick_enabled && head.tick_tip.is_none());
-    assert_eq!(head.eligible, 3);
+    assert_eq!(head.eligible, 2);
     assert_eq!(head.checked, Some(false));
 
     assert_eq!(model.toggle_group(g), GroupTick::Ticked);
-    for n in 1..=3 {
+    for n in 1..=2 {
         assert!(checked(&model, n), "suggestion {n} ticked");
     }
     assert_eq!(
@@ -3120,12 +3119,270 @@ fn a_group_of_only_never_preselected_suggestions_ticks_and_clears() {
     );
 
     assert_eq!(model.toggle_group(g), GroupTick::Cleared);
-    for n in 1..=3 {
+    for n in 1..=2 {
         assert!(!checked(&model, n), "suggestion {n} cleared");
     }
     assert_eq!(
         model.group_header(g, 0).expect("header").checked,
         Some(false)
+    );
+}
+
+/// Round 2 #1: the group header's `checked` state is computed over the full eligible set
+/// (`group_eligible`), hidden weak matches included:
+/// - ticked visible rows beside a hidden weak match show mixed (`None`), never `Some(true)`;
+/// - a box showing `Some(true)` always clears in one click;
+/// - zero visible eligible rows beside a hidden weak match stay enabled/unchecked and reveal first.
+#[test]
+fn group_header_checked_always_clears_in_one_click_and_hidden_weak_shows_mixed() {
+    let mut broker = Broker::with_rows(vec![
+        safe(1, true),
+        row(2, Band::Weak, Category::AppFiles, ItemKind::File, false),
+        named(
+            row(
+                3,
+                Band::Safe,
+                Category::Registration,
+                ItemKind::RegistryKey,
+                true,
+            ),
+            r"HKCU\Software\OnlyKeptWithWeak",
+        ),
+        row(
+            4,
+            Band::Weak,
+            Category::Registration,
+            ItemKind::RegistryKey,
+            false,
+        ),
+    ]);
+    let options = LeftoversOptions {
+        keep: keep(&[(ItemKind::RegistryKey, r"HKCU\Software\OnlyKeptWithWeak")]),
+        ..LeftoversOptions::default()
+    };
+    let mut model = scanned(&mut broker, options, false);
+
+    // Group 1 ("Files & folders"): visible Safe row is ticked, hidden Weak row is unticked.
+    let files = model.group_named(text::GROUP_FILES).expect("files");
+    assert!(checked(&model, 1) && !checked(&model, 2));
+    let head = model.group_header(files, 1).expect("header");
+    assert!(head.tick_enabled && head.tick_tip.is_none());
+    assert_eq!(head.eligible, 2);
+    assert_eq!(
+        head.checked, None,
+        "ticked visible row beside a hidden weak match must show mixed, not checked"
+    );
+    // Click 1 reveals without ticking anything; state stays mixed.
+    assert_eq!(model.toggle_group(files), GroupTick::Revealed(1));
+    assert!(model.weak_shown(files));
+    assert!(checked(&model, 1) && !checked(&model, 2));
+    assert_eq!(model.group_header(files, 0).expect("header").checked, None);
+    // Click 2 ticks all eligible rows -> checked.
+    assert_eq!(model.toggle_group(files), GroupTick::Ticked);
+    assert!(checked(&model, 1) && checked(&model, 2));
+    assert_eq!(
+        model.group_header(files, 0).expect("header").checked,
+        Some(true)
+    );
+    // Click 3: a box showing `Some(true)` ALWAYS clears in one click.
+    assert_eq!(model.toggle_group(files), GroupTick::Cleared);
+    assert!(!checked(&model, 1) && !checked(&model, 2));
+    assert_eq!(
+        model.group_header(files, 0).expect("header").checked,
+        Some(false)
+    );
+
+    // Group 2 ("Registry"): zero visible eligible rows (only Kept row 3 visible), 1 hidden weak
+    // row (4) -> enabled, unchecked, first click reveals, second ticks, third clears in one click.
+    let reg = model.group_named(text::GROUP_REGISTRY).expect("registry");
+    let head = model.group_header(reg, 1).expect("header");
+    assert!(head.tick_visible && head.tick_enabled && head.tick_tip.is_none());
+    assert_eq!(head.eligible, 1);
+    assert_eq!(head.checked, Some(false));
+    assert_eq!(model.toggle_group(reg), GroupTick::Revealed(1));
+    assert!(model.weak_shown(reg));
+    assert!(!checked(&model, 3) && !checked(&model, 4));
+    assert_eq!(
+        model.group_header(reg, 0).expect("header").checked,
+        Some(false)
+    );
+    assert_eq!(model.toggle_group(reg), GroupTick::Ticked);
+    assert!(!checked(&model, 3) && checked(&model, 4));
+    assert_eq!(
+        model.group_header(reg, 0).expect("header").checked,
+        Some(true)
+    );
+    assert_eq!(model.toggle_group(reg), GroupTick::Cleared);
+    assert!(!checked(&model, 3) && !checked(&model, 4));
+    assert_eq!(
+        model.group_header(reg, 0).expect("header").checked,
+        Some(false)
+    );
+}
+
+/// Round 2 #1: hidden weak user-data and `NEW_SCANNER`/`KB_PACK` rows reveal first with nothing
+/// ticked, then tick and clear normally.
+#[test]
+fn hidden_weak_user_data_and_suggestion_rows_reveal_first_with_nothing_ticked() {
+    use purge_rpc::methods::row_mark;
+    let mut broker = Broker::with_rows(vec![
+        row(1, Band::Likely, Category::UserData, ItemKind::File, false),
+        row(2, Band::Weak, Category::UserData, ItemKind::File, false),
+        marked(
+            row(3, Band::Likely, Category::Privacy, ItemKind::File, false),
+            row_mark::NEW_SCANNER,
+            "Not ticked: new",
+        ),
+        marked(
+            row(4, Band::Weak, Category::Privacy, ItemKind::File, false),
+            row_mark::NEW_SCANNER,
+            "Not ticked: new",
+        ),
+        marked(
+            row(5, Band::Weak, Category::Privacy, ItemKind::File, false),
+            row_mark::KB_PACK,
+            "From a knowledge pack",
+        ),
+    ]);
+    let mut model = scanned_default(&mut broker);
+
+    // User-data group: user ticks the visible user-data row; hidden weak user-data row keeps the
+    // header mixed and forces reveal first with nothing newly ticked.
+    let files = model.group_named(text::GROUP_FILES).expect("files");
+    model.set_checked(&id(1), true);
+    assert_eq!(model.group_header(files, 1).expect("header").checked, None);
+    assert_eq!(model.toggle_group(files), GroupTick::Revealed(1));
+    assert!(model.weak_shown(files));
+    assert!(checked(&model, 1) && !checked(&model, 2));
+    assert_eq!(model.group_header(files, 0).expect("header").checked, None);
+    assert_eq!(model.toggle_group(files), GroupTick::Ticked);
+    assert!(checked(&model, 1) && checked(&model, 2));
+    assert_eq!(
+        model.group_header(files, 0).expect("header").checked,
+        Some(true)
+    );
+    assert_eq!(model.toggle_group(files), GroupTick::Cleared);
+    assert!(!checked(&model, 1) && !checked(&model, 2));
+
+    // Suggestions-only group with hidden weak NEW_SCANNER and KB_PACK rows: first click reveals
+    // both weak suggestions and ticks nothing.
+    let privacy = model.group_named(text::GROUP_PRIVACY).expect("privacy");
+    let head = model.group_header(privacy, 2).expect("header");
+    assert!(head.tick_enabled && head.eligible == 3 && head.checked == Some(false));
+    assert_eq!(model.toggle_group(privacy), GroupTick::Revealed(2));
+    assert!(model.weak_shown(privacy));
+    for n in 3..=5 {
+        assert!(!checked(&model, n), "reveal must tick nothing (row {n})");
+    }
+    assert_eq!(model.toggle_group(privacy), GroupTick::Ticked);
+    for n in 3..=5 {
+        assert!(checked(&model, n), "second click ticks row {n}");
+    }
+    assert_eq!(
+        model.group_header(privacy, 0).expect("header").checked,
+        Some(true)
+    );
+    assert_eq!(model.toggle_group(privacy), GroupTick::Cleared);
+    for n in 3..=5 {
+        assert!(!checked(&model, n), "third click clears row {n}");
+    }
+}
+
+/// Round 2 #3: a rescan that turns previously group-ticked user-data or suggestion rows
+/// ineligible (Protected / Report-only) unticks them and updates the group's eligible set while
+/// preserving ticks on rows that remain selectable.
+#[test]
+fn rescan_unticks_group_ticked_user_data_and_suggestion_rows_that_become_ineligible() {
+    use purge_rpc::methods::row_mark;
+    let mut broker = Broker::with_rows(vec![
+        row(1, Band::Likely, Category::UserData, ItemKind::File, false),
+        marked(safe(2, false), row_mark::NEW_SCANNER, "Not ticked: new"),
+        marked(safe(3, false), row_mark::KB_PACK, "From a knowledge pack"),
+    ]);
+    let mut model = scanned_default(&mut broker);
+    let files = model.group_named(text::GROUP_FILES).expect("files");
+    assert_eq!(model.toggle_group(files), GroupTick::Ticked);
+    for n in 1..=3 {
+        assert!(checked(&model, n));
+    }
+
+    // Rescan: user-data row 1 becomes Protected (Blocked), new-scanner row 2 becomes Report-only,
+    // kb-pack row 3 stays selectable.
+    broker.rows = vec![
+        row(1, Band::Blocked, Category::UserData, ItemKind::File, false),
+        marked(
+            marked(safe(2, false), row_mark::NEW_SCANNER, "Not ticked: new"),
+            row_mark::REPORT_ONLY,
+            "Shown only",
+        ),
+        marked(safe(3, false), row_mark::KB_PACK, "From a knowledge pack"),
+    ];
+    let calls = model.rescan();
+    broker.run(&mut model, calls);
+
+    assert!(!checked(&model, 1), "now-Protected user-data row unticked");
+    assert!(
+        !checked(&model, 2),
+        "now-Report-only suggestion row unticked"
+    );
+    assert!(checked(&model, 3), "still-eligible suggestion keeps tick");
+    let files = model.group_named(text::GROUP_FILES).expect("files");
+    assert_eq!(model.group_eligible(files).len(), 1);
+    assert_eq!(
+        model.group_header(files, 0).expect("header").checked,
+        Some(true)
+    );
+    assert_eq!(model.toggle_group(files), GroupTick::Cleared);
+    assert!(!checked(&model, 3));
+
+    let prot = model.group_named(text::GROUP_PROTECTED).expect("protected");
+    let rep = model
+        .group_named(text::GROUP_REPORT_ONLY)
+        .expect("report only");
+    assert_eq!(model.toggle_group(prot), GroupTick::Nothing);
+    assert_eq!(model.toggle_group(rep), GroupTick::Nothing);
+    assert!(!checked(&model, 1) && !checked(&model, 2));
+}
+
+/// Round 2 #3: when an assistant warning unticks a user-data row, ticking the group box re-ticks
+/// it and removes it from `assist_unticked` so "Tick again" / the assistant-unticked reason no
+/// longer apply.
+#[test]
+fn group_box_reticks_assistant_unticked_user_data_row_and_clears_assist_unticked() {
+    let mut broker = Broker::with_rows(vec![
+        safe(1, false),
+        row(2, Band::Likely, Category::UserData, ItemKind::File, false),
+    ]);
+    let mut model = scanned_default(&mut broker);
+    let files = model.group_named(text::GROUP_FILES).expect("files");
+    assert_eq!(model.toggle_group(files), GroupTick::Ticked);
+    assert!(checked(&model, 1) && checked(&model, 2));
+
+    assert!(model.assist_untick(&id(2)));
+    assert!(!checked(&model, 2));
+    assert!(model.assist_can_retick(&id(2)));
+    assert_eq!(
+        model
+            .unticked_reasons(model.item(&id(2)).expect("user data"))
+            .first()
+            .copied(),
+        Some(text::ASSISTANT_UNTICKED)
+    );
+    assert_eq!(model.group_header(files, 0).expect("header").checked, None);
+
+    // Re-ticking via the group box ticks row 2 and drops it directly from `assist_unticked`.
+    assert_eq!(model.toggle_group(files), GroupTick::Ticked);
+    assert!(checked(&model, 2));
+    assert!(
+        !model.assist_unticked.contains(&id(2)),
+        "toggle_group must remove the re-ticked user-data row from assist_unticked"
+    );
+    assert!(!model.assist_can_retick(&id(2)));
+    assert!(!model.assist_undo_untick(&id(2)));
+    assert!(
+        !model
+            .unticked_reasons(model.item(&id(2)).expect("user data"))
+            .contains(&text::ASSISTANT_UNTICKED)
     );
 }
 

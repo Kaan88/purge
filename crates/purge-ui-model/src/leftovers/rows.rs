@@ -29,15 +29,17 @@ pub struct GroupHeader {
     pub name: String,
     /// The rows the list shows under it, and how many it hides ("4" never heads 3 rows).
     pub count_text: String,
-    /// The box: ticked, unticked, or `None` for some ticked.
+    /// The box: ticked (`Some(true)` only when every eligible row is visible and ticked),
+    /// unticked (`Some(false)`), or `None` when some eligible rows are ticked.
     pub checked: Option<bool>,
     /// The share of its items that are ticked, 0 to 1 (the WinUI bar is 120 px at 1).
     pub bar_fraction: f64,
     /// The cell meter (mockup rev 4 `.gbar`): the group's share of the whole scan's measured
     /// bytes, 0 to 1.
     pub size_fraction: f64,
-    /// The rows its box would tick (eligible: not Protected, refused, kept, report-only, another
-    /// user's or Tidy-up), hidden weak matches included.
+    /// The rows its box ticks (every selectable non-Tidy-up row — including user-data rows,
+    /// never-preselected suggestions and hidden weak matches; excluding Protected, refused, kept,
+    /// report-only, other-user and Tidy-up rows).
     pub eligible: usize,
     /// "n of m selected".
     pub bar_tip: String,
@@ -356,18 +358,17 @@ impl LeftoversModel {
         let checked_count = members.iter().filter(|i| i.checked).count();
         let eligible = self.group_eligible(group);
         let can_tick = !eligible.is_empty();
-        // The box's state counts the eligible rows the list shows: a hidden weak match neither
-        // empties nor fills it (its first click shows them, `toggle_group`).
-        let visible_eligible: Vec<&LeftoverItem> = eligible
-            .iter()
-            .map(|&i| &self.items[i])
-            .filter(|i| self.weak_shown(group) || !i.is_weak())
-            .collect();
-        let checked = if !can_tick || visible_eligible.is_empty() {
+        // The box's state is computed over the full eligible set (`group_eligible`), hidden weak
+        // matches included, so a box that shows checked (`Some(true)`) always clears on the next
+        // click (never reveals instead). With visible eligible rows ticked beside a hidden weak
+        // match, the box shows mixed (`None`) and the first click reveals the hidden weak match.
+        let shown = self.weak_shown(group);
+        let has_hidden_weak = !shown && eligible.iter().any(|&i| self.items[i].is_weak());
+        let checked = if !can_tick {
             Some(false)
-        } else if visible_eligible.iter().all(|i| i.checked) {
+        } else if !has_hidden_weak && eligible.iter().all(|&i| self.items[i].checked) {
             Some(true)
-        } else if visible_eligible.iter().any(|i| i.checked) {
+        } else if eligible.iter().any(|&i| self.items[i].checked) {
             None
         } else {
             Some(false)

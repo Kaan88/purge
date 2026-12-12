@@ -904,7 +904,8 @@ impl LeftoversModel {
 
     // ---- Ticks --------------------------------------------------------------------------------
 
-    /// Ticks or unticks one row; Likely and user-data rows need their own tick (design 9.4).
+    /// Ticks or unticks one selectable row (Protected, refused, kept, report-only and other-user
+    /// rows ignore it).
     pub fn set_checked(&mut self, id: &CandidateRef, value: bool) {
         if let Some(item) = self.items.iter_mut().find(|i| &i.candidate_id == id)
             && item.selectable()

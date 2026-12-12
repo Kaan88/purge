@@ -1552,7 +1552,8 @@ enum ListRow {
 
 /// Hover and press state for a Leftovers row or group header paired with its checkbox, so the
 /// row fill stays steady while the pointer moves over the checkbox (same pattern as
-/// `screens::programs` removed rows).
+/// `screens::programs` removed rows). The pressed fill shows only while the pointer remains over
+/// the exact control that was pressed (a release on the other half activates neither).
 fn row_fill_state(
     hover: Option<Id>,
     pressed: Option<Id>,
@@ -1560,7 +1561,7 @@ fn row_fill_state(
     tick: Option<Id>,
 ) -> (bool, bool) {
     let hot = hover == Some(row) || tick.is_some_and(|t| hover == Some(t));
-    let down = pressed == Some(row) || tick.is_some_and(|t| pressed == Some(t));
+    let down = hot && pressed == hover;
     (hot, down)
 }
 
@@ -2356,6 +2357,7 @@ mod tests {
     fn row_fill_stays_hot_and_pressed_over_item_tick() {
         let row = Id("Item", 3);
         let tick = Id("ItemTick", 3);
+        let other = Id("ItemTick", 4);
         assert_eq!(
             row_fill_state(Some(row), None, row, Some(tick)),
             (true, false)
@@ -2372,10 +2374,25 @@ mod tests {
             row_fill_state(Some(row), Some(row), row, Some(tick)),
             (true, true)
         );
+        // Dragging between row and tick keeps hover fill without showing a misleading pressed
+        // fill (releasing over the other control activates neither).
         assert_eq!(
-            row_fill_state(Some(Id("ItemTick", 4)), None, row, Some(tick)),
+            row_fill_state(Some(tick), Some(row), row, Some(tick)),
+            (true, false)
+        );
+        assert_eq!(
+            row_fill_state(Some(row), Some(tick), row, Some(tick)),
+            (true, false)
+        );
+        assert_eq!(
+            row_fill_state(Some(other), Some(row), row, Some(tick)),
             (false, false)
         );
+        assert_eq!(
+            row_fill_state(Some(other), Some(other), row, Some(tick)),
+            (false, false)
+        );
+        assert_eq!(row_fill_state(None, None, row, Some(tick)), (false, false));
     }
 
     #[test]
@@ -2394,13 +2411,26 @@ mod tests {
             row_fill_state(Some(tick), Some(tick), group, Some(tick)),
             (true, true)
         );
+        assert_eq!(
+            row_fill_state(Some(group), Some(group), group, Some(tick)),
+            (true, true)
+        );
+        // Cross-press between header and its checkbox stays hot without pressed fill.
+        assert_eq!(
+            row_fill_state(Some(tick), Some(group), group, Some(tick)),
+            (true, false)
+        );
+        assert_eq!(
+            row_fill_state(Some(group), Some(tick), group, Some(tick)),
+            (true, false)
+        );
         // Tidy-up group has no checkbox.
         assert_eq!(
             row_fill_state(Some(group), None, group, None),
             (true, false)
         );
         assert_eq!(
-            row_fill_state(Some(tick), None, group, None),
+            row_fill_state(Some(tick), Some(tick), group, None),
             (false, false)
         );
     }
