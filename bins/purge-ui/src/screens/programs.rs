@@ -34,7 +34,7 @@ use purge_ui_model::programs::page::ExpectState;
 use purge_ui_model::programs::{ChipTone, LeftoverChip};
 
 use crate::model::{Model, Program, SortKey, Tab};
-use crate::ui::{BUTTON_H, Id, Key, Role, Style, Ui, bad_ink, id, ok_ink, tile_colour, within};
+use crate::ui::{BUTTON_H, Id, Key, Role, Style, Ui, bad_ink, id, ok_ink, tile_colour};
 use crate::view::{View, program_table};
 
 pub const TAB_IDS: [&str; 4] = ["TabApps", "TabComponents", "TabUnnamed", "TabRecent"];
@@ -69,8 +69,10 @@ const GUTTER: f32 = 12.0;
 pub const ROW_H: f32 = 44.0;
 /// A group label (`.glabel`).
 const LABEL_H: f32 = 26.0;
+/// The "Needs attention" header row when bulk actions sit beside the caption.
+const ATTN_HEAD_H: f32 = 34.0;
 /// A "Needs attention" row and the 2 under it (`.arow`).
-const ATTN_H: f32 = 46.0;
+pub const ATTN_H: f32 = 46.0;
 /// The "Show all" row under the group.
 const MORE_H: f32 = 30.0;
 
@@ -225,6 +227,21 @@ fn page_tips(ui: &mut Ui, m: &Model, v: &mut View, fit: Fit, mut tips: Vec<super
                 on_focus: true,
             }),
     );
+    if let Some(c) = ui
+        .ctls
+        .iter()
+        .rev()
+        .find(|c| c.id == id("RemovedDismissSelected") && c.disabled)
+        && c.rect.w > 0.0
+        && c.rect.h > 0.0
+    {
+        tips.push(super::Tip {
+            id: c.id,
+            at: c.rect,
+            text: purge_ui_model::programs::strings::removed::DISMISS_SELECTED_HINT.to_string(),
+            on_focus: false,
+        });
+    }
     super::choose_tip(ui, v, &tips);
 }
 
@@ -691,9 +708,12 @@ fn program_list(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, fit: Fit) {
         (r.bottom() - header.bottom() - 7.0).max(0.0),
     );
     let attn = attention(m);
-    // The lead: the group (its label, rows and Show all) and the list's label.
+    let x = inner.x;
+    let w = inner.w - GUTTER;
+    // The lead: the group (its label, bulk actions, rows and Show all) and the list's label.
     let attn_h = attn.as_ref().map_or(0.0, |a| {
-        LABEL_H + ATTN_H * a.rows.len() as f32 + if a.more.is_some() { MORE_H } else { 0.0 }
+        let (head_h, _) = attention_header_layout(ui, a, w);
+        head_h + ATTN_H * a.rows.len() as f32 + if a.more.is_some() { MORE_H } else { 0.0 }
     });
     let lead = attn_h + LABEL_H;
     let count = pr.rows.len();
@@ -720,19 +740,24 @@ fn program_list(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, fit: Fit) {
     ui.reg(LIST, view, Role::List, "Programs", true);
 
     let old = ui.clip(view);
-    // The lead's controls (Needs attention's buttons, Show all) are declared whole and brought
-    // into view when the keyboard is on one cut off, then clipped; the rows take the list's clip.
+    // The lead's controls (Needs attention's rows, bulk actions, Show all) are declared whole and
+    // brought into view when the keyboard or UIA reveals one cut off, then clipped; the rows take
+    // the list's clip.
     let lead_first = ui.ctls.len();
-    let x = inner.x;
-    let w = inner.w - GUTTER;
     let mut y = view.y - off;
     if let Some(a) = &attn {
         y = attention_group(ui, a, x, y, w);
     }
     super::reveal_ringed(ui, lead_first, view, off, &mut v.list.scroll, content);
-    for c in &mut ui.ctls[lead_first..] {
-        c.rect = within(c.rect, view);
-    }
+    ui.scroll_targets(
+        lead_first,
+        crate::ui::ScrollTarget {
+            pane: Pane::Programs,
+            view,
+            offset: off,
+            content,
+        },
+    );
     let saved = ui.hit_clip.replace(view);
     // The list's label: "All apps · 27".
     let label = inventory_label(m);
@@ -895,28 +920,154 @@ fn list_header(ui: &mut Ui, m: &Model, v: &View, header: Rect) {
     }
 }
 
+/// Height of the "Needs attention" header and whether its bulk actions wrap onto a second line.
+fn attention_header_layout(ui: &mut Ui, a: &AttentionView, w: f32) -> (f32, bool) {
+    let Some(bulk) = &a.removed_bulk else {
+        return (LABEL_H, false);
+    };
+    use purge_ui_model::programs::strings::removed as rs;
+    let cap_w = 8.0 + 19.0 + ui.p.measure(Face::Semibold, 11.0, &a.label.to_uppercase());
+    let sw = ui.small_button_w(rs::SELECT_ALL, None);
+    let cw = ui.small_button_w(rs::CLEAR_SELECTION, None);
+    let dw = ui.small_button_w(&bulk.dismiss_label, Some(glyph::CLOSE));
+    let btns_w = sw + 4.0 + cw + 4.0 + dw + 6.0;
+    if cap_w + 12.0 + btns_w <= w {
+        (ATTN_HEAD_H, false)
+    } else {
+        (LABEL_H + 30.0, true)
+    }
+}
+
 /// The "Needs attention" group; returns the y under it.
 fn attention_group(ui: &mut Ui, a: &AttentionView, x: f32, y: f32, w: f32) -> f32 {
+    use purge_ui_model::programs::strings::removed as rs;
     let pal = ui.pal;
     let warn = if ui.hc { pal.text } else { pal.warn };
+    let (head_h, wrapped) = attention_header_layout(ui, a, w);
+    let cap_cy = if a.removed_bulk.is_some() && !wrapped {
+        y + head_h / 2.0
+    } else {
+        y + 6.0 + 10.0
+    };
     caption(
         ui,
         id("AttnLabel"),
         x + 8.0,
-        y + 6.0 + 10.0,
+        cap_cy,
         &a.label,
         warn,
         Some(glyph::WARN),
     );
-    let mut y = y + LABEL_H;
+    if let Some(bulk) = &a.removed_bulk {
+        let by = if wrapped { y + LABEL_H + 2.0 } else { y + 4.0 };
+        let dw = ui.small_button_w(&bulk.dismiss_label, Some(glyph::CLOSE));
+        let cw = ui.small_button_w(rs::CLEAR_SELECTION, None);
+        let sw = ui.small_button_w(rs::SELECT_ALL, None);
+        let dx = x + w - 6.0 - dw;
+        let cx = dx - 4.0 - cw;
+        let sx = cx - 4.0 - sw;
+        ui.button(
+            id("RemovedSelectAll"),
+            Rect::new(sx, by, sw, 26.0),
+            rs::SELECT_ALL,
+            Style::Subtle,
+            None,
+            bulk.dismissable_count > 0 && !bulk.all_selected,
+        );
+        ui.button(
+            id("RemovedClear"),
+            Rect::new(cx, by, cw, 26.0),
+            rs::CLEAR_SELECTION,
+            Style::Subtle,
+            None,
+            bulk.selected_count > 0,
+        );
+        ui.button(
+            id("RemovedDismissSelected"),
+            Rect::new(dx, by, dw, 26.0),
+            &bulk.dismiss_label,
+            Style::Standard,
+            Some(glyph::CLOSE),
+            bulk.can_dismiss,
+        );
+        if !bulk.can_dismiss {
+            ui.describe(rs::DISMISS_SELECTED_HINT);
+        }
+    }
+    let mut y = y + head_h;
     let mut removed_k = 0u32;
     let mut kept_k = 0u32;
     for row in &a.rows {
         let r = Rect::new(x, y, w, ATTN_H - 2.0);
-        if ui.hc {
-            ui.p.frame(r, 5.0, pal.page, pal.text);
+        let (row_id, tick_id, check_id, dismiss_id, key) = match &row.key {
+            AttentionKey::Removed(p) => {
+                removed_k += 1;
+                (
+                    Some(Id("RemovedRow", removed_k)),
+                    Some(Id("RemovedTick", removed_k)),
+                    Id("RemovedCheck", removed_k - 1),
+                    Id("RemovedDismiss", removed_k - 1),
+                    Key::Program(p.clone()),
+                )
+            }
+            AttentionKey::Retention(name) => {
+                let k = kept_k;
+                kept_k += 1;
+                (
+                    None,
+                    None,
+                    Id("RetentionReview", k),
+                    Id("RetentionDismiss", k),
+                    Key::Bar(name.clone()),
+                )
+            }
+        };
+        if let Some(rid) = row_id {
+            ui.reg(
+                rid,
+                r,
+                Role::Item(row.selected),
+                &format!("{}, {}", row.name, row.line),
+                true,
+            );
+            ui.key(rid, key.clone());
+            if !row.can_dismiss {
+                ui.describe(overview::text::DISMISS_WAITS);
+            }
+        }
+        if row.selected {
+            if ui.hc {
+                ui.p.frame(r, 5.0, pal.page, pal.accent);
+            } else {
+                ui.p.rbox(r, 5.0, rowsel(ui));
+            }
+            ui.p.rbox(Rect::new(r.x, r.y + 10.0, 3.0, r.h - 20.0), 2.0, pal.accent);
         } else {
-            ui.p.rbox(r, 5.0, attn_fill(ui));
+            if ui.hc {
+                ui.p.frame(r, 5.0, pal.page, pal.text);
+            } else {
+                ui.p.rbox(r, 5.0, attn_fill(ui));
+            }
+            if row_id.is_some_and(|rid| ui.hot(rid)) || tick_id.is_some_and(|tid| ui.hot(tid)) {
+                ui.p.rbox_a(r, 5.0, pal.text, 0.05);
+            }
+        }
+        if let Some(rid) = row_id {
+            ui.ring(rid, r.inset(1.0), 5.0);
+        }
+        if let Some(tid) = tick_id {
+            ui.tick(
+                tid,
+                x + (38.0 - TICK) / 2.0,
+                r.cy(),
+                Some(row.selected),
+                row.can_dismiss,
+                &rs::select_row(&row.name),
+            );
+            ui.key(tid, key.clone());
+            if !row.can_dismiss {
+                ui.describe(overview::text::DISMISS_WAITS);
+            }
         }
         // The gone tile: hover fill, muted letter.
         let t = Rect::new(x + 38.0 + 4.0, r.cy() - 14.0, 28.0, 28.0);
@@ -926,24 +1077,6 @@ fn attention_group(ui: &mut Ui, a: &AttentionView, x: f32, y: f32, w: f32) -> f3
             .ink(pal.muted)
             .high_contrast(ui.hc);
         draw_avatar_with(ui.p, &pal, t, Avatar::Initials(&row.initial), look);
-        let (check_id, dismiss_id, key) = match &row.key {
-            AttentionKey::Removed(p) => {
-                removed_k += 1;
-                (
-                    Id("RemovedCheck", removed_k - 1),
-                    Id("RemovedDismiss", removed_k - 1),
-                    Key::Program(p.clone()),
-                )
-            }
-            AttentionKey::Retention(name) => {
-                kept_k += 1;
-                (
-                    Id("RetentionReview", kept_k - 1),
-                    Id("RetentionDismiss", kept_k - 1),
-                    Key::Bar(name.clone()),
-                )
-            }
-        };
         // The actions at the right: a small button with its glyph, then Dismiss.
         let dw = 26.0;
         let dx = r.right() - 6.0 - dw;
@@ -954,12 +1087,17 @@ fn attention_group(ui: &mut Ui, a: &AttentionView, x: f32, y: f32, w: f32) -> f3
         let bx = dx - 4.0 - bw;
         let nx = x + 38.0 + 36.0 + 10.0;
         let nw = (bx - 8.0 - nx).max(40.0);
-        let name = ui.p.elide(Face::Ui, 13.5, &row.name, nw);
+        let name_face = if row.selected {
+            Face::Semibold
+        } else {
+            Face::Ui
+        };
+        let name = ui.p.elide(name_face, 13.5, &row.name, nw);
         let nid = match &row.key {
             AttentionKey::Removed(_) => Id("RemovedName", removed_k - 1),
             AttentionKey::Retention(_) => Id("RetentionName", kept_k - 1),
         };
-        ui.text(nid, Face::Ui, 13.5, nx, r.cy() - 8.0, &name, pal.text, nw);
+        ui.text(nid, name_face, 13.5, nx, r.cy() - 8.0, &name, pal.text, nw);
         ui.say_whole(&row.name);
         let line = ui.p.elide(Face::Ui, 11.5, &row.line, nw);
         let lid = match &row.key {
@@ -983,6 +1121,11 @@ fn attention_group(ui: &mut Ui, a: &AttentionView, x: f32, y: f32, w: f32) -> f3
                 b.enabled,
             );
             ui.key(check_id, key.clone());
+            if !b.enabled
+                && let Some(hint) = b.hint
+            {
+                ui.describe(hint);
+            }
         }
         let dr = Rect::new(dx, r.cy() - 13.0, dw, 26.0);
         if row.can_dismiss {

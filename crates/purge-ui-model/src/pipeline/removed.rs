@@ -83,6 +83,11 @@ impl RemovedGroup {
         &self.programs[..self.programs.len().min(n)]
     }
 
+    /// Every program still in the group, in order.
+    pub fn all(&self) -> &[ProgramRef] {
+        &self.programs
+    }
+
     /// Whether `program_id` is still in the group.
     pub fn contains(&self, program_id: &ProgramId) -> bool {
         self.programs.iter().any(|p| p.program_id == *program_id)
@@ -107,6 +112,21 @@ impl RemovedGroup {
             }
             None => false,
         }
+    }
+
+    /// Takes every id in `program_ids` out of the group, returning the removed ids in group
+    /// order so the caller sends one `inventory.forget` batch write for them.
+    pub fn acknowledge_many(&mut self, program_ids: &HashSet<ProgramId>) -> Vec<ProgramId> {
+        let mut removed = Vec::new();
+        self.programs.retain(|p| {
+            if program_ids.contains(&p.program_id) {
+                removed.push(p.program_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        removed
     }
 }
 

@@ -296,4 +296,27 @@ pub mod removed {
     pub const WAITS_UNINSTALL: &str = "Waits until the running uninstall has finished";
     /// Why it waits: the Leftovers page.
     pub const WAITS_LEFTOVERS: &str = "Waits until the Leftovers page has finished its change";
+
+    /// Select every removed program in the group.
+    pub const SELECT_ALL: &str = "Select all";
+    /// Clear the selection of removed programs.
+    pub const CLEAR_SELECTION: &str = "Clear";
+
+    /// Bulk dismiss button label: "Dismiss selected" when none, "Dismiss selected (N)" when N > 0.
+    pub fn dismiss_selected(n: usize) -> String {
+        if n == 0 {
+            "Dismiss selected".into()
+        } else {
+            format!("Dismiss selected ({n})")
+        }
+    }
+
+    /// Why "Dismiss selected" is disabled when nothing is selected.
+    pub const DISMISS_SELECTED_HINT: &str =
+        "Select removed programs to dismiss them from this list.";
+
+    /// Accessible name for one removed row's selection box.
+    pub fn select_row(name: &str) -> String {
+        format!("Select {name}")
+    }
 }

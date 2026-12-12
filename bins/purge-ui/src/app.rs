@@ -99,13 +99,14 @@ pub struct Options {
 
 /// The short lists of `Role::Item`s the accessibility tree gathers under a list box: the
 /// items' id name, and the list's name.
-const ITEM_LISTS: [(&str, &str); 4] = [
+const ITEM_LISTS: [(&str, &str); 5] = [
     ("SettingsSection", "Settings sections"),
     // Programs step 3: the Footprint's tiles (a list item each, TK-11), a list to inspect, and
     // the programs a dropped folder belongs to.
     ("Tile", "Disk footprint"),
     ("ListItem", "Programs"),
     ("SheetChoice", "Programs that use this folder"),
+    ("RemovedRow", "Removed outside Purge"),
 ];
 
 /// One row of tabs while the accessibility tree is built: its tabs so far and the rectangle
@@ -1681,6 +1682,7 @@ impl PurgeApp {
                     _ => None,
                 };
                 let pr = &mut self.model.programs;
+                pr.commit_removed_sel();
                 let rows = pr.view.removed.as_ref().map(|g| g.rows.as_slice());
                 let row = rows
                     .and_then(|rows| rows.iter().find(|r| Some(&r.program_id) == shown.as_ref()));
@@ -2512,9 +2514,27 @@ impl PurgeApp {
                         self.view.search.clear();
                         self.model.programs.set_query("");
                     }
+                } else if self.model.page == Page::Programs
+                    && self.focus.focused().is_some_and(|f| {
+                        matches!(
+                            f.0,
+                            "RemovedRow"
+                                | "RemovedTick"
+                                | "RemovedSelectAll"
+                                | "RemovedClear"
+                                | "RemovedDismissSelected"
+                        )
+                    })
+                    && !self.model.programs.page.removed_selected().is_empty()
+                {
+                    self.model.programs.clear_removed_selection();
                 } else if self.model.page == Page::Programs && !self.model.programs.sel().is_empty()
                 {
                     self.model.programs.sel_mut().clear();
+                } else if self.model.page == Page::Programs
+                    && !self.model.programs.page.removed_selected().is_empty()
+                {
+                    self.model.programs.clear_removed_selection();
                 } else if matches!(self.model.page, Page::History | Page::Quarantine)
                     && self
                         .ctl(id("DeleteNowFlyout"))
@@ -2689,6 +2709,9 @@ impl PurgeApp {
                 if press {
                     self.activate(cx, c.id);
                 }
+            }
+            Role::Item(_) if c.id.0 == "RemovedRow" => {
+                self.removed_row_key(cx, c.id, &name, mods);
             }
             Role::Item(_) => {
                 // A short list: the arrows move to the item before or after and select it.
@@ -3279,6 +3302,7 @@ impl PurgeApp {
             return;
         }
         self.model.programs.commit_sel();
+        self.model.programs.commit_removed_sel();
         if self.scripted {
             self.model.programs.out.retain(|req| {
                 if let purge_ui_model::programs::ProgramsRequest::OpenWeb { url } = req {
@@ -3852,6 +3876,9 @@ impl PurgeApp {
             n.set_bounds(a11y::bounds(l.rect));
             n.set_size_of_set(l.tabs.len());
             n.set_children(l.tabs);
+            if l.author == "RemovedRow" {
+                n.set_multiselectable();
+            }
             if overlay {
                 n.set_hidden();
             }

@@ -449,6 +449,8 @@ pub struct RemovedRowView {
     pub check_hint: Option<&'static str>,
     /// Whether the row can be dismissed.
     pub can_dismiss: bool,
+    /// Whether this row is selected for bulk dismissal.
+    pub selected: bool,
 }
 
 /// The "removed outside Purge" group.
@@ -460,6 +462,16 @@ pub struct RemovedGroupView {
     pub rows: Vec<RemovedRowView>,
     /// How many programs the group has, shown or not ("Needs attention" counts them all).
     pub total: usize,
+    /// How many removed programs are selected (across the whole group).
+    pub selected_count: usize,
+    /// How many removed programs can currently be selected and dismissed.
+    pub dismissable_count: usize,
+    /// Whether every dismissable removed program is selected.
+    pub all_selected: bool,
+    /// The bulk dismiss button's label: "Dismiss selected" or "Dismiss selected (N)".
+    pub dismiss_selected_label: String,
+    /// Whether "Dismiss selected" can be pressed (`selected_count > 0`).
+    pub can_dismiss_selected: bool,
 }
 
 /// Everything the Programs page shows (the rows themselves: [`ProgramsModel::row`]).
@@ -577,6 +589,8 @@ pub struct ProgramsModel {
     uninstaller_states: HashMap<ProgramId, UninstallerState>,
     // "Show all" under "Needs attention": every removed row, not the first five.
     removed_all: bool,
+    // Selected rows in the "removed outside Purge" group (multi-select toggle for bulk dismiss).
+    removed_selected: HashSet<ProgramId>,
     notice: Option<ProgramsNotice>,
     out: Vec<ProgramsRequest>,
 }
@@ -637,6 +651,7 @@ impl ProgramsModel {
             uninstalled_here: HashSet::new(),
             uninstaller_states: HashMap::new(),
             removed_all: false,
+            removed_selected: HashSet::new(),
             notice: None,
             out: vec![],
         }
@@ -687,6 +702,11 @@ impl ProgramsModel {
     /// The removed-program check.
     pub fn removed_check(&self) -> &RemovedLeftovers {
         &self.removed
+    }
+
+    /// The selected programs in the "removed outside Purge" group.
+    pub fn removed_selected(&self) -> &HashSet<ProgramId> {
+        &self.removed_selected
     }
 
     // ---- inputs from the window -------------------------------------------------------------------
@@ -935,10 +955,13 @@ impl ProgramsModel {
         let name = self
             .group
             .as_ref()
-            .and_then(|g| g.shown().iter().find(|p| p.program_id == *program_id))
+            .and_then(|g| g.all().iter().find(|p| p.program_id == *program_id))
             .map(|p| p.name.clone())
             .unwrap_or_default();
         let requests = self.removed.check(program_id, &name);
+        if self.removed.active_program() == Some(program_id) {
+            self.removed_selected.remove(program_id);
+        }
         self.forward(requests);
         self.render_removed();
         self.take()
@@ -949,6 +972,70 @@ impl ProgramsModel {
         if self.removed.can_dismiss(program_id) {
             self.acknowledge_removed(program_id);
         }
+        self.take()
+    }
+
+    /// Toggles selection of one row in the "removed outside Purge" group (multi-select toggle;
+    /// rows whose leftovers check is running cannot be selected).
+    pub fn toggle_removed(&mut self, program_id: &ProgramId) {
+        if self.removed_selected.remove(program_id) {
+            return;
+        }
+        if self.group.as_ref().is_some_and(|g| g.contains(program_id))
+            && self.removed.can_dismiss(program_id)
+        {
+            self.removed_selected.insert(program_id.clone());
+        }
+    }
+
+    /// Updates the removed-group selection from a batch diff (used by the UI's `Selection` bridge).
+    pub fn on_removed_selection_changed(&mut self, added: &[ProgramId], removed: &[ProgramId]) {
+        for id in removed {
+            self.removed_selected.remove(id);
+        }
+        if let Some(group) = &self.group {
+            for id in added {
+                if group.contains(id) && self.removed.can_dismiss(id) {
+                    self.removed_selected.insert(id.clone());
+                }
+            }
+        }
+    }
+
+    /// Selects every dismissable row in the "removed outside Purge" group (shown or behind
+    /// "Show all").
+    pub fn select_all_removed(&mut self) {
+        let Some(group) = &self.group else {
+            return;
+        };
+        for p in group.all() {
+            if self.removed.can_dismiss(&p.program_id) {
+                self.removed_selected.insert(p.program_id.clone());
+            }
+        }
+    }
+
+    /// Clears the selection of the "removed outside Purge" group.
+    pub fn clear_removed_selection(&mut self) {
+        self.removed_selected.clear();
+    }
+
+    /// Dismisses every selected (and dismissable) row in the "removed outside Purge" group in one
+    /// `inventory.forget` batch write, clearing the selection and leaving all other rows untouched.
+    pub fn dismiss_selected_removed(&mut self) -> Vec<ProgramsRequest> {
+        if self.removed_selected.is_empty() {
+            return vec![];
+        }
+        let to_dismiss: HashSet<ProgramId> = self
+            .removed_selected
+            .iter()
+            .filter(|id| self.removed.can_dismiss(id))
+            .cloned()
+            .collect();
+        if to_dismiss.is_empty() {
+            return vec![];
+        }
+        self.acknowledge_many_removed(&to_dismiss);
         self.take()
     }
 
@@ -1784,6 +1871,12 @@ impl ProgramsModel {
                     state,
                     RemovedCheckState::Checking | RemovedCheckState::Scanning
                 );
+                let can_dismiss = !matches!(
+                    state,
+                    RemovedCheckState::Starting
+                        | RemovedCheckState::Checking
+                        | RemovedCheckState::Scanning
+                );
                 RemovedRowView {
                     program_id: p.program_id.clone(),
                     name: p.name.clone(),
@@ -1808,19 +1901,34 @@ impl ProgramsModel {
                     } else {
                         wait_hint.unwrap_or(s::CHECK_HINT)
                     }),
-                    can_dismiss: !matches!(
-                        state,
-                        RemovedCheckState::Starting
-                            | RemovedCheckState::Checking
-                            | RemovedCheckState::Scanning
-                    ),
+                    can_dismiss,
+                    selected: can_dismiss && self.removed_selected.contains(&p.program_id),
                 }
             })
             .collect();
+        let dismissable_count = group
+            .all()
+            .iter()
+            .filter(|p| self.removed.can_dismiss(&p.program_id))
+            .count();
+        let selected_count = group
+            .all()
+            .iter()
+            .filter(|p| {
+                self.removed_selected.contains(&p.program_id)
+                    && self.removed.can_dismiss(&p.program_id)
+            })
+            .count();
+        let all_selected = dismissable_count > 0 && selected_count == dismissable_count;
         Some(RemovedGroupView {
             header: group.header(self.engine.live),
             rows,
             total: group.count(),
+            selected_count,
+            dismissable_count,
+            all_selected,
+            dismiss_selected_label: s::dismiss_selected(selected_count),
+            can_dismiss_selected: selected_count > 0,
         })
     }
 
@@ -2116,23 +2224,45 @@ impl ProgramsModel {
             return;
         };
         if group.acknowledge(program_id) {
+            self.removed_selected.remove(program_id);
             self.out.push(ProgramsRequest::Forget {
                 program_ids: vec![program_id.clone()],
             });
-            // Rows that move up are probed when they are first shown.
-            let limit = if self.removed_all {
-                usize::MAX
-            } else {
-                RemovedGroup::MAX_SHOWN
-            };
-            let shown: Vec<ProgramId> = group
-                .first(limit)
-                .iter()
-                .map(|p| p.program_id.clone())
-                .collect();
-            self.removed.classify(shown.iter());
-            self.render_removed();
+            self.after_acknowledge_removed();
         }
+    }
+
+    /// Bulk-dismisses `program_ids` from the removed group in one `inventory.forget` batch write.
+    fn acknowledge_many_removed(&mut self, program_ids: &HashSet<ProgramId>) {
+        let Some(group) = &mut self.group else {
+            return;
+        };
+        let dismissed = group.acknowledge_many(program_ids);
+        if dismissed.is_empty() {
+            return;
+        }
+        for id in &dismissed {
+            self.removed_selected.remove(id);
+        }
+        self.out.push(ProgramsRequest::Forget {
+            program_ids: dismissed,
+        });
+        self.after_acknowledge_removed();
+    }
+
+    fn after_acknowledge_removed(&mut self) {
+        let Some(group) = &self.group else {
+            return;
+        };
+        // Rows that move up are probed when they are first shown.
+        let limit = self.removed_limit();
+        let shown: Vec<ProgramId> = group
+            .first(limit)
+            .iter()
+            .map(|p| p.program_id.clone())
+            .collect();
+        self.removed.classify(shown.iter());
+        self.render_removed();
     }
 
     fn after_check(&mut self, requests: Vec<RemovedRequest>) -> Vec<ProgramsRequest> {

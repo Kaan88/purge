@@ -55,8 +55,8 @@ pub use intake::DIALOG_ROW_H;
 pub use pipeline::IDLE_TEXT;
 pub use programs::TAB_IDS as TAB_NAMES;
 pub use programs::{
-    DMORE, FILTER, FORCE_PATH, LIST as LIST_ID, MORE, TICK_ALL, VIEW_CHOICE, draw_program_icon,
-    tick_state,
+    ATTN_H, DMORE, FILTER, FORCE_PATH, LIST as LIST_ID, MORE, TICK_ALL, VIEW_CHOICE,
+    draw_program_icon, tick_state,
 };
 pub use programs::{SORT_IDS as SORT_NAMES, SORT_KEYS as SORT_COLUMN_KEYS};
 pub use programs::{STAT_RECLAIMABLE, stat_description};

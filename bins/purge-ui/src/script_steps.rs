@@ -16675,5 +16675,234 @@ fn removed_review_idle_steps() -> Vec<Step> {
             settle: 500,
             early: false,
         },
+        Step {
+            name: "removed-bulk-seed",
+            act: |app, _| {
+                let entries = sample_program_entries();
+                let disappeared: Vec<purge_rpc::methods::ProgramRef> = (0..7)
+                    .map(|k| purge_rpc::methods::ProgramRef {
+                        program_id: format!("HKLM|64|BulkGone{k}").parse().expect("id"),
+                        name: format!("Bulk App {k}"),
+                    })
+                    .collect();
+                seed_removed_programs(app, entries, disappeared);
+                app.go(Page::Programs);
+                app.view.list.jump_top();
+            },
+            check: |app| {
+                want(app.model.page == Page::Programs, "on Programs")?;
+                has(app, "RemovedSelectAll")?;
+                has(app, "RemovedClear")?;
+                has(app, "RemovedDismissSelected")?;
+                want(enabled(app, "RemovedSelectAll"), "Select all enabled")?;
+                want(!enabled(app, "RemovedClear"), "Clear disabled when empty")?;
+                want(
+                    !enabled(app, "RemovedDismissSelected"),
+                    "Dismiss selected disabled when empty",
+                )?;
+                want(
+                    label_of(app, "RemovedDismissSelected") == "Dismiss selected",
+                    format!("label is {:?}", label_of(app, "RemovedDismissSelected")),
+                )?;
+                want(
+                    label_of(app, "AttnShowAll") == "Show all 8",
+                    format!("Show all label is {:?}", label_of(app, "AttnShowAll")),
+                )?;
+                Ok("7 removed rows seeded with disabled bulk dismiss".into())
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "removed-bulk-plain-click-toggle",
+            act: |app, cx| {
+                app.click(cx, Id("RemovedRow", 1));
+                app.click(cx, Id("RemovedRow", 3));
+            },
+            check: |app| {
+                let g = app
+                    .model
+                    .programs
+                    .view
+                    .removed
+                    .as_ref()
+                    .ok_or("no removed group")?;
+                want(
+                    g.selected_count == 2
+                        && g.rows[0].selected
+                        && !g.rows[1].selected
+                        && g.rows[2].selected,
+                    format!("selected_count={}", g.selected_count),
+                )?;
+                want(enabled(app, "RemovedClear"), "Clear enabled")?;
+                want(
+                    enabled(app, "RemovedDismissSelected"),
+                    "Dismiss selected enabled",
+                )?;
+                want(
+                    label_of(app, "RemovedDismissSelected") == "Dismiss selected (2)",
+                    format!("label is {:?}", label_of(app, "RemovedDismissSelected")),
+                )?;
+                // Verify UIA ListBox is multiselectable with ListBoxOption rows and CheckBoxes.
+                let mut tree = mdshared_ui::a11y::Tree::new(mdshared_ui::a11y::id("PurgeWindow"));
+                app.build_tree(&mut tree, "Purge", 1.0);
+                let list_id = mdshared_ui::a11y::id("RemovedRow");
+                let list_node = tree
+                    .get_mut(list_id)
+                    .ok_or("RemovedRow ListBox missing from a11y tree")?;
+                want(
+                    list_node.is_multiselectable(),
+                    "RemovedRow ListBox must be multiselectable",
+                )?;
+                want(
+                    app.ctls
+                        .iter()
+                        .any(|c| c.id.0 == "RemovedTick" && c.label == "Select Bulk App 0"),
+                    "row checkbox is named",
+                )?;
+                Ok("plain click toggled 2 rows with a11y ListBox parity".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "removed-bulk-keyboard-and-select-all",
+            act: |app, cx| {
+                app.focus.focus(Id("RemovedRow", 1));
+                app.press_key(cx, KeyName::Down, NONE);
+                app.press_key(cx, KeyName::Space, NONE);
+                app.press_key(cx, KeyName::Char('a'), CTRL);
+            },
+            check: |app| {
+                let g = app
+                    .model
+                    .programs
+                    .view
+                    .removed
+                    .as_ref()
+                    .ok_or("no removed group")?;
+                want(
+                    g.selected_count == 7 && g.all_selected,
+                    format!("Ctrl+A selected {} of 7", g.selected_count),
+                )?;
+                want(
+                    !enabled(app, "RemovedSelectAll"),
+                    "Select all disabled when all 7 are selected",
+                )?;
+                want(
+                    label_of(app, "RemovedDismissSelected") == "Dismiss selected (7)",
+                    format!("label is {:?}", label_of(app, "RemovedDismissSelected")),
+                )?;
+                Ok("keyboard Down/Space/Ctrl+A selected all 7".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "removed-bulk-escape-clears",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Escape, NONE);
+            },
+            check: |app| {
+                let g = app
+                    .model
+                    .programs
+                    .view
+                    .removed
+                    .as_ref()
+                    .ok_or("no removed group")?;
+                want(g.selected_count == 0, "Escape cleared removed selection")?;
+                want(
+                    !enabled(app, "RemovedDismissSelected"),
+                    "Dismiss selected disabled after Escape",
+                )?;
+                Ok("Escape cleared selection".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "removed-bulk-show-all-and-dismiss-selected",
+            act: |app, cx| {
+                app.click(cx, id("AttnShowAll"));
+            },
+            check: |app| {
+                let count = app.ctls.iter().filter(|c| c.id.0 == "RemovedRow").count();
+                want(
+                    count == 7,
+                    format!("expected 7 RemovedRow controls, got {count}"),
+                )?;
+                Ok("Show all exposed all 7 removed rows".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "removed-bulk-select-subset",
+            act: |app, cx| {
+                app.click(cx, Id("RemovedRow", 1));
+                app.click(cx, Id("RemovedRow", 3));
+                app.click(cx, Id("RemovedRow", 7));
+            },
+            check: |app| {
+                let g = app
+                    .model
+                    .programs
+                    .view
+                    .removed
+                    .as_ref()
+                    .ok_or("no removed group")?;
+                want(
+                    g.selected_count == 3,
+                    format!("selected {}", g.selected_count),
+                )?;
+                want(
+                    enabled(app, "RemovedDismissSelected"),
+                    "Dismiss selected enabled after selecting 3 rows",
+                )?;
+                want(
+                    label_of(app, "RemovedDismissSelected") == "Dismiss selected (3)",
+                    format!("label is {:?}", label_of(app, "RemovedDismissSelected")),
+                )?;
+                Ok("selected 3 rows across all 7".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "removed-bulk-dismiss-subset",
+            act: |app, cx| {
+                app.click(cx, id("RemovedDismissSelected"));
+            },
+            check: |app| {
+                let g = app
+                    .model
+                    .programs
+                    .view
+                    .removed
+                    .as_ref()
+                    .ok_or("no removed group")?;
+                want(
+                    g.total == 4,
+                    format!("expected 4 remaining, got {}", g.total),
+                )?;
+                want(g.selected_count == 0, "selection cleared after dismiss")?;
+                want(
+                    !enabled(app, "RemovedDismissSelected"),
+                    "Dismiss selected disabled after dismiss",
+                )?;
+                let remaining: Vec<&str> = g.rows.iter().map(|r| r.name.as_str()).collect();
+                want(
+                    remaining == ["Bulk App 1", "Bulk App 3", "Bulk App 4", "Bulk App 5"],
+                    format!("remaining rows: {remaining:?}"),
+                )?;
+                Ok(format!(
+                    "dismissed 3 in batch; remaining: {}",
+                    remaining.join(", ")
+                ))
+            },
+            settle: 500,
+            early: false,
+        },
     ]
 }

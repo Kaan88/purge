@@ -339,6 +339,11 @@ pub struct Programs {
     sel: Selection,
     /// The cursor before the first pending selection write. The outer option marks pending work.
     sel_before_cursor: Option<Option<ProgramId>>,
+    /// The selection of shown "removed outside Purge" rows, in row numbers of `removed_rows`.
+    removed_sel: Selection,
+    removed_sel_dirty: bool,
+    /// Shown removed program identities in the order `removed_sel` indices refer to.
+    removed_rows: Vec<ProgramId>,
     #[cfg(test)]
     pub(crate) sel_reconciliations: usize,
     #[cfg(test)]
@@ -379,6 +384,9 @@ impl Programs {
             rows: Vec::new(),
             sel: Selection::new(),
             sel_before_cursor: None,
+            removed_sel: Selection::new(),
+            removed_sel_dirty: false,
+            removed_rows: Vec::new(),
             #[cfg(test)]
             sel_reconciliations: 0,
             #[cfg(test)]
@@ -477,6 +485,52 @@ impl Programs {
             }
             if let Some(c) = cursor {
                 self.sel.set_cursor(c);
+            }
+        }
+        let new_removed: Vec<ProgramId> = self
+            .view
+            .removed
+            .as_ref()
+            .map(|g| g.rows.iter().map(|r| r.program_id.clone()).collect())
+            .unwrap_or_default();
+        let same_removed = self.removed_rows == new_removed;
+        if !same_removed {
+            let pos: HashMap<&ProgramId, usize> = new_removed
+                .iter()
+                .enumerate()
+                .map(|(i, id)| (id, i))
+                .collect();
+            let old = &self.removed_rows;
+            self.removed_sel
+                .remap(|r| old.get(r).and_then(|id| pos.get(id).copied()));
+        }
+        self.removed_rows = new_removed;
+        let want_removed: Vec<usize> = self
+            .view
+            .removed
+            .as_ref()
+            .map(|g| {
+                g.rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.selected)
+                    .map(|(i, _)| i)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !same_removed || self.removed_sel.iter().ne(want_removed.iter().copied()) {
+            let cursor = self
+                .removed_sel
+                .cursor()
+                .filter(|&c| c < self.removed_rows.len());
+            self.removed_sel.clear();
+            for r in want_removed {
+                self.removed_sel.toggle(r);
+            }
+            if let Some(c) = cursor {
+                self.removed_sel.set_cursor(c);
+            } else if self.removed_rows.is_empty() {
+                self.removed_sel.reset();
             }
         }
         let v = &self.view;
@@ -588,6 +642,97 @@ impl Programs {
         let out = f(self.sel_mut());
         self.commit_sel();
         out
+    }
+
+    /// Reconciles pending `removed_sel` changes against `ProgramsModel`'s removed selection.
+    /// Hidden removed rows behind "Show all" keep their selection untouched.
+    pub fn commit_removed_sel(&mut self) {
+        if !self.removed_sel_dirty {
+            return;
+        }
+        self.removed_sel_dirty = false;
+        let after: HashSet<usize> = self
+            .removed_sel
+            .iter()
+            .filter(|r| *r < self.removed_rows.len())
+            .collect();
+        let selected = self.page.removed_selected();
+        let added: Vec<ProgramId> = self
+            .removed_sel
+            .iter()
+            .filter_map(|r| self.removed_rows.get(r))
+            .filter(|id| !selected.contains(*id))
+            .cloned()
+            .collect();
+        let removed: Vec<ProgramId> = self
+            .removed_rows
+            .iter()
+            .enumerate()
+            .filter(|(r, _)| !after.contains(r))
+            .map(|(_, id)| id)
+            .filter(|id| selected.contains(*id))
+            .cloned()
+            .collect();
+        if !added.is_empty() || !removed.is_empty() {
+            self.page.on_removed_selection_changed(&added, &removed);
+            self.sync();
+        }
+    }
+
+    pub fn removed_sel(&self) -> &Selection {
+        &self.removed_sel
+    }
+
+    pub fn removed_sel_mut(&mut self) -> &mut Selection {
+        self.removed_sel_dirty = true;
+        &mut self.removed_sel
+    }
+
+    pub fn with_removed_sel<R>(&mut self, f: impl FnOnce(&mut Selection) -> R) -> R {
+        self.commit_removed_sel();
+        let out = f(self.removed_sel_mut());
+        self.commit_removed_sel();
+        out
+    }
+
+    /// The index of `id` in the currently shown removed-outside-Purge rows.
+    pub fn removed_row_of(&self, id: &ProgramId) -> Option<usize> {
+        self.removed_rows.iter().position(|r| r == id)
+    }
+
+    /// Plain-click multi-select toggle (and Shift+click range add) on a removed row, reusing the
+    /// same `Selection::click` rule as the Programs list.
+    pub fn click_removed(&mut self, row: usize, mods: Mods) {
+        let Some(r) = self.view.removed.as_ref().and_then(|g| g.rows.get(row)) else {
+            return;
+        };
+        if !mods.shift && !r.can_dismiss {
+            self.removed_sel.set_cursor(row);
+            return;
+        }
+        let mods = Mods { ctrl: true, ..mods };
+        self.with_removed_sel(|s| s.click(row, mods));
+    }
+
+    /// Selects every dismissable removed program in the group.
+    pub fn select_all_removed(&mut self) {
+        self.commit_removed_sel();
+        self.page.select_all_removed();
+        self.sync();
+    }
+
+    /// Clears the selection of removed programs.
+    pub fn clear_removed_selection(&mut self) {
+        self.commit_removed_sel();
+        self.page.clear_removed_selection();
+        self.sync();
+    }
+
+    /// Dismisses every selected removed program in one `inventory.forget` batch write.
+    pub fn dismiss_selected_removed(&mut self) {
+        self.commit_removed_sel();
+        let r = self.page.dismiss_selected_removed();
+        self.take(r);
     }
     /// The index into `all` of a program.
     pub fn index_of(&self, id: &ProgramId) -> Option<usize> {
@@ -1429,5 +1574,111 @@ pub mod tests {
             assert!(first.starts_with(&r.name));
             assert_eq!(second, r.sub);
         }
+    }
+
+    #[test]
+    fn removed_selection_reuses_toolkit_selection_for_toggle_shift_range_and_batch_dismiss() {
+        use purge_rpc::methods::{InventoryChanges, ProgramRef};
+
+        let mut programs = numbered_programs(3);
+        let reqs = programs.page.on_first_frame();
+        programs.take(reqs);
+        let disappeared: Vec<ProgramRef> = (0..8)
+            .map(|k| ProgramRef {
+                program_id: format!("HKLM|64|Gone{k}").parse().expect("program id"),
+                name: format!("Gone {k}"),
+            })
+            .collect();
+        let ids: Vec<ProgramId> = disappeared.iter().map(|p| p.program_id.clone()).collect();
+        let reqs = programs.page.on_changes(Some(InventoryChanges {
+            disappeared,
+            appeared: vec![],
+        }));
+        programs.take(reqs);
+        programs.out.clear();
+
+        // Plain click toggles multi-select (does not clear earlier picks).
+        programs.click_removed(0, Mods::default());
+        programs.click_removed(2, Mods::default());
+        assert_eq!(programs.removed_sel().len(), 2);
+        assert!(programs.removed_sel().contains(0));
+        assert!(programs.removed_sel().contains(2));
+        assert_eq!(
+            programs
+                .view
+                .removed
+                .as_ref()
+                .expect("removed")
+                .selected_count,
+            2
+        );
+
+        // Shift+click extends range from last anchor (2) to 4 while keeping 0 selected.
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        programs.click_removed(4, shift);
+        let got: Vec<usize> = programs.removed_sel().iter().collect();
+        assert_eq!(got, vec![0, 2, 3, 4]);
+
+        // Plain click on a selected row unticks only that row.
+        programs.click_removed(3, Mods::default());
+        let got: Vec<usize> = programs.removed_sel().iter().collect();
+        assert_eq!(got, vec![0, 2, 4]);
+
+        // Select all picks all 8 (including the 3 behind Show all).
+        programs.select_all_removed();
+        assert_eq!(
+            programs
+                .view
+                .removed
+                .as_ref()
+                .expect("removed")
+                .selected_count,
+            8
+        );
+        assert_eq!(programs.removed_sel().len(), 5);
+
+        // Clear resets every selected row.
+        programs.clear_removed_selection();
+        assert!(programs.removed_sel().is_empty());
+        assert_eq!(
+            programs
+                .view
+                .removed
+                .as_ref()
+                .expect("removed")
+                .selected_count,
+            0
+        );
+
+        // Show all, pick row 6, collapse back, toggle row 0, and dismiss both in one Forget call.
+        let reqs = programs.page.show_all_removed(true);
+        programs.take(reqs);
+        programs.click_removed(6, Mods::default());
+        let reqs = programs.page.show_all_removed(false);
+        programs.take(reqs);
+        programs.click_removed(0, Mods::default());
+        assert_eq!(
+            programs
+                .view
+                .removed
+                .as_ref()
+                .expect("removed")
+                .selected_count,
+            2
+        );
+
+        programs.out.clear();
+        programs.dismiss_selected_removed();
+        assert_eq!(
+            programs.out,
+            vec![ProgramsRequest::Forget {
+                program_ids: vec![ids[0].clone(), ids[6].clone()],
+            }]
+        );
+        assert!(programs.removed_sel().is_empty());
+        assert_eq!(programs.view.removed.as_ref().expect("removed").total, 6);
     }
 }
