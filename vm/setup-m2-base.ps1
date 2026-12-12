@@ -224,6 +224,7 @@ try {
     Write-Result 'check' $chk
     if (-not $chk.ok) { throw 'setup-m2 -Check failed (see the job log)' }
     Stop-VmClean
+    Assert-VmNetworkConnected -Vm $script:VmName
     $disk = $(if ($NoDataDisk) { 'no data disk (no D:, m2-install not supported)' } else { "2 GB data disk D: (NTFS, label PURGE-D, empty; $DataDisk on $Controller port $port)" })
     $desc = "M2 rig base (offline): $Parent + $disk " +
             "+ System Restore on C: (shadow storage 10%, rig-only SystemRestorePointCreationFrequency=0). " +

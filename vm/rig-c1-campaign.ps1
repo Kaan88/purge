@@ -264,10 +264,14 @@ function Assert-C1PreBootHash {
         [Parameter(Mandatory)][string] $InstallerFile,
         [Parameter(Mandatory)][string] $CacheDir,
         [Parameter(Mandatory)][hashtable] $LockedHashes,
-        [string] $PinnedSha256 = ''
+        [string] $PinnedSha256 = '',
+        [switch] $RequireCached
     )
     $cachedPath = Join-Path $CacheDir $InstallerFile
     if (-not (Test-Path -LiteralPath $cachedPath -PathType Leaf)) {
+        if ($RequireCached) {
+            throw ("OFFLINE_MISSING_FILE: Offline run of '{0}' requires cached installer '{1}' in '{2}'" -f $AppId, $InstallerFile, $CacheDir)
+        }
         return $null
     }
     $gotSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $cachedPath).Hash.ToLowerInvariant()
@@ -550,12 +554,18 @@ try {
             pulled = 0; failed_phases = @(); installer_sha256 = $null
         }
         $driftDetected = $false
+        $preBootRefused = $false
         try {
+            # M3: fail fast before boot if an offline run lacks any installer/plant file Get-AppFiles needs.
+            if ($c1Offline -and $p.id) {
+                $null = Assert-OfflineRunFiles -Id $p.id -CacheDir $script:CacheDir -Snapshot $c1SnapArg
+            }
             # M3: verify host-cached installer hash against pin + cache-sources.json + campaign lock BEFORE booting.
             if ($p.id -and $appDefs.ContainsKey($p.id)) {
                 $def = $appDefs[$p.id]
                 $pinSha = if ($def.sha256) { "$($def.sha256)" } else { '' }
-                $preHash = Assert-C1PreBootHash -AppId $p.id -InstallerFile "$($def.file)" -CacheDir $script:CacheDir -LockedHashes $lockedHashes -PinnedSha256 $pinSha
+                $reqCached = ($c1Offline -and ($pinSha -or ($script:RigSnapshotBakedFiles -notcontains "$($def.file)")))
+                $preHash = Assert-C1PreBootHash -AppId $p.id -InstallerFile "$($def.file)" -CacheDir $script:CacheDir -LockedHashes $lockedHashes -PinnedSha256 $pinSha -RequireCached:$reqCached
                 if ($preHash) {
                     $rec.installer_sha256 = $preHash
                     [IO.File]::WriteAllText($hashLockPath, ($lockedHashes | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false)))
@@ -563,14 +573,18 @@ try {
             }
             $null = Move-RunToOld -Run $p.run
             $ownsVm = $true
+            $script:LastNetworkMode = $null
             Restore-Base -Snapshot $c1SnapArg -No3D:$c1No3D -Offline:$c1Offline
+            $runNetMode = if ($script:LastNetworkMode) { $script:LastNetworkMode } else { $c1NetworkMode }
+            $runOffline = ($runNetMode -eq 'offline')
+            $rec.network_mode = $runNetMode
             $inst = @()
             if ($p.id) { $inst = @(Get-CachedRunFiles -Id $p.id) }
             Push-Tools -Engine $engineFull -Installers $inst
             if ($p.id) {
-                $res = Invoke-Run -Id $p.id -RunPrefix $c1PrefixArg -Engine -Offline:$c1Offline
+                $res = Invoke-Run -Id $p.id -RunPrefix $c1PrefixArg -Engine -Offline:$runOffline
             } else {
-                $res = Invoke-Run -NullRun $p.null -RunPrefix $c1PrefixArg -NullWaitSec $c1NullWaitArg -Offline:$c1Offline
+                $res = Invoke-Run -NullRun $p.null -RunPrefix $c1PrefixArg -NullWaitSec $c1NullWaitArg -Offline:$runOffline
             }
             $rec.pulled = @($res.pulled).Count
             $chk = Test-RunResult -Run $p.run -NotBefore $t
@@ -597,7 +611,7 @@ try {
                     schema = 'purge.rig.m4-build/1'
                     run = $p.run
                     id = $p.id
-                    network_mode = $c1NetworkMode
+                    network_mode = $runNetMode
                     engine_path = $engineFull
                     engine_sha256 = $engineSha
                     engine_sha256_after = $engShaAfter
@@ -612,8 +626,9 @@ try {
             $rec.error = $_.Exception.Message
             Write-RigLog "!! run $($p.run) failed: $($rec.error)"
             if ($rec.error -like 'HASH_DRIFT:*') { $driftDetected = $true; $summary.hash_drift_stopped = $true }
+            if ($rec.error -like 'OFFLINE_MISSING_FILE:*') { $preBootRefused = $true }
             if ($script:RigDiskStop -or $script:RigRamStop) { $summary.reserve_stopped = $true }
-            if (-not $driftDetected -and $ownsVm) {
+            if (-not $driftDetected -and -not $preBootRefused -and $ownsVm) {
                 try { $rec.pulled = @(Pull-Run -Run $p.run).Count } catch { }
             }
         }
@@ -661,8 +676,12 @@ try {
                 $null = Invoke-VBox @('controlvm', $script:VmName, 'poweroff')
                 $null = Wait-VmState @('poweroff', 'aborted', 'saved') 120
             }
-            $r = Invoke-VBox @('snapshot', $script:VmName, 'restore', $c1SnapArg)
-            if ($r.code -ne 0) { Write-RigLog "!! final restore of $c1SnapArg failed: $($r.out -join ' ')" }
+            $ok = $false; $r = $null
+            for ($i = 1; $i -le 6 -and -not $ok; $i++) {
+                $r = Invoke-VBox @('snapshot', $script:VmName, 'restore', $c1SnapArg)
+                if ($r.code -eq 0) { $ok = $true } else { Write-RigLog "  final restore try $i failed: $($r.out -join ' ')"; Start-Sleep -Seconds 3 }
+            }
+            if (-not $ok) { Write-RigLog "!! final restore of $c1SnapArg failed: $($r.out -join ' ')" }
             else { Write-RigLog "VM powered off and restored to $c1SnapArg" }
         } catch {
             Write-RigLog "!! final VM cleanup error: $($_.Exception.Message)"

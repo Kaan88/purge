@@ -327,6 +327,7 @@ function Initialize-RecBase([string]$Hash) {
     } else {
         $take += '--live'
     }
+    Assert-VmNetworkConnected -Vm $M3Vm
     $desc = "M3 recovery base: rig-base + payload + fixture PurgeRigRec, $snapshotKind. payload=$Hash. Built by vm\rig-m3-recover.ps1."
     $r = Invoke-VBox ($take + @('--description', $desc))
     if ($r.code -ne 0) { throw "snapshot take $RecBase failed: $($r.out -join ' ')" }

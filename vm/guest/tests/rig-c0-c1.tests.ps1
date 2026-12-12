@@ -407,13 +407,30 @@ foreach ($f in $targets) {
         Expect-Throw 'Resolve-C1NetworkMode rejects explicit -Offline combined with -Online' {
             Resolve-C1NetworkMode -Offline $true -Online $true -ExplicitOffline $true
         }
-        Check 'rig-c1-campaign.ps1 threads -Offline:$c1Offline into Restore-Base and Invoke-Run and records network_mode' (
+        Check 'rig-c1-campaign.ps1 threads -Offline into Restore-Base and Invoke-Run, uses applied mode, and records network_mode' (
             $c1Text.Contains('[switch] $Offline = $true') -and
             $c1Text.Contains('[switch] $Online') -and
             $c1Text.Contains('Restore-Base -Snapshot $c1SnapArg -No3D:$c1No3D -Offline:$c1Offline') -and
-            $c1Text.Contains('Invoke-Run -Id $p.id -RunPrefix $c1PrefixArg -Engine -Offline:$c1Offline') -and
-            $c1Text.Contains('Invoke-Run -NullRun $p.null -RunPrefix $c1PrefixArg -NullWaitSec $c1NullWaitArg -Offline:$c1Offline') -and
-            $c1Text.Contains('network_mode = $c1NetworkMode')
+            $c1Text.Contains('$runNetMode = if ($script:LastNetworkMode)') -and
+            $c1Text.Contains('Invoke-Run -Id $p.id -RunPrefix $c1PrefixArg -Engine -Offline:$runOffline') -and
+            $c1Text.Contains('Invoke-Run -NullRun $p.null -RunPrefix $c1PrefixArg -NullWaitSec $c1NullWaitArg -Offline:$runOffline') -and
+            $c1Text.Contains('network_mode = $c1NetworkMode') -and
+            $c1Text.Contains('network_mode = $runNetMode')
+        )
+        Check 'M3 rig-c1-campaign.ps1 calls Assert-OfflineRunFiles before Restore-Base and passes -RequireCached' (
+            $c1Text.IndexOf('Assert-OfflineRunFiles') -gt 0 -and
+            $c1Text.IndexOf('Assert-OfflineRunFiles') -lt $c1Text.IndexOf('Restore-Base -Snapshot') -and
+            $c1Text.Contains('-RequireCached:$reqCached')
+        )
+        Expect-Throw 'M3 Assert-C1PreBootHash -RequireCached throws OFFLINE_MISSING_FILE when expected file is absent' {
+            Assert-C1PreBootHash -AppId 'chrome' -InstallerFile 'missing-chrome.msi' -CacheDir $cacheDir -LockedHashes @{} -RequireCached
+        }
+        $optNull = Assert-C1PreBootHash -AppId 'firefox' -InstallerFile 'not-in-cache.exe' -CacheDir $cacheDir -LockedHashes @{}
+        Check 'M3 Assert-C1PreBootHash without -RequireCached returns null when file is absent' ($null -eq $optNull)
+        Check 'LOW rig-c1-campaign.ps1 final snapshot restore uses 6-try retry loop with 3 s sleep' (
+            $c1Text.Contains('for ($i = 1; $i -le 6 -and -not $ok; $i++)') -and
+            $c1Text.Contains('final restore try $i failed') -and
+            $c1Text.Contains('Start-Sleep -Seconds 3')
         )
 
         # Night-1-style run (no network_mode in run.json or m4-build.json) + Night-2 offline run (stale base Defender 1.463.242.0 unchanged snap0==snap2)

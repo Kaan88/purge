@@ -72,6 +72,16 @@ guest no longer has. A campaign marks a run ok only when its `run.json` is from 
 passed. To reuse a running VM without restoring, pass
 `Invoke-Campaign -NoRestore`, but only for debugging, since the runs then contaminate each other.
 
+Offline VM runs: pass `-Offline` explicitly to `rig.ps1` (`Restore-Base`, `Invoke-Run`, `Invoke-Campaign`; no env-var
+default so it cannot leak into snapshot-taking drivers) to disconnect `nic1` (`modifyvm --cableconnected1 off` before
+`startvm` on offline snapshots, `controlvm setlinkstate1 off` after `startvm` on live snapshots, explicit
+`setlinkstate1 on|off` under `-NoRestore`), verify required cached/baked installers before boot (`Assert-OfflineRunFiles`),
+and skip `Wait-DefenderIdle`'s 600 s `MpCmdRun` retry loop while still recording `before`/`after` versions and copying logs.
+The C1 overnight campaign driver (`vm\rig-c1-campaign.ps1`) defaults to `-Offline` because all C1 installers are cached,
+with `-Online` (or `-Offline:$false`) as opt-out. Every run records `network_mode` (`offline` or `online`) in `run.json`,
+`m4-build.json` and `summary.json`; `vm/truth/m4.sh` reports prior runs lacking the field as `"unrecorded"`. Snapshot-taking
+helpers refuse to take a snapshot while `cableconnected1=off`.
+
 What a guest run does (RIG.md §4): `lists 0` + `snap 0`, then a silent install. It waits for the installer's
 process tree, at most 15 min (`WaitTree`: any process started since the install, except rig processes and
 an allow-list of Windows background processes, plus the `Global\_MSIExecute` mutex), then settles 20 s.
