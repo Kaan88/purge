@@ -45,7 +45,7 @@
 //! backups and verification, and it is finished and recorded first. Only then the handler calls
 //! `delete_after` (the broker gives [`crate::purge::Purger::delete_after_run`]): the purge path's
 //! "Delete now" over the quarantined items of the session this run made, as a fresh listing of the
-//! store names them, with its own dialogs (user data one item per dialog) and the executor's own
+//! store names them, with its own dialogs (user data in one dialog of its own) and the executor's own
 //! purge walk. The client names nothing; registry backups are not part of it. A declined, lost,
 //! busy or failed second step leaves the items in quarantine for their retention, and the answer
 //! says which (`delete_after.outcome`); the move's own `outcome` and counts never change with it.

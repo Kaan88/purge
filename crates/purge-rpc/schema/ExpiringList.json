@@ -58,7 +58,7 @@
           "$ref": "#/$defs/SessionId"
         },
         "user_data": {
-          "description": "Whether it holds user data (each such item gets a dialog of its own).",
+          "description": "Whether it holds user data (asked for in one dedicated user-data dialog per kind, DECISIONS\n2026-12-12).",
           "type": "boolean"
         }
       },

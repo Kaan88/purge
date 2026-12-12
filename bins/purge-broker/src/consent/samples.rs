@@ -19,8 +19,9 @@ use purge_rpc::methods::RestorePoint;
 use super::text::Stamp;
 use super::view::{
     ConflictKind, ConsentView, Facts, PurgeUnit, RecoverFacts, RecoverKind, RestoreFacts,
-    UninstallFacts, view, view_delete_backups_now, view_delete_now, view_delete_now_user_data,
-    view_purge, view_purge_user_data, view_recover, view_restore, view_uninstall,
+    UninstallFacts, view, view_delete_backups_now, view_delete_backups_now_user_data,
+    view_delete_now, view_delete_now_user_data, view_purge, view_purge_user_data, view_recover,
+    view_restore, view_uninstall,
 };
 
 /// One sample: the name the harness takes on its command line, and the view.
@@ -423,6 +424,28 @@ pub fn all() -> Vec<Sample> {
         .chain(backups.iter().map(PurgeUnit::Backup))
         .collect();
     let private = item(7, r"C:\Users\kaan\Documents\Vendor projects", true);
+    let private_items = [
+        item(10, r"C:\Users\kaan\Documents\Vendor notes", true),
+        item(11, r"C:\Users\kaan\Documents\Vendor saves", true),
+        item(12, r"C:\Users\kaan\Documents\Vendor exports", true),
+    ];
+    let private_backups = [
+        backup(
+            13,
+            &[r"reg\000013.regbackup.json", r"reg\000013.regbackup.1.json"],
+            true,
+        ),
+        backup(14, &[r"reg\000014.regbackup.json"], true),
+    ];
+    let private_expired: Vec<PurgeUnit<'_>> = private_items[..2]
+        .iter()
+        .map(PurgeUnit::Item)
+        .chain(std::iter::once(PurgeUnit::Backup(&private_backups[0])))
+        .collect();
+    let private_quarantined: Vec<PurgeUnit<'_>> =
+        private_items.iter().map(PurgeUnit::Item).collect();
+    let private_early_backups: Vec<PurgeUnit<'_>> =
+        private_backups.iter().map(PurgeUnit::Backup).collect();
     // Wide glyphs and escaped direction controls across both sanitized path fields.
     let components = format!("{}\\", "W".repeat(77) + "\u{202e}").repeat(450);
     let mut long_entry = item(8, &format!(r"C:\{components}original-WWW"), true);
@@ -480,7 +503,11 @@ pub fn all() -> Vec<Sample> {
         s("purge", view_purge(&expired).expect("the purge sample")),
         s(
             "purge-user-data",
-            view_purge_user_data(PurgeUnit::Item(&private)).expect("the user-data sample"),
+            view_purge_user_data(&[PurgeUnit::Item(&private)]).expect("the user-data sample"),
+        ),
+        s(
+            "purge-user-data-many",
+            view_purge_user_data(&private_expired).expect("the plural user-data sample"),
         ),
         s(
             "delete-now",
@@ -488,17 +515,27 @@ pub fn all() -> Vec<Sample> {
         ),
         s(
             "delete-now-user-data",
-            view_delete_now_user_data(PurgeUnit::Item(&private))
+            view_delete_now_user_data(&[PurgeUnit::Item(&private)])
                 .expect("the delete-now user-data sample"),
         ),
         s(
+            "delete-now-user-data-many",
+            view_delete_now_user_data(&private_quarantined)
+                .expect("the plural delete-now user-data sample"),
+        ),
+        s(
             "delete-now-long-entry",
-            view_delete_now_user_data(PurgeUnit::Item(&long_entry))
+            view_delete_now_user_data(&[PurgeUnit::Item(&long_entry)])
                 .expect("the maximum-length delete entry sample"),
         ),
         s(
             "delete-backups-now",
             view_delete_backups_now(&early_units).expect("the delete-backups sample"),
+        ),
+        s(
+            "delete-backups-now-user-data",
+            view_delete_backups_now_user_data(&private_early_backups)
+                .expect("the plural delete-backups user-data sample"),
         ),
     ]
 }

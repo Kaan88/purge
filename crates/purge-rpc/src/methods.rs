@@ -918,7 +918,8 @@ pub struct PlanExecuteParams {
     /// When to ask for a restore point.
     pub restore_point: RestorePoint,
     /// "Delete instead of keeping in quarantine" (DECISIONS 2026-11-24): after the run, the broker
-    /// asks in a "Delete now" dialog of its own (user data: one item per dialog) whether the items
+    /// asks in a "Delete now" dialog of its own (user data in one dedicated dialog of its own,
+    /// DECISIONS 2026-12-12) whether the items
     /// this run moved into quarantine are deleted for good, and deletes only what is approved there.
     /// The flag is a request, never a consent: it names no item, the broker lists the session's
     /// quarantined items itself, and without the second approval everything stays in quarantine.
@@ -1679,7 +1680,8 @@ pub struct ExpiringItem {
     pub files: Vec<String>,
     /// Bytes.
     pub bytes: u64,
-    /// Whether it holds user data (each such item gets a dialog of its own).
+    /// Whether it holds user data (asked for in one dedicated user-data dialog per kind, DECISIONS
+    /// 2026-12-12).
     pub user_data: bool,
 }
 
