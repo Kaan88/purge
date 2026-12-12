@@ -1699,6 +1699,70 @@ fn a_row_whose_check_is_running_cannot_be_selected_or_bulk_dismissed() {
 }
 
 #[test]
+fn pending_reboot_program_is_marked_blocks_uninstall_and_clears_when_gone() {
+    let (mut m, _) = page();
+    let beta = pid("Beta");
+    m.on_selection_changed(std::slice::from_ref(&beta), &[]);
+    assert!(m.view().commands.uninstall_enabled);
+    assert!(m.view().commands.details_uninstall_enabled);
+
+    // Mark Beta as finishing removal after a restart.
+    m.mark_pending_reboot(&beta);
+    assert!(m.is_pending_reboot(&beta));
+    assert!(!m.ticked().contains(&beta), "stale tick is cleared");
+
+    let row = m.row(&beta).expect("Beta stays listed");
+    assert!(row.is_pending_reboot());
+    assert_eq!(row.sub_line(), strings::REMOVAL_FINISHES_AFTER_RESTART);
+    assert_eq!(row.leftover_chip().text, strings::PENDING_REBOOT_CHIP);
+    assert_eq!(row.leftover_chip().tone, ChipTone::Warn);
+    assert!(
+        row.accessible_name()
+            .contains(strings::REMOVAL_FINISHES_AFTER_RESTART)
+    );
+
+    // Details pane disables Uninstall and states why; neither Uninstall nor UninstallShown runs it.
+    let v = m.view();
+    assert!(!v.commands.details_uninstall_enabled);
+    assert_eq!(
+        v.commands.details_no_uninstaller,
+        Some(strings::REMOVAL_FINISHES_AFTER_RESTART)
+    );
+    assert!(!v.commands.uninstall_enabled);
+    assert!(m.uninstall_targets().is_empty());
+    assert!(m.shown_target().is_none());
+    let reqs = m.run_command(ProgramCommand::UninstallShown);
+    assert!(reqs.is_empty(), "{reqs:?}");
+    assert_eq!(
+        m.view().notice.as_ref().map(|n| n.message.as_str()),
+        Some(strings::REMOVAL_FINISHES_AFTER_RESTART)
+    );
+
+    // Even if re-ticked, toolbar Uninstall stays disabled and targets skip Beta.
+    m.on_selection_changed(std::slice::from_ref(&beta), &[]);
+    assert!(!m.view().commands.uninstall_enabled);
+    assert_eq!(
+        m.view().commands.uninstall_tooltip,
+        Some(strings::REMOVAL_FINISHES_AFTER_RESTART)
+    );
+    assert!(m.uninstall_targets().is_empty());
+
+    // Surviving a programs.list refresh while Beta is still in the registry keeps the mark.
+    m.on_list(Ok(entries()));
+    assert!(m.is_pending_reboot(&beta));
+    assert_eq!(
+        m.row(&beta).unwrap().sub_line(),
+        strings::REMOVAL_FINISHES_AFTER_RESTART
+    );
+
+    // Once Beta disappears from the list (after restart), the pending-reboot mark clears.
+    let without_beta: Vec<ProgramEntry> =
+        entries().into_iter().filter(|e| e.id() != &beta).collect();
+    m.on_list(Ok(without_beta));
+    assert!(!m.is_pending_reboot(&beta));
+}
+
+#[test]
 fn checking_a_removed_row_past_five_keeps_its_program_name() {
     let (mut m, _) = page();
     m.on_changes(Some(many_removed_changes(7)));

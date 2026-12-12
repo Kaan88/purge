@@ -73,6 +73,7 @@ impl Broker {
                             phase: format!("Recording {} of {total}: {}", k + 1, p.name),
                             done: k as u64,
                             total: Some(total),
+                            grace_wait_secs: None,
                         });
                     }
                     if stopped {
@@ -160,6 +161,7 @@ fn record_now_asks_for_the_broker_then_records_with_its_progress() {
         phase: "Recording 37 of 151: Git".into(),
         done: 36,
         total: Some(151),
+        grace_wait_secs: None,
     });
     assert_eq!(
         m.progress_text().as_deref(),

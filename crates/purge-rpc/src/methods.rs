@@ -658,6 +658,12 @@ pub struct Progress {
     /// Steps in all, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total: Option<u64>,
+    /// On `uninstall.progress`: when present and greater than 0, the uninstaller process tree and
+    /// Windows Installer have gone idle while the ARP entry remains, and Purge is waiting up to
+    /// this many seconds for Windows to remove it. `Some(0)` marks the end of that wait. Absent on
+    /// every other progress line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grace_wait_secs: Option<u64>,
 }
 
 impl Progress {
@@ -1178,6 +1184,17 @@ pub struct RunUserResult {
     pub exit_code: Option<u32>,
     /// What the run came to.
     pub outcome: RunOutcome,
+    /// True when the uninstaller reported success, the ARP entry stayed after the wait, and the
+    /// run created reboot-pending removal work or returned a reboot exit code. Absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_reboot: bool,
+}
+
+/// `uninstall.stop_wait`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StopWaitResult {
+    /// Whether an active post-exit ARP grace wait was asked to stop early.
+    pub stopped: bool,
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -1262,6 +1279,10 @@ pub struct RunResult {
     /// What watching the uninstaller came to (M5). Absent from a broker before M5.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace: Option<TraceSummary>,
+    /// True when the uninstaller reported success, the ARP entry stayed after the wait, and the
+    /// run created reboot-pending removal work or returned a reboot exit code. Absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_reboot: bool,
 }
 
 /// `uninstall.observed`.
@@ -2005,6 +2026,7 @@ call_set!(
         HistoryIndex(NoParams) -> HistoryIndex,
         UninstallRoute(ProgramParams) -> RouteInfo,
         UninstallRunUser(RunUserParams) -> RunUserResult,
+        UninstallStopWait(NoParams) -> StopWaitResult,
         KbList(NoParams) -> KbList,
     }
 );
@@ -2015,6 +2037,7 @@ call_set!(
         EngineHello(NoParams) -> EngineHello,
         UninstallPrepare(ProgramsParams) -> PrepareResult,
         UninstallRun(RunParams) -> RunResult,
+        UninstallStopWait(NoParams) -> StopWaitResult,
         UninstallObserved(ObservedParams) -> ObservedResult,
         UninstallWatch(WatchParams) -> WatchResult,
         LeftoversStored(ProgramsParams) -> StoredResult,

@@ -128,6 +128,9 @@ method_table! {
     UninstallPrepare => "uninstall.prepare", Execute, Pipe, cancel: true, consent: false;
     /// `uninstall.run` ⇢ `uninstall.progress`: a broker-route uninstaller.
     UninstallRun => "uninstall.run", Execute, Pipe, cancel: false, consent: true;
+    /// `uninstall.stop_wait`: ends the post-exit ARP grace wait early so the run checks what is left
+    /// right away (never cancels or kills the uninstaller; no-op outside the grace wait).
+    UninstallStopWait => "uninstall.stop_wait", Read, Both, cancel: false, consent: false;
     /// `uninstall.observed`: the broker's own verify-gone after a medium-route run.
     UninstallObserved => "uninstall.observed", Execute, Pipe, cancel: false, consent: false;
     /// `uninstall.watch` (M5): start watching a medium-route uninstaller of a session this broker

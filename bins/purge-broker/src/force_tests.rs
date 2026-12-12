@@ -523,6 +523,7 @@ fn a_runnable_sessions_forced_scan_keeps_not_gone_on_its_root() {
         outcome: purge_model::RunOutcome::Success,
         exit_code: Some(0),
         verify: purge_model::VerifyGone::new(false, true, false),
+        ..crate::flow_tests::ScriptedRun::default()
     });
     let c = b.client();
     let reply = prepared(&c, 2, &[broker_id()]);

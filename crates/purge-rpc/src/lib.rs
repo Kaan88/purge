@@ -348,6 +348,7 @@ mod api_tests {
             phase: phase.into(),
             done: 3,
             total: Some(9),
+            grace_wait_secs: None,
         }
     }
 
@@ -451,6 +452,7 @@ mod api_tests {
                     quiet: false,
                 }),
             );
+            put("stdio.uninstall.stop_wait.params", none.clone());
             put("stdio.kb.list.params", none.clone());
             put(
                 "stdio.cancel.params",
@@ -532,7 +534,12 @@ mod api_tests {
                 v(RunUserResult {
                     exit_code: Some(0),
                     outcome: RunOutcome::Success,
+                    pending_reboot: false,
                 }),
+            );
+            put(
+                "stdio.uninstall.stop_wait.result",
+                v(StopWaitResult { stopped: true }),
             );
             put(
                 "stdio.kb.list.result",
@@ -565,6 +572,7 @@ mod api_tests {
                     watch: true,
                 }),
             );
+            put("pipe.uninstall.stop_wait.params", none.clone());
             // M5: the switch off, and the medium route's watch.
             put(
                 "pipe.uninstall.run.params.unwatched",
@@ -770,7 +778,12 @@ mod api_tests {
                         changes: 214,
                         foreign_children: 1,
                     }),
+                    pending_reboot: false,
                 }),
+            );
+            put(
+                "pipe.uninstall.stop_wait.result",
+                v(StopWaitResult { stopped: true }),
             );
             put(
                 "pipe.uninstall.observed.result",
@@ -2601,5 +2614,64 @@ mod api_tests {
         assert_eq!(serde_json::from_value::<TimingLine>(text).unwrap(), line);
         assert!(TimingName::PipeConnected.is_process_mark());
         assert!(!TimingName::ScanStart.is_process_mark());
+    }
+
+    #[test]
+    fn stop_wait_and_grace_wait_fields_round_trip_and_stay_optional() {
+        let spec = Method::UninstallStopWait.spec();
+        assert_eq!(spec.name, "uninstall.stop_wait");
+        assert_eq!(spec.set, CapSet::Read);
+        assert_eq!(spec.served, crate::table::Served::Both);
+        assert!(!spec.cancellable && !spec.consent);
+        assert_eq!(
+            routed::<PipeCall>(&request_line(1, "uninstall.stop_wait", &json!({}))),
+            Ok(Method::UninstallStopWait)
+        );
+        assert_eq!(
+            routed::<StdioCall>(&request_line(2, "uninstall.stop_wait", &json!({}))),
+            Ok(Method::UninstallStopWait)
+        );
+        assert_eq!(
+            routed::<BridgeCall>(&request_line(3, "uninstall.stop_wait", &json!({}))),
+            Err(METHOD_NOT_FOUND)
+        );
+
+        let mut p = progress(5, "waiting", None);
+        assert_eq!(v(&p).get("grace_wait_secs"), None);
+        p.grace_wait_secs = Some(180);
+        let raw = v(&p);
+        assert_eq!(raw["grace_wait_secs"], 180);
+        assert_eq!(serde_json::from_value::<Progress>(raw).unwrap(), p);
+
+        let plain_run = RunResult {
+            exit_code: Some(0),
+            outcome: RunOutcome::Success,
+            verify_gone: VerifyGone::new(true, true, true),
+            trace: None,
+            pending_reboot: false,
+        };
+        assert_eq!(v(&plain_run).get("pending_reboot"), None);
+        let reboot_run = RunResult {
+            pending_reboot: true,
+            ..plain_run
+        };
+        let raw = v(&reboot_run);
+        assert_eq!(raw["pending_reboot"], true);
+        assert_eq!(
+            serde_json::from_value::<RunResult>(raw).unwrap(),
+            reboot_run
+        );
+
+        let reboot_user = RunUserResult {
+            exit_code: Some(0),
+            outcome: RunOutcome::Success,
+            pending_reboot: true,
+        };
+        let raw = v(&reboot_user);
+        assert_eq!(raw["pending_reboot"], true);
+        assert_eq!(
+            serde_json::from_value::<RunUserResult>(raw).unwrap(),
+            reboot_user
+        );
     }
 }

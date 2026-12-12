@@ -535,6 +535,7 @@ fn json<T: serde::Serialize>(value: &T) -> Option<Value> {
 fn pipe_params(request: &PipeCall) -> Option<Value> {
     match request {
         PipeCall::EngineHello(_)
+        | PipeCall::UninstallStopWait(_)
         | PipeCall::JournalPending(_)
         | PipeCall::BrokerShutdown(_)
         | PipeCall::FingerprintsState(_) => None,
@@ -568,6 +569,7 @@ fn pipe_answer(method: Method, value: Value) -> Result<Answer, ClientError> {
         Method::EngineHello => Answer::BrokerHello(decode(name, value)?),
         Method::UninstallPrepare => Answer::Prepare(decode(name, value)?),
         Method::UninstallRun => Answer::Run(decode(name, value)?),
+        Method::UninstallStopWait => Answer::StopWait(decode(name, value)?),
         Method::UninstallObserved => Answer::Observed(decode(name, value)?),
         Method::UninstallWatch => Answer::Watch(decode(name, value)?),
         Method::LeftoversStored => Answer::Stored(decode(name, value)?),

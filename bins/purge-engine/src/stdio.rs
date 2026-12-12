@@ -27,6 +27,7 @@ pub mod uninstall;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -39,7 +40,8 @@ use purge_rpc::frame::{FrameError, FrameReader, FrameWriter, RequestId, Response
 use purge_rpc::methods::{
     HistoryIndex, IconsParams, InventoryChanges, MediumHello, ProgramDetails, ProgramParams,
     ProgramPatch, ProgramRef, ProgramRow, ProgramSize, ProgramsBatch, ProgramsParams,
-    ProgramsPatch, RunUserParams, ServerNotification, SizeReady, Started, StdioCall, VolumeCap,
+    ProgramsPatch, RunUserParams, ServerNotification, SizeReady, Started, StdioCall,
+    StopWaitResult, VolumeCap,
 };
 use purge_rpc::sets::{OUT_LIMIT, STDIO_IN_LIMIT, Transport};
 use purge_rpc::table::{self, CallSet, Dispatcher, Notify, Routed};
@@ -506,6 +508,25 @@ impl Cancellation {
     }
 }
 
+/// Shared post-exit ARP grace wait state between the reader thread and `uninstall.run_user`.
+#[derive(Debug, Clone, Default)]
+struct GraceWait {
+    in_grace: Arc<AtomicBool>,
+    stop_grace: Arc<AtomicBool>,
+}
+
+impl GraceWait {
+    fn request_stop(&self) {
+        if self.in_grace.load(Ordering::SeqCst) {
+            self.stop_grace.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn take_stopped(&self) -> bool {
+        self.stop_grace.swap(false, Ordering::SeqCst)
+    }
+}
+
 /// A `programs.list` reply that is already on the wire and still owes its patches.
 struct PendingList {
     /// The id of the request the patches belong to.
@@ -535,6 +556,7 @@ pub struct Server<'a> {
     run_options: RunOptions,
     extensions: Vec<Box<dyn Extension>>,
     cancellation: Cancellation,
+    grace_wait: GraceWait,
 }
 
 impl<'a> Server<'a> {
@@ -553,6 +575,7 @@ impl<'a> Server<'a> {
             run_options: RunOptions::default(),
             extensions: Vec::new(),
             cancellation: Cancellation::default(),
+            grace_wait: GraceWait::default(),
         }
     }
 
@@ -811,7 +834,7 @@ impl<'a> Server<'a> {
             .ok_or_else(|| gone_program(&params.program_id))?;
         let level = uninstall::Level::live()
             .map_err(|e| ErrorObject::runtime(format!("cannot read the token facts: {e}")))?;
-        let result = uninstall::handle_run_user_entry(
+        let result = uninstall::handle_run_user_entry_with(
             id,
             params,
             entry,
@@ -819,9 +842,17 @@ impl<'a> Server<'a> {
             self.host.as_mut(),
             &level,
             &self.run_options,
+            Some(&self.grace_wait.in_grace),
+            Some(&self.grace_wait.stop_grace),
             notify,
         )?;
         serde_json::to_value(result).map_err(|e| ErrorObject::runtime(e.to_string()))
+    }
+
+    fn stop_wait(&self) -> Result<Value, ErrorObject> {
+        let stopped = self.grace_wait.take_stopped();
+        serde_json::to_value(StopWaitResult { stopped })
+            .map_err(|e| ErrorObject::runtime(e.to_string()))
     }
 
     fn history(&self) -> Result<Value, ErrorObject> {
@@ -1032,6 +1063,7 @@ impl Dispatcher for Server<'_> {
             StdioCall::ProgramsIcons(params) => self.icons(id, &params, notify),
             StdioCall::UninstallRoute(params) => self.route(&params),
             StdioCall::UninstallRunUser(params) => self.run_user(id, &params, notify),
+            StdioCall::UninstallStopWait(_) => self.stop_wait(),
             StdioCall::KbList(_) => kb::list(),
         };
         // A `programs.list` that sent its reply still owes its patches; it stays cancellable until
@@ -1227,13 +1259,22 @@ enum Event {
     Failed(FrameError),
 }
 
-/// Reads lines and hands them to the request thread; `$/cancel` is acted on at once.
-fn read_loop<R: BufRead>(reader: R, sender: &Sender<Event>, cancellation: &Cancellation) {
+/// Reads lines and hands them to the request thread; `$/cancel` and `uninstall.stop_wait` act on
+/// their flags at once while a request runs.
+fn read_loop<R: BufRead>(
+    reader: R,
+    sender: &Sender<Event>,
+    cancellation: &Cancellation,
+    grace_wait: &GraceWait,
+) {
     let mut reader = FrameReader::new(reader, STDIO_IN_LIMIT);
     loop {
         match reader.read_line() {
             Ok(Some(line)) => match table::route::<StdioCall>(line) {
                 Routed::Call { id, call } => {
+                    if matches!(call, StdioCall::UninstallStopWait(_)) {
+                        grace_wait.request_stop();
+                    }
                     cancellation.seen(id, call.method().spec().cancellable);
                     if sender.send(Event::Call(id, call)).is_err() {
                         return;
@@ -1309,7 +1350,8 @@ pub fn serve<R: BufRead + Send, W: Write>(
     std::thread::scope(|scope| {
         let (sender, receiver) = std::sync::mpsc::channel();
         let cancellation = server.cancellation.clone();
-        scope.spawn(move || read_loop(reader, &sender, &cancellation));
+        let grace_wait = server.grace_wait.clone();
+        scope.spawn(move || read_loop(reader, &sender, &cancellation, &grace_wait));
         drive(receiver, writer, server)
     })
 }
@@ -1333,9 +1375,10 @@ pub fn serve_stdio(
         server.warm_from(warm_receiver);
         let (sender, receiver) = std::sync::mpsc::channel();
         let cancellation = server.cancellation.clone();
+        let grace_wait = server.grace_wait.clone();
         scope.spawn(move || {
             let stdin = std::io::stdin();
-            read_loop(stdin.lock(), &sender, &cancellation);
+            read_loop(stdin.lock(), &sender, &cancellation, &grace_wait);
         });
         drive(receiver, stdout, &mut server)
     })

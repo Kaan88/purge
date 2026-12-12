@@ -41,6 +41,7 @@
 //! (`program`). Anything that runs is a session this broker created, and a session id that is not in
 //! the tables is `gone` (`uninstall_session`).
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,7 +49,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use purge_engine::pipeline::{
-    self, Harvested, PipelineError, Sources, UninstallCommands, Uninstalled,
+    self, Harvested, PipelineError, Sources, UninstallCommands, UninstallHooks, Uninstalled,
 };
 use purge_exec::storage::{StorageError, StorageRoots};
 use purge_identity::kbdata::Kb;
@@ -64,7 +65,7 @@ use purge_rpc::methods::PipeCall;
 use purge_rpc::methods::{
     CoProduct, FingerprintSummary, ObservedParams, ObservedResult, PrepareResult, Prepared,
     ProgramsParams, Progress, Route, RunParams, RunResult, RunningProcess, ServerNotification,
-    StoredResult, UninstallerState, WatchParams, WatchResult, WatchState,
+    StopWaitResult, StoredResult, UninstallerState, WatchParams, WatchResult, WatchState,
 };
 use purge_rpc::table::CallSet;
 use purge_rpc::timing::TimingName;
@@ -92,8 +93,14 @@ pub struct RunRequest<'a> {
     pub fingerprint: &'a mut Fingerprint,
     /// The command to run, exactly as `prepare` reported it.
     pub command: &'a QuietCommand,
+    /// True when `command` is the quiet command; false for an interactive uninstaller.
+    pub quiet: bool,
     /// One call per pipeline progress line.
     pub progress: &'a mut dyn FnMut(&str),
+    /// Called on post-exit ARP grace wait transitions with the progress line and `grace_wait_secs`.
+    pub on_wait_line: Option<pipeline::WaitLine<'a>>,
+    /// Set by `uninstall.stop_wait` to end the post-exit ARP grace wait early.
+    pub stop_grace: Option<&'a AtomicBool>,
 }
 
 /// The machine behind the handler. The binary's [`LiveMachine`] reads the real registry, file system and
@@ -293,13 +300,27 @@ impl Machine for LiveMachine {
             host: LiveHost::new(),
             watch: request.watch,
         };
-        pipeline::uninstall_with_command(
+        let stop_flag = request.stop_grace;
+        let check_stop = move || stop_flag.is_some_and(|flag| flag.load(Ordering::SeqCst));
+        let mut on_wait_line = request.on_wait_line;
+        let mut forward_wait = |line: &str, grace_secs: Option<u64>| {
+            if let Some(cb) = on_wait_line.as_deref_mut() {
+                cb(line, grace_secs);
+            }
+        };
+        let mut hooks = UninstallHooks {
+            quiet: request.quiet,
+            on_wait_line: Some(&mut forward_wait),
+            stop_grace: stop_flag.map(|_| &check_stop as &dyn Fn() -> bool),
+        };
+        pipeline::uninstall_with_hooks(
             self.sources(),
             &mut host,
             &request.program.to_string(),
             Some(request.fingerprint),
             &self.options,
             request.command,
+            &mut hooks,
             request.progress,
         )
     }
@@ -570,6 +591,8 @@ impl<H> FlowHandler for H where
 pub struct Flow {
     machine: Arc<dyn Machine>,
     tracer: Option<Arc<dyn Tracer>>,
+    in_grace: AtomicBool,
+    stop_grace: AtomicBool,
 }
 
 impl Flow {
@@ -578,6 +601,8 @@ impl Flow {
         Flow {
             machine,
             tracer: None,
+            in_grace: AtomicBool::new(false),
+            stop_grace: AtomicBool::new(false),
         }
     }
 
@@ -587,6 +612,8 @@ impl Flow {
         Self {
             machine: Arc::new(LiveMachine::new(store.clone())),
             tracer: Some(Arc::new(LiveTracer(store))),
+            in_grace: AtomicBool::new(false),
+            stop_grace: AtomicBool::new(false),
         }
     }
 
@@ -595,6 +622,8 @@ impl Flow {
         Self {
             machine,
             tracer: Some(tracer),
+            in_grace: AtomicBool::new(false),
+            stop_grace: AtomicBool::new(false),
         }
     }
 
@@ -613,6 +642,7 @@ impl Flow {
         match call {
             PipeCall::UninstallPrepare(params) => prepare(self, ctx, &params),
             PipeCall::UninstallRun(params) => run(self, ctx, &params),
+            PipeCall::UninstallStopWait(_) => stop_wait(self),
             PipeCall::UninstallWatch(params) => watch(self, ctx, params),
             PipeCall::UninstallObserved(params) => observed(self, ctx, &params),
             PipeCall::LeftoversStored(params) => stored(self, ctx, &params),
@@ -667,6 +697,7 @@ impl<H: FlowHandler> NotifyProgress<'_, H> {
             phase: line.to_owned(),
             done: self.done,
             total: None,
+            grace_wait_secs: None,
         });
         if self.ctx.notify(&notification).is_err() {
             self.failed = true;
@@ -904,10 +935,14 @@ struct RunProgress<'a, H: FlowHandler> {
     program: ProgramId,
     done: u64,
     failed: bool,
+    in_grace: &'a AtomicBool,
 }
 
 impl<H: FlowHandler> RunProgress<'_, H> {
-    fn line(&mut self, line: &str) {
+    fn send(&mut self, line: &str, grace_wait_secs: Option<u64>) {
+        if let Some(secs) = grace_wait_secs {
+            self.in_grace.store(secs > 0, Ordering::SeqCst);
+        }
         if self.failed {
             return;
         }
@@ -918,12 +953,24 @@ impl<H: FlowHandler> RunProgress<'_, H> {
             phase: line.to_owned(),
             done: self.done,
             total: None,
+            grace_wait_secs,
         });
         if self.ctx.notify(&notification).is_err() {
             // A lost client ends the notifications; the run itself still finishes.
             self.failed = true;
         }
     }
+}
+
+/// `uninstall.stop_wait`: ends an active post-exit ARP grace wait early so the run checks what is
+/// left right away (never cancels or kills the uninstaller).
+fn stop_wait(flow: &Flow) -> Result<Value, ErrorObject> {
+    let stopped = flow.in_grace.load(Ordering::SeqCst);
+    if stopped {
+        flow.stop_grace.store(true, Ordering::SeqCst);
+    }
+    serde_json::to_value(StopWaitResult { stopped })
+        .map_err(|e| ErrorObject::runtime(e.to_string()))
 }
 
 /// `uninstall.run`: runs the session's own command in the broker, and only for a broker-route session,
@@ -1000,11 +1047,18 @@ fn run<H: FlowHandler>(
             .fingerprint
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut progress = RunProgress {
+        flow.in_grace.store(false, Ordering::SeqCst);
+        flow.stop_grace.store(false, Ordering::SeqCst);
+        let progress = RefCell::new(RunProgress {
             ctx,
             program: program.clone(),
             done: 0,
             failed: false,
+            in_grace: &flow.in_grace,
+        });
+        let mut plain_progress = |line: &str| progress.borrow_mut().send(line, None);
+        let mut wait_progress = |line: &str, grace_wait_secs: Option<u64>| {
+            progress.borrow_mut().send(line, grace_wait_secs);
         };
         let watching = params.watch && flow.tracer.is_some();
         let mut watch = RunWatch {
@@ -1028,8 +1082,13 @@ fn run<H: FlowHandler>(
             program: &program,
             fingerprint: &mut fingerprint,
             command: &command,
-            progress: &mut |line| progress.line(line),
+            quiet: params.quiet,
+            progress: &mut plain_progress,
+            on_wait_line: Some(&mut wait_progress),
+            stop_grace: Some(&flow.stop_grace),
         });
+        flow.in_grace.store(false, Ordering::SeqCst);
+        flow.stop_grace.store(false, Ordering::SeqCst);
         let capture = if result.is_err() && watching {
             Err(TraceReason::Failed)
         } else {
@@ -1055,6 +1114,7 @@ fn run<H: FlowHandler>(
         outcome: doc.outcome,
         verify_gone: doc.verify_gone,
         trace: Some(trace),
+        pending_reboot: uninstalled.report.pending_reboot,
     })
     .map_err(|e| ErrorObject::runtime(e.to_string()))
 }

@@ -1444,6 +1444,7 @@ fn the_waiting_state_says_when_the_second_prompt_is_the_one_to_confirm() {
         phase: DELETE_AFTER_PHASE.into(),
         done: 1,
         total: Some(1),
+        grace_wait_secs: None,
     });
     assert_eq!(calls, [LeftoversCall::AllowForeground]);
     assert!(

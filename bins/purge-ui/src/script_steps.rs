@@ -5149,6 +5149,7 @@ pub fn steps() -> Vec<Step> {
     scroll_state::add_steps(&mut s);
     scroll_review::add_steps(&mut s);
     s.extend(removed_review_idle_steps());
+    s.extend(arp_wait_steps());
     s
 }
 
@@ -17605,6 +17606,221 @@ fn removed_review_idle_steps() -> Vec<Step> {
                 Ok("emptied removed group and moved focus to Programs list".into())
             },
             settle: 400,
+            early: false,
+        },
+    ]
+}
+
+/// Hidden walk steps covering the post-exit ARP grace wait, the "Stop waiting" button, and the
+/// "Removal finishes after restart" mark on the Programs list.
+fn arp_wait_steps() -> Vec<Step> {
+    use purge_ui_model::pipeline::{UninstallStep, strings as pstrings};
+    use purge_ui_model::programs::strings as prog_strings;
+    use std::sync::atomic::Ordering;
+
+    vec![
+        Step {
+            name: "arp-wait-select",
+            act: |app, cx| {
+                app.go(Page::Programs);
+                app.view.list.jump_top();
+                let pick = app
+                    .model
+                    .programs
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, at)| {
+                        let p = &app.model.programs.all[**at];
+                        !p.removed
+                            && app.model.programs.page.no_uninstaller(&p.id).is_none()
+                            && !purge_client::sample::sample_medium(&p.id)
+                    })
+                    .map(|(row, at)| (row, app.model.programs.all[*at].id.to_string()));
+                if let Some((row, id_str)) = pick {
+                    app.note = id_str;
+                    click_row(app, cx, row);
+                }
+            },
+            check: |app| {
+                want(
+                    !app.note.is_empty(),
+                    "picked a runnable broker-route program",
+                )?;
+                has(app, "DUninstallButton")?;
+                want(
+                    enabled(app, "DUninstallButton"),
+                    "DUninstallButton enabled before uninstall",
+                )?;
+                Ok(format!("selected {}", app.note))
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "arp-wait-confirm",
+            act: |app, cx| {
+                crate::sample_broker::WAIT_ARP_GRACE.store(true, Ordering::Relaxed);
+                crate::sample_broker::WAIT_ARP_REBOOT.store(true, Ordering::Relaxed);
+                app.click(cx, id("DUninstallButton"));
+            },
+            check: |app| {
+                want(
+                    app.model.flow.confirm.is_some(),
+                    "confirmation dialog opened",
+                )?;
+                has(app, "ConfirmUninstallButton")?;
+                Ok("confirm open".into())
+            },
+            settle: 1800,
+            early: false,
+        },
+        Step {
+            name: "arp-wait-waiting-state",
+            act: |app, cx| {
+                app.click(cx, id("ConfirmUninstallButton"));
+            },
+            check: |app| {
+                want(app.model.page == Page::Pipeline, "on Uninstall page")?;
+                let c = app.model.flow.page.controller();
+                want(
+                    c.arp_wait_secs() == Some(180),
+                    format!(
+                        "expected arp_wait_secs=Some(180), got {:?}",
+                        c.arp_wait_secs()
+                    ),
+                )?;
+                let step3 = label_of_id(app, Id("Step", 3));
+                want(
+                    step3 == "Uninstaller finished, in progress",
+                    format!("Step_3 read {step3:?}"),
+                )?;
+                let wait_text = label_of(app, "ArpWaitText");
+                want(
+                    wait_text.contains(pstrings::WAIT_ARP_BANNER),
+                    format!("ArpWaitText read {wait_text:?}"),
+                )?;
+                want(
+                    label_of(app, "CommandTitle") == "Command Purge ran",
+                    format!("CommandTitle read {:?}", label_of(app, "CommandTitle")),
+                )?;
+                has(app, "StopWaitingButton")?;
+                want(
+                    enabled(app, "StopWaitingButton"),
+                    "StopWaitingButton enabled while waiting",
+                )?;
+                Ok("waiting state and Stop waiting button visible".into())
+            },
+            settle: 9000,
+            early: true,
+        },
+        Step {
+            name: "arp-wait-stop-ends-grace",
+            act: |app, cx| {
+                app.click(cx, id("StopWaitingButton"));
+            },
+            check: |app| {
+                want(app.model.page == Page::Pipeline, "still on Uninstall page")?;
+                let c = app.model.flow.page.controller();
+                want(
+                    c.arp_wait_secs().is_none(),
+                    format!("grace wait should have ended, got {:?}", c.arp_wait_secs()),
+                )?;
+                want(
+                    app.ctl(id("StopWaitingButton")).is_none(),
+                    "StopWaitingButton gone once wait ended",
+                )?;
+                want(
+                    c.detail_of(UninstallStep::CheckGone) == Some(pstrings::PARTS_REMAIN_REBOOT),
+                    format!(
+                        "CheckGone detail was {:?}",
+                        c.detail_of(UninstallStep::CheckGone)
+                    ),
+                )?;
+                let bars = bar_texts(app);
+                want(
+                    bars.iter()
+                        .any(|b| b.starts_with(pstrings::REBOOT_FINISHES_TITLE)),
+                    format!("reboot bar missing: {bars:?}"),
+                )?;
+                want(
+                    c.is_asking() || app.model.flow.leftovers.phase() == LeftoversPhase::Review,
+                    format!(
+                        "expected Ask bar or Review after Stop waiting, is_asking={} phase={:?}",
+                        c.is_asking(),
+                        app.model.flow.leftovers.phase()
+                    ),
+                )?;
+                Ok("Stop waiting ended grace wait early and showed reboot-pending check".into())
+            },
+            settle: 6000,
+            early: true,
+        },
+        Step {
+            name: "arp-wait-forced-review",
+            act: |app, cx| {
+                find_leftovers_if_asked(app, cx);
+            },
+            check: |app| {
+                want(app.model.page == Page::Pipeline, "on Uninstall review")?;
+                let l = &app.model.flow.leftovers;
+                want(
+                    l.phase() == LeftoversPhase::Review,
+                    format!("expected Review after Find leftovers, got {:?}", l.phase()),
+                )?;
+                want(
+                    l.selected_count() == 0,
+                    format!("forced scan preselects nothing, got {}", l.selected_count()),
+                )?;
+                Ok("forced leftovers review opened with nothing pre-selected".into())
+            },
+            settle: 6000,
+            early: true,
+        },
+        Step {
+            name: "arp-wait-programs-marks-pending-reboot",
+            act: |app, _| {
+                app.go(Page::Programs);
+                if let Ok(pid) = app.note.parse::<purge_model::ProgramId>() {
+                    let r = app.model.programs.page.inspect(&pid);
+                    app.model.programs.take(r);
+                }
+            },
+            check: |app| {
+                want(app.model.page == Page::Programs, "on Programs page")?;
+                let pid: purge_model::ProgramId = app.note.parse().map_err(|_| "bad program id")?;
+                want(
+                    app.model.programs.page.is_pending_reboot(&pid),
+                    "program marked pending reboot",
+                )?;
+                let at = app.model.programs.index_of(&pid).ok_or("program missing")?;
+                let p = &app.model.programs.all[at];
+                want(
+                    p.sub == prog_strings::REMOVAL_FINISHES_AFTER_RESTART,
+                    format!("row sub was {:?}", p.sub),
+                )?;
+                want(
+                    p.chip.text == prog_strings::PENDING_REBOOT_CHIP,
+                    format!("row chip was {:?}", p.chip),
+                )?;
+                want(
+                    app.ctl(id("DUninstallButton")).is_some_and(|c| c.disabled),
+                    "DUninstallButton must be disabled for pending-reboot program",
+                )?;
+                want(
+                    label_of(app, "DNoUninstallerText")
+                        == prog_strings::REMOVAL_FINISHES_AFTER_RESTART,
+                    format!(
+                        "DNoUninstallerText read {:?}",
+                        label_of(app, "DNoUninstallerText")
+                    ),
+                )?;
+                Ok(
+                    "Programs list marked Removal finishes after restart and disabled Uninstall"
+                        .into(),
+                )
+            },
+            settle: 600,
             early: false,
         },
     ]

@@ -156,6 +156,8 @@ pub struct RunStamps {
     pub log: Vec<String>,
     /// When the uninstaller step became busy; `None` while it is not.
     pub run_since: Option<std::time::Instant>,
+    /// When the post-exit ARP grace wait began; `None` outside that wait.
+    pub wait_since: Option<std::time::Instant>,
     /// "HH:MM" when the program was confirmed gone.
     pub gone_at: Option<String>,
     /// When the scan began, and how long it took in seconds.
@@ -176,6 +178,7 @@ impl RunStamps {
             program: String::new(),
             log: Vec::new(),
             run_since: None,
+            wait_since: None,
             gone_at: None,
             scan_since: None,
             scan_took: None,

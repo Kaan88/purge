@@ -289,6 +289,7 @@ fn execute_plan<H: FlowHandler>(
             phase: phase.to_owned(),
             done,
             total: Some(total),
+            grace_wait_secs: None,
         }));
     };
     let progress = |event: &ExecProgress<'_>| match event {
@@ -327,6 +328,7 @@ fn execute_plan<H: FlowHandler>(
             phase: DELETE_AFTER_PHASE.to_owned(),
             done: finished.get(),
             total: Some(total),
+            grace_wait_secs: None,
         }));
         result.delete_after = Some(delete_after(&output.session));
     }

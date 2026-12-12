@@ -1037,6 +1037,7 @@ fn the_detail_pane_and_bars_say_what_the_page_does() {
         phase: "Putting back 1 of 21".into(),
         done: 1,
         total: Some(21),
+        grace_wait_secs: None,
     });
     assert_eq!(model.waiting(), Some("Putting back 1 of 21"));
     assert_eq!(model.bars()[0].severity, Severity::Informational);

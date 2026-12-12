@@ -201,6 +201,12 @@ pub struct UninstallPageView {
     /// The run waits for the Purge security prompt: nothing has started, so the run is the
     /// user's turn (no "running", no elapsed time, no moving bar).
     pub awaiting_prompt: bool,
+    /// Post-exit ARP grace wait: `Some(grace_secs)` after the uninstaller process tree finished
+    /// while the ARP entry stayed, until Windows removes it, the grace elapses, or the user stops
+    /// waiting.
+    pub arp_wait_secs: Option<u64>,
+    /// True once the user clicked "Stop waiting" during the post-exit ARP grace wait.
+    pub stopping_wait: bool,
     /// M5: the watch line of the Run step (AutomationId `TraceStatusText`); `None` hides it.
     pub trace_text: Option<String>,
     /// The running card.
@@ -590,6 +596,7 @@ impl UninstallPage {
         let now = if c.is_busy() {
             match c.current_step() {
                 UninstallStep::Record => strings::NOW_RECORDING,
+                UninstallStep::Run if c.arp_wait_secs().is_some() => strings::NOW_WAITING_WINDOWS,
                 UninstallStep::Run if c.quiet() => strings::RUNNING_QUIET,
                 UninstallStep::Run | UninstallStep::CheckGone => strings::RUNNING,
                 UninstallStep::FindLeftovers | UninstallStep::Ready => strings::NOW_SCANNING,
@@ -663,6 +670,16 @@ impl UninstallPage {
         self.controller.set_start_values(start);
         self.force
             .set_restore_point(start.restore_point_without_box());
+    }
+
+    /// "Stop waiting": ends the post-exit ARP grace wait early so the run checks what is left
+    /// right away (never cancels or kills the uninstaller).
+    pub fn stop_waiting(&mut self, env: PageEnv) -> Vec<PageRequest> {
+        if self.forcing {
+            return vec![];
+        }
+        let requests = self.controller.stop_waiting();
+        self.after(requests, env)
     }
 
     /// A bar's "Find leftovers". Waits while a removed program's check has the broker.
@@ -1041,10 +1058,11 @@ impl UninstallPage {
             // prompt (UI_TODO 2026-12-04 step 4 item 3).
             strings::route_detail(
                 route,
-                matches!(
-                    c.state_of(UninstallStep::Run),
-                    StepState::Done | StepState::Warning | StepState::Failed
-                ),
+                c.arp_wait_secs().is_some()
+                    || matches!(
+                        c.state_of(UninstallStep::Run),
+                        StepState::Done | StepState::Warning | StepState::Failed
+                    ),
             )
         } else if c.launch_state() == Some(LaunchState::Cancelled) {
             strings::ROUTE_NOT_GIVEN.to_owned()
@@ -1078,6 +1096,8 @@ impl UninstallPage {
             signer: strings::signer_text(c.signer()),
             steps: self.steps(),
             awaiting_prompt: c.awaiting_prompt(),
+            arp_wait_secs: c.arp_wait_secs(),
+            stopping_wait: c.is_stopping_wait(),
             trace_text: c.watch().text(),
             running: self.running_card(env),
             quiet_row: c.quiet_available(),
@@ -1199,6 +1219,8 @@ impl UninstallPage {
             signer: String::new(),
             steps,
             awaiting_prompt: false,
+            arp_wait_secs: None,
+            stopping_wait: false,
             // A forced removal runs no uninstaller: nothing is watched.
             trace_text: None,
             running: None,

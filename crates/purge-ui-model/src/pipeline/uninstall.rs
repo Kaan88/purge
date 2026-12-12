@@ -388,6 +388,12 @@ pub enum PipelineRequest {
         /// Run the quiet command.
         quiet: bool,
     },
+    /// `uninstall.stop_wait`: end the post-exit ARP grace wait early on the route running the
+    /// uninstaller (`Route::Broker` or `Route::Medium`). Never cancels or kills the uninstaller.
+    StopWait {
+        /// Which side runs the uninstaller.
+        route: Route,
+    },
     /// `uninstall.observed {session_id, outcome}` over the broker; answer with
     /// [`UninstallController::on_observed`].
     Observed {
@@ -437,12 +443,16 @@ pub enum PipelineRequest {
     },
     /// The uninstaller ran and the broker checked the program, before the leftover scan. `removed` is
     /// true when the uninstaller succeeded and the broker confirmed the program gone: Purge removed it, so
-    /// the Programs page drops it and the engine forgets it. Either way the list is read again.
+    /// the Programs page drops it and the engine forgets it. When `pending_reboot` is true (and not
+    /// `removed`), the Programs page marks the entry "Removal finishes after restart" until it disappears.
+    /// Either way the list is read again.
     RunEnded {
         /// The program.
         target: UninstallTarget,
         /// Purge removed it.
         removed: bool,
+        /// The ARP entry stayed because the uninstaller finishes its removal after a restart.
+        pending_reboot: bool,
     },
     /// The scan is in ([`UninstallController::completed_outcome`]); the page hands it to the leftovers page.
     Completed(UninstallOutcome),
@@ -509,6 +519,11 @@ pub struct UninstallController {
     /// The broker's `uninstall.run` was asked and nothing of it has reported yet: its security
     /// prompt is up (or about to be) and the uninstaller has not started.
     prompt_open: bool,
+    /// Post-exit ARP grace wait: `Some(grace_secs)` after the uninstaller process tree exited while
+    /// the ARP entry stayed, until the wait ends or the run completes.
+    arp_wait_secs: Option<u64>,
+    /// True once the user clicked "Stop waiting" during the current ARP grace wait.
+    stop_wait_sent: bool,
     /// M5: the watch of the run on screen.
     watch: WatchStatus,
     /// The run's log, oldest first ([`UninstallController::log`]).
@@ -554,6 +569,8 @@ impl UninstallController {
             detached: false,
             waiting: None,
             prompt_open: false,
+            arp_wait_secs: None,
+            stop_wait_sent: false,
             watch: WatchStatus::Unknown,
             log: Vec::new(),
         }
@@ -695,6 +712,20 @@ impl UninstallController {
     /// user's turn, with no elapsed time and no moving bar.
     pub fn awaiting_prompt(&self) -> bool {
         self.prompt_open && self.waiting == Some(Waiting::Run)
+    }
+
+    /// Maximum seconds Purge is waiting for Windows to remove the program from the installed list
+    /// after its uninstaller exited; `None` while the uninstaller is still running or at any other
+    /// stage.
+    pub fn arp_wait_secs(&self) -> Option<u64> {
+        matches!(self.waiting, Some(Waiting::Run | Waiting::RunUser { .. }))
+            .then_some(self.arp_wait_secs)
+            .flatten()
+    }
+
+    /// True once the user clicked "Stop waiting" during the post-exit ARP grace wait.
+    pub fn is_stopping_wait(&self) -> bool {
+        self.arp_wait_secs().is_some() && self.stop_wait_sent
     }
 
     /// True while the confirm dialog is open.
@@ -859,6 +890,27 @@ impl UninstallController {
         let mut out = vec![];
         self.find_leftovers(true, &mut out);
         out
+    }
+
+    /// "Stop waiting": asks the broker or engine to end the post-exit ARP grace wait early so the
+    /// run continues to Checked gone right away (ArpStayed path; never cancels or kills the
+    /// uninstaller).
+    pub fn stop_waiting(&mut self) -> Vec<PipelineRequest> {
+        if self.arp_wait_secs().is_none() || self.stop_wait_sent {
+            return vec![];
+        }
+        let route = match self.waiting {
+            Some(Waiting::Run) => Route::Broker,
+            Some(Waiting::RunUser { .. }) => Route::Medium,
+            _ => return vec![],
+        };
+        self.stop_wait_sent = true;
+        self.log_line(
+            LogSource::Purge,
+            strings::LOG_STOP_WAITING.to_owned(),
+            false,
+        );
+        vec![PipelineRequest::StopWait { route }]
     }
 
     /// Starts again from the broker: a dead link is closed and a fresh one is launched (UAC again).
@@ -1041,6 +1093,15 @@ impl UninstallController {
                     self.log_watch();
                     return;
                 }
+                if let Some(secs) = progress.grace_wait_secs {
+                    if secs > 0 {
+                        self.arp_wait_secs = Some(secs);
+                        self.stop_wait_sent = false;
+                    } else {
+                        self.arp_wait_secs = None;
+                        self.stop_wait_sent = false;
+                    }
+                }
                 UninstallStep::Run
             }
             Some(Waiting::Scan) => UninstallStep::FindLeftovers,
@@ -1141,6 +1202,8 @@ impl UninstallController {
             return vec![];
         }
         self.waiting = None;
+        self.arp_wait_secs = None;
+        self.stop_wait_sent = false;
         let mut out = vec![];
         let result = match result {
             Ok(r) => r,
@@ -1195,8 +1258,11 @@ impl UninstallController {
         let detail = exit_detail(result.exit_code, self.quiet);
         self.set_step(UninstallStep::Run, StepState::Done, Some(detail));
         let gone = result.verify_gone.is_passed();
-        self.check_gone(gone, &mut out);
-        if result.outcome == RunOutcome::SuccessReboot || result.exit_code == Some(3010) {
+        let reboot_code =
+            result.outcome == RunOutcome::SuccessReboot || result.exit_code == Some(3010);
+        let pending_reboot = !gone && (result.pending_reboot || reboot_code);
+        self.check_gone(gone, pending_reboot, &mut out);
+        if gone && reboot_code {
             self.add_notice(restart_notice());
         }
         self.after_run(!gone, &mut out);
@@ -1245,6 +1311,8 @@ impl UninstallController {
             return vec![];
         };
         self.waiting = None;
+        self.arp_wait_secs = None;
+        self.stop_wait_sent = false;
         let result = match result {
             Ok(r) => r,
             Err(error) => {
@@ -1318,19 +1386,22 @@ impl UninstallController {
         let mut out = vec![];
         let failed = is_failed(run.outcome);
         let gone = observed.verify_gone.is_passed();
+        let reboot_code = run.outcome == RunOutcome::SuccessReboot || run.exit_code == Some(3010);
+        let pending_reboot = !failed && !gone && (run.pending_reboot || reboot_code);
         if let Some(target) = self.target.clone() {
             out.push(PipelineRequest::RunEnded {
                 target,
                 removed: gone && !failed,
+                pending_reboot,
             });
         }
-        self.mark_gone(gone);
+        self.mark_gone(gone, pending_reboot);
         if failed {
             self.on_uninstall_failed(run.exit_code);
             self.end();
             return out;
         }
-        if run.outcome == RunOutcome::SuccessReboot {
+        if gone && reboot_code {
             self.add_notice(restart_notice());
         }
         self.after_run(!gone, &mut out);
@@ -1515,6 +1586,8 @@ impl UninstallController {
         let session_id = prepared.session_id;
         let medium = prepared.route == Route::Medium;
         self.current_step = UninstallStep::Run;
+        self.arp_wait_secs = None;
+        self.stop_wait_sent = false;
         // M5: until the broker says otherwise, the run is watched when the switch is on.
         self.watch = match self.start.watch {
             Some(true) => WatchStatus::Watching,
@@ -1614,17 +1687,18 @@ impl UninstallController {
         }
     }
 
-    fn check_gone(&mut self, gone: bool, out: &mut Vec<PipelineRequest>) {
+    fn check_gone(&mut self, gone: bool, pending_reboot: bool, out: &mut Vec<PipelineRequest>) {
         if let Some(target) = self.target.clone() {
             out.push(PipelineRequest::RunEnded {
                 target,
                 removed: gone,
+                pending_reboot: pending_reboot && !gone,
             });
         }
-        self.mark_gone(gone);
+        self.mark_gone(gone, pending_reboot);
     }
 
-    fn mark_gone(&mut self, gone: bool) {
+    fn mark_gone(&mut self, gone: bool, pending_reboot: bool) {
         self.set_step(
             UninstallStep::CheckGone,
             if gone {
@@ -1634,16 +1708,26 @@ impl UninstallController {
             },
             Some(if gone {
                 strings::CONFIRMED_GONE.into()
+            } else if pending_reboot {
+                strings::PARTS_REMAIN_REBOOT.into()
             } else {
                 strings::PARTS_REMAIN.into()
             }),
         );
         if !gone {
-            self.add_notice(UninstallNotice::new(
-                NoticeKind::Warning,
-                strings::STILL_INSTALLED_TITLE,
-                strings::STILL_INSTALLED_MESSAGE,
-            ));
+            if pending_reboot {
+                self.add_notice(UninstallNotice::new(
+                    NoticeKind::Info,
+                    strings::REBOOT_FINISHES_TITLE,
+                    strings::REBOOT_FINISHES_MESSAGE,
+                ));
+            } else {
+                self.add_notice(UninstallNotice::new(
+                    NoticeKind::Warning,
+                    strings::STILL_INSTALLED_TITLE,
+                    strings::STILL_INSTALLED_MESSAGE,
+                ));
+            }
         }
     }
 
@@ -1814,6 +1898,8 @@ impl UninstallController {
     fn end(&mut self) {
         self.busy = false;
         self.waiting = None;
+        self.arp_wait_secs = None;
+        self.stop_wait_sent = false;
     }
 
     fn fail_running_step(&mut self) {
@@ -1830,6 +1916,8 @@ impl UninstallController {
         self.restore_point = self.start.restore_point;
         self.retry = RetryStage::None;
         self.waiting = None;
+        self.arp_wait_secs = None;
+        self.stop_wait_sent = false;
         self.active_step = None;
         self.notices.clear();
         self.command = None;

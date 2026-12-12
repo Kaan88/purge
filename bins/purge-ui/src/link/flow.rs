@@ -48,6 +48,7 @@ pub enum Call {
     Route,
     Run,
     RunUser,
+    StopWait,
     /// `uninstall.watch` (M5, medium route).
     Watch,
     Observed,
@@ -541,6 +542,24 @@ impl Link {
                 }
                 page.on_run_user(Err(no_engine()), env)
             }
+            PipelineRequest::StopWait { route } => {
+                match route {
+                    purge_rpc::methods::Route::Broker => {
+                        self.broker_call(
+                            Owner::Pipeline,
+                            PipeCall::UninstallStopWait(purge_rpc::methods::NoParams {}),
+                            Call::StopWait,
+                        );
+                    }
+                    purge_rpc::methods::Route::Medium => {
+                        let _ = self.engine_call(
+                            StdioCall::UninstallStopWait(purge_rpc::methods::NoParams {}),
+                            Pending::Flow(Call::StopWait),
+                        );
+                    }
+                }
+                return;
+            }
             PipelineRequest::Observed {
                 session_id,
                 outcome,
@@ -593,12 +612,23 @@ impl Link {
             }
             // The page shows the bar; the window has nothing to undo.
             PipelineRequest::AdminPromptCancelled { .. } => return,
-            PipelineRequest::RunEnded { target, removed } => {
+            PipelineRequest::RunEnded {
+                target,
+                removed,
+                pending_reboot,
+            } => {
                 let pr = &mut model.programs;
+                if pending_reboot && !removed {
+                    pr.page.mark_pending_reboot(&target.program_id);
+                    pr.sync();
+                }
                 if self.mode == Mode::Live {
                     let r = pr.page.on_uninstall_run_ended(&target.program_id, removed);
                     pr.take(r);
-                } else if removed && let Some(at) = pr.index_of(&target.program_id) {
+                } else if removed
+                    && !pending_reboot
+                    && let Some(at) = pr.index_of(&target.program_id)
+                {
                     // The sample engine keeps its list: the row is marked removed as the real
                     // list would drop it.
                     pr.pretend_removed(at);
@@ -737,6 +767,7 @@ impl Link {
                 let r = page.on_run_user(Err(failure(r)), env);
                 model.flow.take(r);
             }
+            (Call::StopWait, _) => {}
             (Call::Watch, Ok(Answer::Watch(p))) => {
                 let r = page.on_watch(Ok(p), env);
                 model.flow.take(r);

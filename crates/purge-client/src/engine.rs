@@ -280,6 +280,7 @@ fn params_of(request: &StdioCall) -> Value {
         | StdioCall::ProgramsList(p)
         | StdioCall::InventoryChanges(p)
         | StdioCall::HistoryIndex(p)
+        | StdioCall::UninstallStopWait(p)
         | StdioCall::KbList(p) => json(p),
         StdioCall::ProgramsGet(p) | StdioCall::UninstallRoute(p) => json(p),
         StdioCall::ProgramsIcons(p) => json(p),
@@ -306,6 +307,7 @@ fn answer(m: Method, result: Result<Value, ClientError>) -> Result<Answer, Clien
         Method::HistoryIndex => Answer::HistoryIndex(decode(method, v)?),
         Method::UninstallRoute => Answer::Route(decode(method, v)?),
         Method::UninstallRunUser => Answer::RunUser(decode(method, v)?),
+        Method::UninstallStopWait => Answer::StopWait(decode(method, v)?),
         Method::KbList => Answer::KbList(decode(method, v)?),
         _ => {
             return Err(ClientError::BadReply(format!(

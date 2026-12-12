@@ -924,6 +924,7 @@ pub(crate) fn refresh<H: FlowHandler>(
             phase: format!("Recording {} of {total}: {}", done + 1, program.name),
             done,
             total: Some(total),
+            grace_wait_secs: None,
         });
         ctx.notify(&notification).is_ok()
     };

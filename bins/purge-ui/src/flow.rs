@@ -461,6 +461,13 @@ impl Model {
         self.flow.take(r);
     }
 
+    /// "Stop waiting": ends the post-exit ARP grace wait early so the run checks what is left.
+    pub fn flow_stop_waiting(&mut self) {
+        let env = self.flow_env();
+        let r = self.flow.page.stop_waiting(env);
+        self.flow.take(r);
+    }
+
     /// The first-elevation explanation's Continue (true) or "Not now".
     pub fn flow_elevation(&mut self, go: bool) {
         self.flow.elevation.answer(go);

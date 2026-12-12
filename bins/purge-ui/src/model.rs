@@ -1405,7 +1405,28 @@ impl Model {
                     self.programs.page.uninstall_targets()
                 };
                 if targets.is_empty() {
-                    Err(SELECT_FIRST.into())
+                    let pending = if shown {
+                        self.programs
+                            .page
+                            .current()
+                            .is_some_and(|id| self.programs.page.is_pending_reboot(id))
+                    } else {
+                        self.programs
+                            .page
+                            .ticked()
+                            .iter()
+                            .any(|id| self.programs.page.is_pending_reboot(id))
+                            || self
+                                .programs
+                                .page
+                                .current()
+                                .is_some_and(|id| self.programs.page.is_pending_reboot(id))
+                    };
+                    if pending {
+                        Err(program_strings::REMOVAL_FINISHES_AFTER_RESTART.into())
+                    } else {
+                        Err(SELECT_FIRST.into())
+                    }
                 } else if self.open_uninstall(targets) {
                     Ok(())
                 } else if self.flow.page.is_busy() {

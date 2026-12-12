@@ -134,6 +134,11 @@ const GLYPHS: [StageGlyph; 6] = [
 pub const RUN_LABEL_PROMPT: &str = "Uninstaller";
 /// The run stage's line while the security prompt is up (the command card says the code).
 pub const RUN_DETAIL_PROMPT: &str = "Waiting for your OK";
+/// The run stage's label while waiting for Windows to remove the program from the installed list
+/// after the uninstaller process tree has exited.
+pub const RUN_LABEL_WAITING: &str = "Uninstaller finished";
+/// The run stage's line while waiting for Windows to remove the program from the installed list.
+pub const RUN_DETAIL_WAITING: &str = "Waiting for Windows to update its list";
 
 /// The review stage's line after an interrupted move: the result is not known.
 pub const REVIEW_INTERRUPTED: &str = "Interrupted · result unknown";
@@ -243,6 +248,19 @@ pub fn stages(
                 state: StageState::Current,
                 detail: Some(RUN_DETAIL_PROMPT.to_owned()),
             }
+        } else if view.arp_wait_secs.is_some() && state(UninstallStep::Run) == StepState::Active {
+            // The uninstaller process tree has finished; Purge waits for Windows to update its list.
+            Stage {
+                kind: StageKind::Step(UninstallStep::Run),
+                label: RUN_LABEL_WAITING,
+                glyph: GLYPHS[2],
+                state: StageState::Busy,
+                detail: Some(if view.stopping_wait {
+                    strings::STOPPING_WAIT.to_owned()
+                } else {
+                    RUN_DETAIL_WAITING.to_owned()
+                }),
+            }
         } else {
             plain(2, UninstallStep::Run)
         },
@@ -328,6 +346,18 @@ mod tests {
         v.awaiting_prompt = false;
         let s = stages(&v, false, true, true, ReviewStage::NotYet);
         assert_eq!((s[2].state, s[2].label), (StageState::Busy, LABELS[2]));
+
+        // Once the uninstaller exits and Purge waits for the ARP entry, stage 3 switches to the
+        // waiting state.
+        v.arp_wait_secs = Some(180);
+        let s = stages(&v, false, false, false, ReviewStage::NotYet);
+        assert_eq!(s[2].state, StageState::Busy);
+        assert_eq!(s[2].label, RUN_LABEL_WAITING);
+        assert_eq!(s[2].detail.as_deref(), Some(RUN_DETAIL_WAITING));
+
+        v.stopping_wait = true;
+        let s = stages(&v, false, false, false, ReviewStage::NotYet);
+        assert_eq!(s[2].detail.as_deref(), Some(strings::STOPPING_WAIT));
     }
 
     #[test]

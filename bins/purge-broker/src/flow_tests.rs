@@ -145,6 +145,8 @@ pub(crate) struct ScriptedRun {
     pub(crate) outcome: RunOutcome,
     pub(crate) exit_code: Option<u32>,
     pub(crate) verify: VerifyGone,
+    pub(crate) wait_for_stop_grace: bool,
+    pub(crate) pending_reboot: bool,
 }
 
 impl Default for ScriptedRun {
@@ -153,6 +155,8 @@ impl Default for ScriptedRun {
             outcome: RunOutcome::Success,
             exit_code: Some(0),
             verify: VerifyGone::new(true, true, true),
+            wait_for_stop_grace: false,
+            pending_reboot: false,
         }
     }
 }
@@ -234,6 +238,35 @@ impl Machine for FixtureMachine {
             .push(request.command.to_command_line());
         (request.progress)("uninstall: scripted");
         let script = *self.scripted.lock().unwrap();
+        if script.wait_for_stop_grace {
+            if let Some(cb) = request.on_wait_line.as_deref_mut() {
+                cb(
+                    "The uninstaller has finished. Waiting up to 3 minutes for Windows to remove \
+                     Purge Test App from the installed programs list.",
+                    Some(180),
+                );
+            }
+            let deadline = std::time::Instant::now() + SECS;
+            while std::time::Instant::now() < deadline {
+                if request
+                    .stop_grace
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if let Some(cb) = request.on_wait_line.as_deref_mut() {
+                cb(
+                    if script.pending_reboot {
+                        "The uninstaller finishes after a restart. Purge checks what is left anyway."
+                    } else {
+                        "Stopped waiting after 1 s; Purge checks what is left anyway."
+                    },
+                    Some(0),
+                );
+            }
+        }
         if let Some(watch) = &mut request.watch {
             watch.end(if script.outcome == RunOutcome::TimedOut {
                 WaitEnd::TimedOut
@@ -266,13 +299,22 @@ impl Machine for FixtureMachine {
                 ran_as: RanAs::Elevated,
                 should_run_medium: false,
             },
-            wait_end: WaitEnd::Settled,
+            wait_end: if script.wait_for_stop_grace {
+                WaitEnd::ArpStayed
+            } else {
+                WaitEnd::Settled
+            },
             verify: VerifyGoneCheck {
-                arp: ExistsState::Absent,
+                arp: if script.verify.arp_gone {
+                    ExistsState::Absent
+                } else {
+                    ExistsState::Present
+                },
                 msi: MsiCheck::NoProductCode,
                 exes: Vec::new(),
                 result: script.verify,
             },
+            pending_reboot: script.pending_reboot,
             warnings: Vec::new(),
         };
         Ok(pipeline::Uninstalled {
@@ -964,6 +1006,7 @@ fn a_failed_uninstaller_offers_a_forced_scan_with_nothing_preselected() {
         outcome: RunOutcome::Failed,
         exit_code: Some(1603),
         verify: VerifyGone::new(false, true, false),
+        ..ScriptedRun::default()
     });
     let c = b.client();
     let prepare = prepared(&c, 2, &[broker_id()]);
@@ -991,6 +1034,7 @@ fn a_failed_uninstaller_is_forced_even_when_the_program_is_gone() {
         outcome: RunOutcome::Failed,
         exit_code: Some(1),
         verify: VerifyGone::new(true, true, true),
+        ..ScriptedRun::default()
     });
     let c = b.client();
     let prepare = prepared(&c, 2, &[broker_id()]);
@@ -1102,6 +1146,7 @@ fn observed_cannot_raise_a_failed_broker_run() {
         outcome: RunOutcome::Failed,
         exit_code: Some(1),
         verify: VerifyGone::new(true, true, true),
+        ..ScriptedRun::default()
     });
     let c = b.client();
     let prepare = prepared(&c, 2, &[broker_id()]);
@@ -2677,4 +2722,87 @@ fn sweep_uses_the_marker_even_when_listing_is_incomplete_and_skips_refused_names
     )
     .unwrap();
     assert_eq!(*calls.lock().unwrap(), [persisted, stale, refused]);
+}
+
+#[test]
+fn stop_wait_ends_broker_arp_grace_early_and_reports_pending_reboot() {
+    let mut b = Broker::start(FixtureMachine::new(app_fixture()));
+    let c = b.client();
+
+    // Outside a grace wait, uninstall.stop_wait is a harmless no-op returning stopped: false.
+    let idle = ask(&c, 2, "uninstall.stop_wait", json!({}));
+    assert_eq!(idle["result"]["stopped"], false, "{idle}");
+
+    let prep = prepared(&c, 3, &[broker_id()]);
+    let session = prep["result"]["programs"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    b.machine.script(ScriptedRun {
+        outcome: RunOutcome::Success,
+        exit_code: Some(0),
+        verify: VerifyGone::new(false, true, true),
+        wait_for_stop_grace: true,
+        pending_reboot: true,
+    });
+    // Start uninstall.run (id 4).
+    c.send_line(&request(
+        4,
+        "uninstall.run",
+        &json!({ "session_id": session, "quiet": false, "restore_point": "high_risk" }),
+    ));
+    assert!(b.consent.wait_open(SECS), "the dialog did not open");
+    b.consent.answer(Answer::Approved);
+
+    // Wait for the grace-started progress line.
+    let mut saw_grace_start = false;
+    for _ in 0..32 {
+        let msg = c.recv(SECS).expect("progress during run");
+        if msg["method"] == "uninstall.progress" && msg["params"]["grace_wait_secs"] == 180 {
+            saw_grace_start = true;
+            break;
+        }
+    }
+    assert!(saw_grace_start, "expected grace_wait_secs=180 progress");
+
+    // Send uninstall.stop_wait (id 5) concurrently while uninstall.run (id 4) is still running.
+    c.send_line(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "uninstall.stop_wait",
+            "params": {}
+        })
+        .to_string(),
+    );
+
+    let mut stop_reply = None;
+    let mut run_reply = None;
+    let mut saw_grace_end = false;
+    for _ in 0..32 {
+        let msg = c.recv(SECS).expect("stop_wait / run reply");
+        if msg["id"] == 5 {
+            stop_reply = Some(msg);
+        } else if msg["id"] == 4 {
+            run_reply = Some(msg);
+        } else if msg["method"] == "uninstall.progress" && msg["params"]["grace_wait_secs"] == 0 {
+            saw_grace_end = true;
+        }
+        if stop_reply.is_some() && run_reply.is_some() {
+            break;
+        }
+    }
+    let stop_reply = stop_reply.expect("uninstall.stop_wait reply");
+    assert_eq!(stop_reply["result"]["stopped"], true, "{stop_reply}");
+    assert!(saw_grace_end, "expected grace_wait_secs=0 progress");
+    let run_reply = run_reply.expect("uninstall.run reply");
+    assert_eq!(run_reply["result"]["outcome"], "Success", "{run_reply}");
+    assert_eq!(
+        run_reply["result"]["verify_gone"]["arp_gone"], false,
+        "{run_reply}"
+    );
+    assert_eq!(run_reply["result"]["pending_reboot"], true, "{run_reply}");
+
+    c.close();
+    b.exit(SECS);
 }

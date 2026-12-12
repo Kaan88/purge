@@ -245,8 +245,14 @@ impl SampleEngine {
                     None => Ok(Answer::RunUser(RunUserResult {
                         exit_code: Some(0),
                         outcome: RunOutcome::Success,
+                        pending_reboot: false,
                     })),
                 }
+            }
+            StdioCall::UninstallStopWait(_) => {
+                Ok(Answer::StopWait(purge_rpc::methods::StopWaitResult {
+                    stopped: false,
+                }))
             }
             StdioCall::UninstallRoute(_) | StdioCall::UninstallRunUser(_) => {
                 Err(ClientError::NotAvailable(NOT_LIVE.into()))

@@ -399,6 +399,7 @@ pub(crate) fn probes<H: FlowHandler>(
         phase: "Checking suggestions".into(),
         done: 0,
         total: None,
+        grace_wait_secs: None,
     }));
     let scan_ctx = facts
         .context

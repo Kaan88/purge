@@ -425,6 +425,7 @@ impl<H: Handler> Ctx<'_, H> {
                 phase: Progress::PHASE_WATCHING.to_owned(),
                 done: 0,
                 total: None,
+                grace_wait_secs: None,
             }));
         })
     }

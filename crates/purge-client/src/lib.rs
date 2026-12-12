@@ -182,6 +182,8 @@ pub enum Answer {
     Refresh(RefreshResult),
     /// `fingerprints.state` (M4).
     FingerprintState(FingerprintState),
+    /// `uninstall.stop_wait`.
+    StopWait(purge_rpc::methods::StopWaitResult),
     /// `kb.list` (M4).
     KbList(KbList),
 }
