@@ -936,7 +936,16 @@ def xtask(here, args):
         if os.environ.get('STUB_DIFF_FAIL'):   # replay-diff failing before it writes (review R4d S3)
             raise SystemExit('xtask stub: replay-diff failed')
         shutil.copy(os.path.join(here, 'm1b-replay-diff.json'), opt(args, '-o'))
+        save_dir = opt(args, '--save-plans')
+        if save_dir:
+            os.makedirs(save_dir, exist_ok=True)
+            for app in REPLAY_IDS:
+                t = {'type': 'RegKey', 'path': f'HKU\\{SID}\\Software\\7-Zip' if app == '7zip' else f'HKLM\\SOFTWARE\\Fixture\\{app}'}
+                wj(os.path.join(save_dir, f'{app}.json'), {'app': app, 'items': [{'target': t, 'band': 'Safe', 'preselected': True}]})
+                wj(os.path.join(save_dir, f'{app}.scan.json'), {'items': [{'target': t, 'action': 'DeleteKey'}]})
     elif args[0] == 'replay':
+        if os.environ.get('STUB_NO_REPLAY'):
+            raise SystemExit('xtask stub: replay should not have been called when reusing plans')
         run, app, out = opt(args, '--run'), opt(args, '--app'), opt(args, '-o')
         if not os.path.isfile(os.path.join(run, 'run.json')):
             raise SystemExit(f'xtask stub: no run {run}')

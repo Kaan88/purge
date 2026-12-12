@@ -1810,13 +1810,27 @@ EOF
 # be replayed is left out (exit 1); K4 G1 then fails, as it needs all five. XTASK (default "cargo xtask") and GIT
 # (default git) name the commands (the selftest's stubs).
 replay() {
-  local src=${PURGE_RUNS_DIR:-$RUNS} stage="$RUNS/m1b-replay" id d s rc=0 commit dirty xt gt drc
+  local src=${PURGE_RUNS_DIR:-$RUNS} stage cleanup_stage=0 id d s rc=0 commit dirty xt gt drc plans_dir=""
   read -r -a xt <<<"${XTASK:-cargo xtask}"; read -r -a gt <<<"${GIT:-git}"
   # review R4d S3: the old diff goes first, so a replay-diff that fails before writing leaves none (K16 FAILs on a
   # missing diff), and the replay block binds the diff this run wrote and replay-diff's exit code (BIND)
   rigtool_check || return 2
-  rm -rf "$stage"; mkdir -p "$stage"; rm -f "$REPLAY_SCORE" "$REPLAY_DIFF"
-  "${xt[@]}" replay-diff --runs "$src" -o "$REPLAY_DIFF" >&2; drc=$?
+  # Stage outside $RUNS so a shared/junctioned vm/runs directory stays read-only (never rm -rf inside $RUNS).
+  if [ -n "${M1B_REPLAY_STAGE:-}" ]; then
+    stage="$M1B_REPLAY_STAGE"
+    rm -rf "$stage"; mkdir -p "$stage"
+  else
+    stage=$(mktemp -d "${TMPDIR:-/tmp}/m1b-replay.XXXXXX")
+    cleanup_stage=1
+  fi
+  rm -f "$REPLAY_SCORE" "$REPLAY_DIFF"
+  local diff_args=(replay-diff --runs "$src" -o "$REPLAY_DIFF")
+  if [ "${M1B_REPLAY_REUSE:-0}" = "1" ]; then
+    plans_dir="$stage/plans"
+    mkdir -p "$plans_dir"
+    diff_args+=(--save-plans "$plans_dir")
+  fi
+  "${xt[@]}" "${diff_args[@]}" >&2; drc=$?
   if [ $drc -ne 0 ]; then echo "m1b replay: replay-diff exit $drc: failed or has unexplained rows (K16 judges $REPLAY_DIFF)" >&2; rc=1; fi
   local dirs=()
   for id in $REPLAY_IDS; do
@@ -1828,20 +1842,32 @@ replay() {
     cp "$HERE/frozen/$id/truth.json" "$s/truth.json"
     if ! cp "$d/run.json" "$d/snap-$id-0.tsv.gz" "$d/snap-$id-2.tsv.gz" "$s/"; then rc=1; continue; fi
     [ -f "$d/lists-$id-0.json" ] && cp "$d/lists-$id-0.json" "$s/"
-    if ! "${xt[@]}" replay --run "$d" --app "$id" -o "$s/replay.json" >&2 || [ ! -f "$s/replay.json" ]; then
-      echo "m1b replay: $id: cargo xtask replay failed" >&2; rc=1; continue
+    if [ -n "$plans_dir" ] && [ -f "$plans_dir/$id.json" ] && [ -f "$plans_dir/$id.scan.json" ]; then
+      if ! cp "$plans_dir/$id.json" "$s/replay.json" || ! cp "$plans_dir/$id.scan.json" "$s/replay.scan.json"; then
+        echo "m1b replay: $id: failed to copy reused plan from $plans_dir" >&2; rc=1; continue
+      fi
+    else
+      if ! "${xt[@]}" replay --run "$d" --app "$id" -o "$s/replay.json" >&2 || [ ! -f "$s/replay.json" ]; then
+        echo "m1b replay: $id: cargo xtask replay failed" >&2; rc=1; continue
+      fi
     fi
     plan_actions "$s/replay.json" "$s/replay.scan.json" "$s/plans/purge.json" || { rc=1; continue; }
     dirs+=("$s")
   done
   if [ ${#dirs[@]} -eq 0 ] || ! "$R" score --set "${dirs[@]}" --deny "$HERE/deny.json" --classes --json "$REPLAY_SCORE" \
       --md "${REPLAY_SCORE%.json}.md" >&2; then
-    echo "m1b replay: rigtool score failed: no $REPLAY_SCORE" >&2; rm -f "$REPLAY_SCORE"; return 1
+    echo "m1b replay: rigtool score failed: no $REPLAY_SCORE" >&2; rm -f "$REPLAY_SCORE"
+    [ "$cleanup_stage" -eq 1 ] && rm -rf "$stage"
+    return 1
   fi
   commit=$("${gt[@]}" -C "$HERE" rev-parse HEAD 2>/dev/null) || commit=""
   if dirty=$("${gt[@]}" -C "$HERE/../.." status --porcelain --untracked-files=no -- crates bins tools kb Cargo.toml Cargo.lock \
       rust-toolchain.toml 2>/dev/null); then [ -n "$dirty" ] && dirty=true || dirty=false; else dirty=unknown; fi
-  pyeval replaybind "$REPLAY_SCORE" "$HERE" "$REPLAY_IDS" "$commit" "$dirty" "$REPLAY_DIFF" "$drc" || return 1
+  pyeval replaybind "$REPLAY_SCORE" "$HERE" "$REPLAY_IDS" "$commit" "$dirty" "$REPLAY_DIFF" "$drc" || {
+    [ "$cleanup_stage" -eq 1 ] && rm -rf "$stage"
+    return 1
+  }
+  [ "$cleanup_stage" -eq 1 ] && rm -rf "$stage"
   echo "m1b replay: ${#dirs[@]} of 5 run(s) scored -> $REPLAY_SCORE" >&2
   return $rc
 }
@@ -2049,6 +2075,7 @@ assert not d['gate'] and not d['pass']
     (OUT="$tmp/rp-$rv"; HERE="$tmp/fx/truth"; RUNS="$tmp/rr"; unset PURGE_RUNS_DIR; R="$tmp/bin/rigtool"; XTASK="$tmp/bin/xtask"
      GIT="$tmp/bin/git"; REPLAY_SCORE="$tmp/rp-$rv/score.json"; REPLAY_DIFF="$tmp/rp-$rv/diff.json"
      if [ $rv = difffail ]; then export STUB_DIFF_FAIL=1; fi; replay) >"$tmp/rp.txt" 2>&1; rc=$?
+    if [ -e "$tmp/rr/m1b-replay" ]; then no_ "replay_step_keeps_runs_readonly_$rv" "staged inside RUNS"; fi
     rm -rf "$tmp/m"; cp -r "$tmp/fx" "$tmp/m"; rm -f "$tmp/m/replay-score.json" "$tmp/m/replay-diff.json"
     [ -f "$tmp/rp-$rv/score.json" ] && cp "$tmp/rp-$rv/score.json" "$tmp/m/replay-score.json"
     [ -f "$tmp/rp-$rv/diff.json" ] && cp "$tmp/rp-$rv/diff.json" "$tmp/m/replay-diff.json"
@@ -2079,6 +2106,17 @@ elif rv == 'npp':
 EOF
     then ok_ "replay_step_writes_score_$rv"; else no_ "replay_step_writes_score_$rv" "step exit $rc, gate exit $grc: $(tail -2 "$tmp/rp.txt")"; fi
   done
+  # Staging outside $RUNS + M1B_REPLAY_REUSE=1 reuses replay-diff's saved plans without calling xtask replay.
+  "$PY" -I "$fx" replayruns "$tmp/rr-reuse" ""
+  rm -rf "$tmp/rp-reuse" "$tmp/rp-stage"; mkdir -p "$tmp/rp-reuse"
+  (OUT="$tmp/rp-reuse"; HERE="$tmp/fx/truth"; RUNS="$tmp/rr-reuse"; unset PURGE_RUNS_DIR; R="$tmp/bin/rigtool"; XTASK="$tmp/bin/xtask"
+   GIT="$tmp/bin/git"; REPLAY_SCORE="$tmp/rp-reuse/score.json"; REPLAY_DIFF="$tmp/rp-reuse/diff.json"
+   M1B_REPLAY_STAGE="$tmp/rp-stage" M1B_REPLAY_REUSE=1 STUB_NO_REPLAY=1 replay) >"$tmp/rp-reuse.txt" 2>&1; rc=$?
+  if [ $rc -eq 0 ] && [ ! -e "$tmp/rr-reuse/m1b-replay" ] && [ -f "$tmp/rp-stage/plans/vscode.json" ] && [ -f "$tmp/rp-reuse/score.json" ]; then
+    ok_ replay_step_stages_outside_runs_and_reuses_plans
+  else
+    no_ replay_step_stages_outside_runs_and_reuses_plans "exit $rc: $(tail -2 "$tmp/rp-reuse.txt")"
+  fi
 
   # Ruling 2026-11-18 (RUN): runsum records the target ARP entry against lists-0; the evaluator rejects a run whose
   # target was already there (the dirty-base node run) or that created no entry.
