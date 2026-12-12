@@ -1,0 +1,20 @@
+{
+  "id": "powertoys",
+  "include": [
+    "_os.json"
+  ],
+  "rules": [
+    {
+      "label": "leftover",
+      "first": true,
+      "match": "^P:C:\\\\Windows\\\\Prefetch\\\\(POWERTOYS)\\.EXE-[0-9A-F]{8}\\.pf$",
+      "why": "Prefetch trace of PowerToys' executable (FS-PREFETCH)."
+    },
+    {
+      "label": "user_data",
+      "match": "^P:C:\\\\Users\\\\[^\\\\]+\\\\AppData\\\\Local\\\\Microsoft\\\\PowerToys(\\\\.*)?$",
+      "why": "PowerToys user configuration and module settings: user data."
+    }
+  ],
+  "note": "Microsoft PowerToys 0.102.3290.0 machine-wide (C1 corpus, WiX Burn bundle). Starter rules; review after the first m4r0-powertoys laptop run."
+}

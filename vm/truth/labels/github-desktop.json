@@ -1,0 +1,20 @@
+{
+  "id": "github-desktop",
+  "include": [
+    "_os.json"
+  ],
+  "rules": [
+    {
+      "label": "leftover",
+      "first": true,
+      "match": "^P:C:\\\\Windows\\\\Prefetch\\\\(GITHUBDESKTOP)\\.EXE-[0-9A-F]{8}\\.pf$",
+      "why": "Prefetch trace of GitHub Desktop's executable (FS-PREFETCH)."
+    },
+    {
+      "label": "user_data",
+      "match": "^P:C:\\\\Users\\\\[^\\\\]+\\\\AppData\\\\Roaming\\\\GitHub Desktop(\\\\.*)?$",
+      "why": "GitHub Desktop repositories list and settings: user data."
+    }
+  ],
+  "note": "GitHub Desktop 4.0.0 (C1 corpus, Squirrel per-user). Starter rules; review after the first m4r0-github-desktop laptop run."
+}

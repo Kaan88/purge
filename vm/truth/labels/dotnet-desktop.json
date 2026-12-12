@@ -1,0 +1,8 @@
+{
+  "id": "dotnet-desktop",
+  "include": [
+    "_os.json"
+  ],
+  "rules": [],
+  "note": ".NET 8.0.34 Windows Desktop Runtime x64 (C1 corpus, WiX Burn bundle). Starter rules; review after the first m4r0-dotnet-desktop laptop run."
+}

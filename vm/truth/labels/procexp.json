@@ -1,0 +1,15 @@
+{
+  "id": "procexp",
+  "include": [
+    "_os.json"
+  ],
+  "rules": [
+    {
+      "label": "leftover",
+      "first": true,
+      "match": "^P:C:\\\\Windows\\\\Prefetch\\\\(PROCEXP64)\\.EXE-[0-9A-F]{8}\\.pf$",
+      "why": "Prefetch trace of Process Explorer's executable (FS-PREFETCH)."
+    }
+  ],
+  "note": "Sysinternals Process Explorer 17.22 (C1 corpus, Portable zip, scan --path). Starter rules; review after the first m4r0-procexp laptop run."
+}
