@@ -206,6 +206,24 @@ function Test-C2BatchBudget([double]$ElapsedMinutes, [int]$MaxMinutes, [int]$Ran
     $null
 }
 
+# Pure / filesystem helper (review R3 M5): copies campaign logs/summaries written during an ext/force item into
+# <evidence>\campaigns so they live inside the evidence folder and are hashed in SHA256SUMS.txt.
+function Copy-C2CampaignLogs([string]$RunsDir, [string]$EvDir, [datetime]$Since, [string]$ItemRun) {
+    if (-not $RunsDir -or -not $EvDir -or -not (Test-Path -LiteralPath $RunsDir -PathType Container)) { return @() }
+    $dstDir = Join-Path $EvDir 'campaigns'
+    $copied = @()
+    $files = @(Get-ChildItem -LiteralPath $RunsDir -File -Filter 'campaign-*' | Where-Object { $_.LastWriteTime -ge $Since.AddSeconds(-2) })
+    if ($files.Count) {
+        New-Item -ItemType Directory -Force $dstDir | Out-Null
+        foreach ($f in $files) {
+            $dst = Join-Path $dstDir ($ItemRun + '-' + $f.Name)
+            Copy-Item -LiteralPath $f.FullName -Destination $dst -Force
+            $copied += $dst
+        }
+    }
+    @($copied)
+}
+
 if ($Library) { return }
 
 # ============================================================================================ host runner
@@ -354,12 +372,16 @@ try {
             switch ($it.kind) {
                 'ext' {
                     $res = @(Invoke-Campaign -Ids @($it.app) -Nulls 0 -Snapshot 'rig-base' -RunPrefix 'm4ext-' -Engine $scanEng -Flow 'ext' -No3D)
+                    $copiedLogs = @(Copy-C2CampaignLogs $script:RunsDir $C2.evidence $t0 $it.run)
+                    if ($copiedLogs.Count) { Write-RigLog "  archived campaign log(s): $($copiedLogs -join ', ')" }
                     if (-not ($res.Count -eq 1 -and $res[0].ok)) { throw "ext campaign failed: $($res[0].error)" }
                 }
                 'force' {
                     # -NoUninstaller requires the rig-exec engine (review M1).
                     $forceEng = if ($C2.no_uninst) { $execEng } else { $scanEng }
                     $res = @(Invoke-Campaign -Ids @($it.app) -Nulls 0 -Snapshot 'rig-base' -RunPrefix 'm4force-' -Engine $forceEng -Flow 'force' -NoUninstaller:$C2.no_uninst -No3D)
+                    $copiedLogs = @(Copy-C2CampaignLogs $script:RunsDir $C2.evidence $t0 $it.run)
+                    if ($copiedLogs.Count) { Write-RigLog "  archived campaign log(s): $($copiedLogs -join ', ')" }
                     if (-not ($res.Count -eq 1 -and $res[0].ok)) { throw "force campaign failed: $($res[0].error)" }
                 }
                 { $_ -in 'exec-ext', 'exec-force' } {

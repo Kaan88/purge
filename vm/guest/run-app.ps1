@@ -184,9 +184,10 @@ if ($Engine) {
     if ($Extra) { $S.engine.files.plan_live = 'plan-live.json'; $S.engine.files.plan_b = 'plan-purge-b.json' }
 }
 
-# Resolves ONLY the app's own install folder(s) for -Flow force (delegates to riglib Resolve-ForceInstallDirs).
-function Get-ForceInstallDirs([string]$FpPath, $App, $Main) {
-    @(Resolve-ForceInstallDirs $FpPath $App $Main)
+# Resolves ONLY the app's own install folder(s) for -Flow force (delegates to riglib Resolve-ForceInstallDirs,
+# refusing any directory that already existed in pre-install snap0; reviews H1, R3 M1).
+function Get-ForceInstallDirs([string]$FpPath, $App, $Main, [string]$Snap0Path = '') {
+    @(Resolve-ForceInstallDirs -FpPath $FpPath -App $App -Main $Main -Snap0Path $Snap0Path)
 }
 
 function Get-OsString {
@@ -668,8 +669,9 @@ Phase 'uninstall' {
         $S.uninstall.via = 'force-delete-install-dir'
         $t0 = Get-Date
         $S.uninstall.t0 = $t0.ToString('o')
-        $dirs = @(Get-ForceInstallDirs $FpFile $e.app $main)
-        if (-not $dirs.Count) { throw 'force flow: no safe install folder resolved from fp.json or main entry' }
+        $snap0File = Join-Path $Dir "snap-$Run-0.tsv.gz"
+        $dirs = @(Get-ForceInstallDirs $FpFile $e.app $main $snap0File)
+        if (-not $dirs.Count) { throw 'force flow: no safe newly-created install folder resolved from fp.json or main entry (pre-existing snap0 dirs refused)' }
         $deleted = @(); $errors = @()
         foreach ($d in $dirs) {
             if (-not (Test-ForceSafeInstallDir $d)) { throw "force flow: refused unsafe path '$d'" }

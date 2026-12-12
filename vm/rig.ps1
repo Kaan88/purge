@@ -569,6 +569,7 @@ function Push-Tools {
         if ((Split-Path -Leaf $ep.engine) -ne 'purge-engine.exe') { throw "the engine file must be named purge-engine.exe: $($ep.engine)" }
         $r = Invoke-Guest @('copyto', '--target-directory', 'C:\cr\bin\', $ep.engine)
         if ($r.code -ne 0) { throw "copy purge-engine failed: $($r.out -join ' ')" }
+        $script:LastPushedEngine = $ep.engine
         $expect += 'C:\cr\bin\purge-engine.exe'
         if ($ep.baselines.Count) {
             $r = Invoke-Guest (@('copyto', '--target-directory', 'C:\cr\bin\kb\baselines\') + $ep.baselines)
@@ -750,6 +751,16 @@ function Get-CampaignOrder {
 # App runs: the run name is <RunPrefix><id>. -Engine turns on the guest's engine mode (purge-engine must have
 # been pushed) and needs a prefix, so the frozen M0 directory vm\runs\<id>\ is never archived; the plan it
 # writes is then copied to plans\ (Copy-RunPlans).
+# Pure (review R3 Low 2): -Flow force -NoUninstaller needs a rig-exec purge-engine.exe (never the release engine).
+function Assert-RigNoUninstallerEngine([string]$Engine) {
+    $full = Get-M2Engine -Engine $Engine
+    # Also refuse a staged release binary outside target\release (e.g. bins\release\purge-engine.exe without rig-exec).
+    if ($full -match '[\\/]release[\\/]purge-engine\.exe$' -and $full -notmatch '[\\/]rig-exec[\\/]') {
+        throw "refusing release engine $full for -Flow force -NoUninstaller: pass a rig-exec purge-engine.exe"
+    }
+    $full
+}
+
 function Invoke-Run {
     [CmdletBinding(DefaultParameterSetName = 'app')]
     param(
@@ -766,6 +777,11 @@ function Invoke-Run {
         [int]$TimeoutSec = 0
     )
     if ($PSCmdlet.ParameterSetName -eq 'app') {
+        if ($NoUninstaller) {
+            if (-not $Engine -or $Flow -ne 'force') { throw '-NoUninstaller requires -Engine and -Flow force' }
+            if (-not $script:LastPushedEngine) { throw '-Flow force -NoUninstaller requires Push-Tools with a rig-exec purge-engine.exe' }
+            $null = Assert-RigNoUninstallerEngine -Engine $script:LastPushedEngine
+        }
         $run = Get-RunName -Id $Id -RunPrefix $RunPrefix -Engine:$Engine
         $text = New-RunJobText -Id $Id -Run $run -Engine:$Engine -Extra:$ExtraChecks -M1b $M1b -ExpectTrust $ExpectTrust -Flow $Flow -NoUninstaller:$NoUninstaller; $to = 5400
     } else {
@@ -924,7 +940,10 @@ function Invoke-Campaign {
     if ($ExpectTrust -and -not $useEngine) { throw '-ExpectTrust needs -Engine' }
     if (($HideExact -or $DataRoot) -and -not $useEngine) { throw '-HideExact and -DataRoot need -Engine' }
     if ($Flow -ne 'post' -and -not $useEngine) { throw "-Flow $Flow needs -Engine" }
-    if ($NoUninstaller -and $Flow -ne 'force') { throw '-NoUninstaller is only valid with -Flow force' }
+    if ($NoUninstaller) {
+        if ($Flow -ne 'force') { throw '-NoUninstaller is only valid with -Flow force' }
+        $null = Assert-RigNoUninstallerEngine -Engine $Engine
+    }
     if ($HideExact -and $NoBaselines) { throw '-HideExact and -NoBaselines exclude each other' }
     if ($HideExact) { $null = Get-RigExactBaseline; if (-not $ExpectTrust) { $ExpectTrust = 'below-exact' } }
     if ($M1b) { $null = ConvertTo-M1bOpts $M1b }   # checked before anything is moved or restored
@@ -939,7 +958,10 @@ function Invoke-Campaign {
     if ($useEngine) { $null = Get-EnginePush -Engine $Engine }
     New-Item -ItemType Directory -Force $script:RunsDir | Out-Null
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $script:RigLogFile = Join-Path $script:RunsDir "campaign-$stamp.log"
+    # R3 M5: preserve the caller's RigLogFile (e.g. rig-m4-c2 evidence host.log) and record the campaign log path in it.
+    $prevLog = $script:RigLogFile
+    $campLog = Join-Path $script:RunsDir "campaign-$stamp.log"
+    $script:RigLogFile = $campLog
     $summaryFile = Join-Path $script:RunsDir "campaign-$stamp.json"
     $results = New-Object System.Collections.ArrayList
     Write-RigLog "campaign ${stamp}: $(($plan | ForEach-Object { $_.run }) -join ', ') from snapshot $Snapshot on $script:VmName$(if ($useEngine) { "; engine $Engine" })$(if ($ExtraChecks) { '; extra checks' })$(if ($NoBaselines) { '; NO baselines' })$(if ($HideExact) { "; exact baseline $(Get-RigExactBaseline) hidden" })$(if ($DataRoot) { '; data root + local baseline cache' })$(if ($ExpectTrust) { "; expect trust $ExpectTrust" })$(if ($ExecutionEngine) { "; execution engine $ExecutionEngine" })$(if ($No3D) { '; 3D off' })"
@@ -976,7 +998,8 @@ function Invoke-Campaign {
     } finally {
         Remove-PwTemp
         Write-RigLog "campaign done: $(@($results | Where-Object { $_.ok }).Count)/$($plan.Count) ok; summary $summaryFile"
-        $script:RigLogFile = $null
+        $script:RigLogFile = $prevLog
+        if ($prevLog) { Write-RigLog "campaign $stamp log=$campLog summary=$summaryFile" }
     }
     @($results)
 }

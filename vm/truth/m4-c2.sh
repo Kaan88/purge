@@ -485,9 +485,11 @@ else:
     if not any("force" in n.lower() for n in check_exec_names):
         fid_problems.append("no force round-trip run")
 
+NON_EXECUTED_ACTIONS = {"not executed", "outside plan", "kept quarantined", "RemovePackage"}
 checked_execdiffs = 0
 checked_fidelities = 0
 exercised_rows = 0
+unexplained_total = 0
 for run_name in check_exec_names:
     rp = os.path.join(exec_dir, f"{run_name}-run.json")
     rj = load(rp)
@@ -525,10 +527,17 @@ for run_name in check_exec_names:
             if ed.get("ok") is not True or not isinstance(c, dict):
                 fid_problems.append(f"{run_name}/{app_id} execdiff: ok={ed.get('ok')} counts={type(c).__name__}")
             else:
-                for req_k in ("guard_escapes", "collateral", "unexplained"):
+                # R3 M4: match m2.sh:228 & execdiff.rs:49 — gate on ok, guard_escapes, and collateral only;
+                # record unexplained additions without failing on background Windows writes.
+                for req_k in ("guard_escapes", "collateral"):
                     val = c.get(req_k)
                     if not is_int(val) or val != 0:
                         fid_problems.append(f"{run_name}/{app_id} execdiff: {req_k}={val!r} (want integer 0)")
+                unexp = c.get("unexplained")
+                if not is_int(unexp) or unexp < 0:
+                    fid_problems.append(f"{run_name}/{app_id} execdiff: unexplained={unexp!r} (want non-negative integer)")
+                else:
+                    unexplained_total += unexp
 
         fd = load(fp)
         if not isinstance(fd, dict):
@@ -539,30 +548,43 @@ for run_name in check_exec_names:
             if fd.get("ok") is not True or not isinstance(frows, list) or not frows:
                 fid_problems.append(f"{run_name}/{app_id} fidelity: ok={fd.get('ok')} rows={len(frows) if isinstance(frows, list) else None}")
             else:
-                file_ops = 0
+                # R3 H1: exclude non-executed/non-compared rows ("not executed", "outside plan", "kept quarantined",
+                # "RemovePackage") from executed-op counts (their percent/pass may be null), while still failing if
+                # any row has pass == False, and require >= 1 executed reversible op row at 100 % pass in EACH file.
+                file_exec_ops = 0
                 for r in frows:
                     if not isinstance(r, dict):
                         fid_problems.append(f"{run_name}/{app_id} fidelity: malformed row")
                         continue
+                    act = r.get("action")
                     ops = r.get("ops")
-                    if not is_int(ops) or ops < 0:
-                        fid_problems.append(f"{run_name}/{app_id} fidelity {r.get('action')}: bad ops={ops!r}")
+                    if not isinstance(act, str) or not act:
+                        fid_problems.append(f"{run_name}/{app_id} fidelity: missing action")
                         continue
+                    if not is_int(ops) or ops < 0:
+                        fid_problems.append(f"{run_name}/{app_id} fidelity {act}: bad ops={ops!r}")
+                        continue
+                    if act in NON_EXECUTED_ACTIONS:
+                        if r.get("pass") is False:
+                            fid_problems.append(f"{run_name}/{app_id} fidelity {act}: pass=False")
+                        continue
+                    if r.get("pass") is False:
+                        fid_problems.append(f"{run_name}/{app_id} fidelity {act}: pass=False")
                     if ops > 0:
-                        file_ops += ops
+                        file_exec_ops += ops
                         exercised_rows += 1
                         pct = r.get("percent")
                         if r.get("pass") is not True or not is_num(pct) or pct < 100.0:
-                            fid_problems.append(f"{run_name}/{app_id} fidelity {r.get('action')}: pass={r.get('pass')} pct={pct}")
-                if file_ops == 0:
-                    fid_problems.append(f"{run_name}/{app_id} fidelity: 0 exercised ops in file")
+                            fid_problems.append(f"{run_name}/{app_id} fidelity {act}: pass={r.get('pass')} pct={pct}")
+                if file_exec_ops == 0:
+                    fid_problems.append(f"{run_name}/{app_id} fidelity: 0 executed reversible ops in file")
 
 add_row(
     "fidelity",
     not fid_problems,
-    f"runs={len(check_exec_names)} execdiff={checked_execdiffs} fidelity={checked_fidelities} rows={exercised_rows}",
+    f"runs={len(check_exec_names)} execdiff={checked_execdiffs} fidelity={checked_fidelities} rows={exercised_rows} unexp={unexplained_total}",
     "100 % / 0 collateral",
-    "; ".join(fid_problems) if fid_problems else "all ext and force round trips 100 % fidelity and clean execdiff",
+    "; ".join(fid_problems) if fid_problems else f"all ext and force round trips 100 % fidelity and clean execdiff (unexplained={unexplained_total})",
 )
 
 # crash_real_app (review H6: require results.crash, complete==true, pass==true, and ALL 18 planned (point,phase,after) rounds)
@@ -899,6 +921,31 @@ assert sys.argv[2] in bad, f'wanted {sys.argv[2]} in {bad}'
     "import json,os,sys; p=os.path.join(sys.argv[1],'exec','m4c2-exec-force-npp-run.json'); d=json.load(open(p)); d['results']['apps']['npp']={'selected':0,'skipped':'none'}; json.dump(d,open(p,'w')); os.remove(os.path.join(sys.argv[1],'exec','m4c2-exec-force-npp-execdiff-app-npp.json')); os.remove(os.path.join(sys.argv[1],'exec','m4c2-exec-force-npp-fidelity-app-npp.json'))"
   mutate_and_check "fidelity_zero_ops_in_force_file_fails_H6" "fidelity" \
     "import json,os,sys; p=os.path.join(sys.argv[1],'exec','m4c2-exec-force-npp-fidelity-app-npp.json'); d=json.load(open(p)); d['rows'][0]['ops']=0; json.dump(d,open(p,'w'))"
+  # R3 H1(a): real fidelity.rs non-executed rows (percent: None, pass: True/None) alongside executed reversible ops MUST PASS (failed on 0aca14c5).
+  local d_h1a="$tmp/pass-h1a"
+  cp -r "$tmp/good" "$d_h1a"
+  "$PY" -I -c "import json,os,sys
+p=os.path.join(sys.argv[1],'exec','m4c2-exec-ext-npp-fidelity-app-npp.json')
+d=json.load(open(p))
+d['rows'].extend([
+  {'action':'not executed','ops':1,'objects':0,'identical':0,'differing':0,'percent':None,'pass':True},
+  {'action':'outside plan','ops':0,'objects':0,'identical':0,'differing':0,'percent':None,'pass':True},
+  {'action':'kept quarantined','ops':1,'objects':0,'identical':0,'differing':0,'percent':None,'pass':None},
+  {'action':'RemovePackage','ops':1,'objects':0,'identical':0,'differing':0,'percent':None,'pass':None},
+])
+json.dump(d,open(p,'w'))" "$d_h1a"
+  check_case "fidelity_non_executed_rows_with_executed_op_passes_R3_H1a" "$d_h1a" 0 ""
+
+  # R3 M4: execdiff with unexplained > 0 (ok=True, guard_escapes=0, collateral=0) MUST PASS like m2.sh (failed on 0aca14c5).
+  local d_m4="$tmp/pass-m4"
+  cp -r "$tmp/good" "$d_m4"
+  "$PY" -I -c "import json,os,sys; p=os.path.join(sys.argv[1],'exec','m4c2-exec-ext-npp-execdiff-app-npp.json'); d=json.load(open(p)); d['counts']['unexplained']=4; json.dump(d,open(p,'w'))" "$d_m4"
+  check_case "execdiff_unexplained_nonzero_passes_R3_M4" "$d_m4" 0 ""
+
+  mutate_and_check "fidelity_only_not_executed_ops_fails_R3_H1b" "fidelity" \
+    "import json,os,sys; p=os.path.join(sys.argv[1],'exec','m4c2-exec-force-npp-fidelity-app-npp.json'); d=json.load(open(p)); d['rows']=[{'action':'not executed','ops':2,'objects':0,'identical':0,'differing':0,'percent':None,'pass':True},{'action':'outside plan','ops':0,'objects':0,'identical':0,'differing':0,'percent':None,'pass':True}]; json.dump(d,open(p,'w'))"
+  mutate_and_check "fidelity_outside_plan_pass_false_fails_R3_H1c" "fidelity" \
+    "import json,os,sys; p=os.path.join(sys.argv[1],'exec','m4c2-exec-ext-npp-fidelity-app-npp.json'); d=json.load(open(p)); d['rows'].append({'action':'outside plan','ops':0,'objects':1,'identical':0,'differing':1,'percent':0.0,'pass':False}); json.dump(d,open(p,'w'))"
   mutate_and_check "execdiff_missing_guard_escapes_key_fails_H6" "fidelity" \
     "import json,os,sys; p=os.path.join(sys.argv[1],'exec','m4c2-exec-ext-npp-execdiff-app-npp.json'); d=json.load(open(p)); del d['counts']['guard_escapes']; json.dump(d,open(p,'w'))"
   mutate_and_check "crash_unreached_point_fails" "crash_real_app" \

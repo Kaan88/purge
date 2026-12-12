@@ -448,6 +448,8 @@ function Initialize-M4CrashApp {
     $inst = Join-Path $RigInst $app.file
     if (-not (Test-InstallerFile $inst)) { $null = Fetch @(& $app.url) $app.file }
     $e0 = @(UninstallEntries)
+    # R3 M1: snapshot existing directories under install parents BEFORE install so force-delete never deletes a pre-existing dir.
+    $preInstallDirs = @(Get-PreInstallDirSet)
     $preInst = New-ProcKeySet
     $tInst = Get-Date
     if ($app.install -eq 'msi') {
@@ -496,8 +498,8 @@ function Initialize-M4CrashApp {
     $pid_ = Find-InventoryProgramId ([IO.File]::ReadAllText($invFile) | ConvertFrom-Json) $main.key
     $null = Invoke-M2Engine -Step 'harvest-setup' -Arguments ('harvest ' + (Q $pid_) + ' -o ' + (Q $FpFile)) -Calls $Calls
     if ($AppFlow -eq 'force') {
-        $roots = @(Resolve-ForceInstallDirs $FpFile $app $main)
-        if (-not $roots.Count) { throw "crash setup (force): no safe app install dir resolved from $FpFile" }
+        $roots = @(Resolve-ForceInstallDirs -FpPath $FpFile -App $app -Main $main -PreExistingDirs $preInstallDirs)
+        if (-not $roots.Count) { throw "crash setup (force): no safe newly-created app install dir resolved from $FpFile" }
         foreach ($rt in $roots) {
             $canon = [IO.Path]::GetFullPath($rt.Trim().Trim('"')).TrimEnd('\')
             if (-not (Test-ForceSafeInstallDir $canon)) { throw "crash setup (force): refused unsafe root '$canon'" }

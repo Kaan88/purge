@@ -132,11 +132,94 @@ Check 'ascii m4-traps.json' (-not ([IO.File]::ReadAllText($trapsJsonPath) -match
         if (Test-Path -LiteralPath $jLink) { $null = & cmd.exe /c "rmdir `"$jLink`"" 2>&1 }
     }
 
-    # H1: Resolve-ForceInstallDirs restricts fp.json roots to the app's own resolved install dir.
+    # H1 + R3 M1: Resolve-ForceInstallDirs restricts fp.json roots to the app's own resolved install dir
+    # AND refuses any directory that already existed in snap0 (.tsv.gz) or PreExistingDirs.
+    Check 'R3 M1: Test-ForceSafeInstallDir rejects dot/space segments, 8.3 short names, DOS devices, and extended Windows/MS PF dirs (fails on 0aca14c5)' (
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\App\.. .')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\App\...')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\Common Files \System')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\App ')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\ App')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\PROGRA~1\Notepad++')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\COMMON~1\Sub')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\CON')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\NUL')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\COM1')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\LPT1.txt')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\WindowsPowerShell')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\dotnet')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\Windows Media Player')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\Windows Mail')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\Windows Photo Viewer')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\Windows Sidebar')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\Windows Portable Devices')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\Windows Security')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\Internet Explorer')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\Microsoft')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\Microsoft Update Health Tools')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\ModifiableWindowsApps')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\Reference Assemblies')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\MSBuild')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\PackageManagement')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\Uninstall Information')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\Microsoft.NET')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files (x86)\WindowsPowerShell\Modules')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files (x86)\Internet Explorer')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files (x86)\Reference Assemblies\Microsoft')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\Purge'))
+    )
+
     $fpTmp = Join-Path $Work 'fp-anchor.json'
     [IO.File]::WriteAllText($fpTmp, '{"roots":[{"kind":"InstallRoot","path":"C:\\Program Files\\Notepad++"},{"kind":"InstallRoot","path":"C:\\Program Files\\OtherApp"},{"kind":"InstallRoot","path":"C:\\Windows\\System32"}]}')
     $resolved = @(Resolve-ForceInstallDirs $fpTmp $null ([pscustomobject]@{ loc = 'C:\Program Files\Notepad++' }))
     Check 'H1: Resolve-ForceInstallDirs keeps only the app own install dir' ($resolved.Count -eq 1 -and $resolved[0] -ceq 'C:\Program Files\Notepad++') ($resolved -join ', ')
+
+    # R3 M1: Test-DirInSnap0 on gzipped snap0 + Resolve-ForceInstallDirs refuses pre-existing dirs from snap0 or PreExistingDirs.
+    $snap0Gz = Join-Path $Work 'snap-test-0.tsv.gz'
+    $snapText = "#purge-snap 1`t2026-12-12T00:00:00Z`tINBOUND-WIN11-T`tEnterpriseSEval`t26100.1742`nD`tC:\\Program Files\\PreExistingApp`t10`t1`t0`n"
+    $fs = [IO.File]::Create($snap0Gz)
+    try {
+        $gz = New-Object System.IO.Compression.GZipStream($fs, [System.IO.Compression.CompressionMode]::Compress)
+        try {
+            $b = [System.Text.Encoding]::UTF8.GetBytes($snapText)
+            $gz.Write($b, 0, $b.Length)
+        } finally { $gz.Dispose() }
+    } finally { $fs.Dispose() }
+    Check 'R3 M1: Test-DirInSnap0 detects pre-existing dir in .tsv.gz, allows new dir, fails closed on missing snap0' (
+        (Test-DirInSnap0 $snap0Gz 'C:\Program Files\PreExistingApp') -and
+        (-not (Test-DirInSnap0 $snap0Gz 'C:\Program Files\Notepad++')) -and
+        (Test-DirInSnap0 (Join-Path $Work 'no-such-snap0.tsv.gz') 'C:\Program Files\Notepad++')
+    )
+    $fpPre = Join-Path $Work 'fp-pre.json'
+    [IO.File]::WriteAllText($fpPre, '{"roots":[{"kind":"InstallRoot","path":"C:\\Program Files\\PreExistingApp"}]}')
+    $resPreSnap = @(Resolve-ForceInstallDirs -FpPath $fpPre -App $null -Main ([pscustomobject]@{ loc = 'C:\Program Files\PreExistingApp' }) -Snap0Path $snap0Gz)
+    $resNewSnap = @(Resolve-ForceInstallDirs -FpPath $fpTmp -App $null -Main ([pscustomobject]@{ loc = 'C:\Program Files\Notepad++' }) -Snap0Path $snap0Gz)
+    $resPreList = @(Resolve-ForceInstallDirs -FpPath $fpTmp -App $null -Main ([pscustomobject]@{ loc = 'C:\Program Files\Notepad++' }) -PreExistingDirs @('C:\Program Files\Notepad++'))
+    Check 'R3 M1: Resolve-ForceInstallDirs refuses dirs present in snap0 or PreExistingDirs while allowing newly-created dirs' (
+        $resPreSnap.Count -eq 0 -and $resNewSnap.Count -eq 1 -and $resNewSnap[0] -ceq 'C:\Program Files\Notepad++' -and $resPreList.Count -eq 0
+    )
+    Check 'R3 M1: run-app.ps1 passes snap0 to Get-ForceInstallDirs' ($raText.Contains('snap-$Run-0.tsv.gz') -and $raText.Contains('Get-ForceInstallDirs $FpFile $e.app $main $snap0File'))
+
+    # R3 Low 2: rig.ps1 refuses -Flow force -NoUninstaller without a rig-exec engine (in Invoke-Campaign and Invoke-Run).
+    $fakeBins = Join-Path $Work 'fake-bins'
+    New-Item -ItemType Directory -Force (Join-Path $fakeBins 'release'), (Join-Path $fakeBins 'rig-exec\release') | Out-Null
+    $fakeRel = Join-Path $fakeBins 'release\purge-engine.exe'
+    $fakeRig = Join-Path $fakeBins 'rig-exec\release\purge-engine.exe'
+    [IO.File]::WriteAllText($fakeRel, 'stub')
+    [IO.File]::WriteAllText($fakeRig, 'stub')
+    Expect-Throw 'R3 Low 2: Assert-RigNoUninstallerEngine refuses release purge-engine.exe (fails on 0aca14c5)' { Assert-RigNoUninstallerEngine $fakeRel } 'refusing'
+    Check 'R3 Low 2: Assert-RigNoUninstallerEngine accepts rig-exec purge-engine.exe' ((Assert-RigNoUninstallerEngine $fakeRig) -ieq $fakeRig)
+    Expect-Throw 'R3 Low 2: Invoke-Campaign -Flow force -NoUninstaller refuses release engine' {
+        Invoke-Campaign -Ids @('npp') -Nulls 0 -RunPrefix 't-' -Engine $fakeRel -Flow 'force' -NoUninstaller
+    } 'refusing'
+    $script:LastPushedEngine = $fakeRel
+    Expect-Throw 'R3 Low 2: Invoke-Run -Flow force -NoUninstaller refuses when release engine was pushed' {
+        Invoke-Run -Id 'npp' -RunPrefix 't-' -Engine -Flow 'force' -NoUninstaller
+    } 'refusing'
+    $script:LastPushedEngine = ''
+    Expect-Throw 'R3 Low 2: Invoke-Run -Flow force -NoUninstaller refuses when no rig-exec engine was pushed' {
+        Invoke-Run -Id 'npp' -RunPrefix 't-' -Engine -Flow 'force' -NoUninstaller
+    } 'rig-exec'
 }
 
 # ------------------------------------------------------------------------ 3. riglib New-M2ExecArgs -Fp & exec-run.ps1 -PlanFile/-Fp
@@ -370,10 +453,12 @@ function Invoke-M2Fidelity([string]`$Before, [string]`$After, [string]`$Journal,
         (-not (Test-M4CutMidRun (Get-M4JournalFacts $commJ) 'exec' 'intent.flushed').ok)
     )
 
-    # H1, H2, M5 static checks on m4-app-crash.ps1.
+    # H1, H2, M5, R3 M1 static checks on m4-app-crash.ps1.
     $crashText = [IO.File]::ReadAllText((Join-Path $Guest 'm4-app-crash.ps1'))
-    Check 'H1/H2/M5: m4-app-crash.ps1 uses Assert-RigVmComputer, Resolve-ForceInstallDirs, -DataRootOnly, WaitTree, and install_il' (
+    Check 'H1/H2/M5/R3-M1: m4-app-crash.ps1 uses Assert-RigVmComputer, Get-PreInstallDirSet, Resolve-ForceInstallDirs, -DataRootOnly, WaitTree, and install_il' (
         $crashText.Contains('Assert-RigVmComputer') -and
+        $crashText.Contains('Get-PreInstallDirSet') -and
+        $crashText.Contains('-PreExistingDirs $preInstallDirs') -and
         $crashText.Contains('Resolve-ForceInstallDirs') -and
         $crashText.Contains('-DataRootOnly -ReportPath') -and
         (-not ($crashText -match "Invoke-M2Script\s+\`$RigInstallScript[^\r\n]*-EngineOnly")) -and
@@ -459,6 +544,43 @@ function Invoke-M2Fidelity([string]`$Before, [string]`$After, [string]`$Journal,
         (Test-C2BatchBudget 10 540 3 3) -ceq 'item_budget' -and
         $null -eq (Test-C2BatchBudget 10 540 2 3)
     )
+
+    # R3 M5: Invoke-Campaign preserves caller's $script:RigLogFile (evidence host.log) and Copy-C2CampaignLogs archives campaign logs.
+    $m5Work = Join-Path $Work 'm5-log-preserve'
+    $m5Runs = Join-Path $m5Work 'runs'
+    $m5Ev = Join-Path $m5Work 'evidence'
+    New-Item -ItemType Directory -Force $m5Runs, $m5Ev | Out-Null
+    $hostLog = Join-Path $m5Ev 'host.log'
+    & {
+        . (Join-Path $Vm 'rig.ps1')
+        $script:RunsDir = $m5Runs
+        $script:RigLogFile = $hostLog
+        function Get-PwFile { 'pw' }
+        function Remove-PwTemp { }
+        function Move-RunToOld { param([string]$Run) $null }
+        function Restore-Base { param([string]$Snapshot, [string]$ExecutionEngine, [switch]$No3D) }
+        function Push-Tools { param([string]$Engine, [switch]$NoBaselines, [string[]]$Installers, [switch]$HideExact, [switch]$ViewFile) }
+        function Get-CachedRunFiles { param([string]$Id) @() }
+        function Invoke-Run { param([string]$Id, [string]$RunPrefix, [switch]$Engine, [switch]$ExtraChecks, $M1b, [string]$ExpectTrust, [string]$Flow, [switch]$NoUninstaller) [pscustomobject]@{ run = "$RunPrefix$Id"; done = $true; seconds = 1; pulled = @('run.json') } }
+        function Test-RunResult { param([string]$Run, [datetime]$NotBefore) [pscustomobject]@{ ok = $true; started = '2026-12-12T00:00:00Z'; failed_phases = @(); error = $null } }
+
+        $tStart = Get-Date
+        Write-RigLog 'before campaign'
+        $null = Invoke-Campaign -Ids @('npp') -Nulls 0 -RunPrefix 'm4ext-' -Snapshot 'rig-base' -No3D
+        $logAfter = $script:RigLogFile
+        Write-RigLog 'after campaign'
+        $copied = @(Copy-C2CampaignLogs $m5Runs $m5Ev $tStart 'm4ext-npp')
+        $hostText = [IO.File]::ReadAllText($hostLog)
+        Check 'R3 M5: Invoke-Campaign preserves caller $script:RigLogFile and records campaign log path in host.log (fails on 0aca14c5)' (
+            $logAfter -ceq $hostLog -and
+            $hostText.Contains('before campaign') -and
+            $hostText.Contains('after campaign') -and
+            $hostText.Contains('campaign-')
+        ) "logAfter='$logAfter' hostText='$hostText'"
+        Check 'R3 M5: Copy-C2CampaignLogs archives campaign log and summary into evidence\campaigns' (
+            $copied.Count -ge 2 -and (@($copied | Where-Object { $_ -like '*m4ext-npp-campaign-*.log' }).Count -ge 1)
+        ) ($copied -join ', ')
+    }
 }
 
 # ------------------------------------------------------------------------ 8. m4-c2.sh --selftest (against real m4-traps.json)

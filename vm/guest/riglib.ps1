@@ -2126,23 +2126,39 @@ function Assert-RigVmComputer([string]$Name = "$env:COMPUTERNAME") {
     }
 }
 
-# Pure / filesystem-safe guard for -Flow force install-directory deletion (review H1):
-# canonicalizes with GetFullPath, rejects '..', '.', '/', wildcards, UNC/extended prefixes and any reparse point
-# along the path, denies protected roots by prefix (Windows, C:\cr, Common Files, ProgramData, Public,
-# user content folders, Roaming AppData), and allows only a strict app-owned directory below an install parent.
+# Pure / filesystem-safe guard for -Flow force install-directory deletion (reviews H1, R3 M1):
+# canonicalizes with GetFullPath, requires $raw.TrimEnd('\') -ieq $full, rejects '.', '..', '/', empty/space/dot-padded
+# segments, unresolved 8.3 short names ('~<digit>'), DOS device names, wildcards, UNC/extended prefixes and any reparse
+# point along the path, denies protected Windows/Microsoft/system roots by prefix, and allows only a strict app-owned
+# directory below an install parent.
 function Test-ForceSafeInstallDir([string]$Path) {
     if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
-    $raw = $Path.Trim().Trim('"')
-    if ($raw -match '[/\*\?]' -or $raw.StartsWith('\\')) { return $false }
-    if ($raw -notmatch '^[A-Za-z]:\\.+') { return $false }
-    # Reject '.' or '..' components BEFORE GetFullPath collapses them.
-    $rawSegs = @($raw.Split('\'))
+    $raw = $Path
+    if ($raw.StartsWith('"') -and $raw.EndsWith('"') -and $raw.Length -ge 2) { $raw = $raw.Substring(1, $raw.Length - 2) }
+    if ($raw.StartsWith(' ') -or $raw.EndsWith(' ')) { return $false }
+    if ($raw -match '[/\*\?<>\|\x00-\x1F"]' -or $raw.StartsWith('\\')) { return $false }
+    $rawNoTrail = $raw.TrimEnd('\')
+    if ($rawNoTrail -notmatch '^[A-Za-z]:\\.+') { return $false }
+    # Reject empty segments (double backslash), '.', '..', leading/trailing spaces, trailing dots,
+    # unresolved 8.3 short names ('~<digit>'), and DOS device names (CON, PRN, AUX, NUL, COM1..9, LPT1..9).
+    $dosDevices = @('CON', 'PRN', 'AUX', 'NUL', 'CLOCK$', 'CONIN$', 'CONOUT$',
+                    'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
+                    'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9')
+    $rawSegs = @($rawNoTrail.Split('\'))
+    if ($rawSegs.Count -lt 3) { return $false }
     for ($i = 1; $i -lt $rawSegs.Count; $i++) {
         $seg = $rawSegs[$i]
+        if ([string]::IsNullOrEmpty($seg)) { return $false }
         if ($seg -eq '.' -or $seg -eq '..') { return $false }
+        if ($seg.StartsWith(' ') -or $seg.EndsWith(' ') -or $seg.EndsWith('.')) { return $false }
+        if ($seg -match '~\d+(\.|$)') { return $false }
+        $baseName = ($seg.Split('.')[0]).ToUpperInvariant()
+        if ($dosDevices -contains $baseName) { return $false }
     }
-    try { $full = [IO.Path]::GetFullPath($raw).TrimEnd('\') } catch { return $false }
+    try { $full = [IO.Path]::GetFullPath($rawNoTrail).TrimEnd('\') } catch { return $false }
     if ($full -notmatch '^[A-Za-z]:\\.+') { return $false }
+    # Require exact lexical identity after GetFullPath (no silent normalization or dot/space stripping).
+    if ($rawNoTrail -ine $full) { return $false }
     # Reject any reparse point (junction or symlink) at $full or any existing ancestor below the drive root,
     # and if $full itself already exists, require it to be a directory (never a file).
     if ((Test-Path -LiteralPath $full) -and -not (Test-Path -LiteralPath $full -PathType Container)) { return $false }
@@ -2166,28 +2182,31 @@ function Test-ForceSafeInstallDir([string]$Path) {
         ($Target -ieq $px) -or $Target.StartsWith($px + '\', [StringComparison]::OrdinalIgnoreCase)
     }
     # Prefix-denied subtrees (never deleted at or below these roots).
+    $pfProtectedSubs = @(
+        'Common Files', 'WindowsApps', 'Windows Defender', 'Windows NT',
+        'WindowsPowerShell', 'dotnet', 'Windows Media Player', 'Windows Mail',
+        'Windows Photo Viewer', 'Windows Sidebar', 'Windows Portable Devices',
+        'Windows Security', 'Internet Explorer', 'Microsoft',
+        'Microsoft Update Health Tools', 'ModifiableWindowsApps',
+        'Reference Assemblies', 'MSBuild', 'PackageManagement',
+        'Uninstall Information', 'Microsoft.NET', 'Purge'
+    )
     $denyPrefixes = New-Object System.Collections.ArrayList
     foreach ($p in @(
         $env:SystemRoot, 'C:\Windows', 'C:\cr',
         $env:ProgramData, 'C:\ProgramData',
         $env:PUBLIC, 'C:\Users\Public',
-        $env:APPDATA,
-        'C:\Program Files\Common Files', 'C:\Program Files (x86)\Common Files',
-        'C:\Program Files\WindowsApps', 'C:\Program Files\Windows Defender', 'C:\Program Files\Windows NT',
-        'C:\Program Files (x86)\Windows Defender', 'C:\Program Files (x86)\Windows NT'
+        $env:APPDATA
     )) {
         if ($p) { [void]$denyPrefixes.Add($p) }
     }
-    if ($env:ProgramFiles) {
-        [void]$denyPrefixes.Add((Join-Path $env:ProgramFiles 'Common Files'))
-        [void]$denyPrefixes.Add((Join-Path $env:ProgramFiles 'WindowsApps'))
-        [void]$denyPrefixes.Add((Join-Path $env:ProgramFiles 'Windows Defender'))
-        [void]$denyPrefixes.Add((Join-Path $env:ProgramFiles 'Windows NT'))
-    }
-    if (${env:ProgramFiles(x86)}) {
-        [void]$denyPrefixes.Add((Join-Path ${env:ProgramFiles(x86)} 'Common Files'))
-        [void]$denyPrefixes.Add((Join-Path ${env:ProgramFiles(x86)} 'Windows Defender'))
-        [void]$denyPrefixes.Add((Join-Path ${env:ProgramFiles(x86)} 'Windows NT'))
+    $pfRoots = @('C:\Program Files', 'C:\Program Files (x86)')
+    if ($env:ProgramFiles) { $pfRoots += $env:ProgramFiles }
+    if (${env:ProgramFiles(x86)}) { $pfRoots += ${env:ProgramFiles(x86)} }
+    foreach ($pfr in ($pfRoots | Select-Object -Unique)) {
+        foreach ($sub in $pfProtectedSubs) {
+            [void]$denyPrefixes.Add((Join-Path $pfr $sub))
+        }
     }
     if ($env:USERPROFILE) {
         foreach ($sub in 'Documents', 'Desktop', 'Downloads', 'Pictures', 'Music', 'Videos', 'OneDrive') {
@@ -2237,19 +2256,94 @@ function Test-ForceSafeInstallDir([string]$Path) {
     $false
 }
 
-# Resolves ONLY the app's own validated install directory(ies) for -Flow force / crash force setup (review H1).
+# Pure / streaming check (review R3 M1): returns $true if $DirPath already existed as a 'D' record in snap0 (.tsv or .tsv.gz).
+# Fails closed ($true = treat as pre-existing) if $Snap0Path is non-empty and unreadable.
+function Test-DirInSnap0([string]$Snap0Path, [string]$DirPath) {
+    if ([string]::IsNullOrWhiteSpace($Snap0Path) -or [string]::IsNullOrWhiteSpace($DirPath)) { return $false }
+    if (-not (Test-Path -LiteralPath $Snap0Path -PathType Leaf)) { return $true }
+    $want = 'D' + "`t" + $DirPath.TrimEnd('\').Replace('\', '\\') + "`t"
+    $fs = $null; $gz = $null; $sr = $null
+    try {
+        $fs = [IO.File]::OpenRead($Snap0Path)
+        $b0 = $fs.ReadByte(); $b1 = $fs.ReadByte()
+        $fs.Position = 0
+        if ($b0 -eq 0x1F -and $b1 -eq 0x8B) {
+            $gz = New-Object System.IO.Compression.GZipStream($fs, [System.IO.Compression.CompressionMode]::Decompress)
+            $sr = New-Object System.IO.StreamReader($gz, [System.Text.Encoding]::UTF8)
+        } else {
+            $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
+        }
+        while ($null -ne ($line = $sr.ReadLine())) {
+            if ($line.StartsWith($want, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+        }
+        return $false
+    } catch {
+        return $true
+    } finally {
+        if ($sr) { $sr.Dispose() }
+        if ($gz) { $gz.Dispose() }
+        if ($fs) { $fs.Dispose() }
+    }
+}
+
+# Captures existing directories (depth 1..3) under allowed app-install parents BEFORE install (for m4-app-crash.ps1, R3 M1).
+function Get-PreInstallDirSet {
+    $set = New-Object 'System.Collections.Generic.List[string]'
+    $roots = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, 'D:\Apps')
+    if ($env:LOCALAPPDATA) { $roots += @($env:LOCALAPPDATA, (Join-Path $env:LOCALAPPDATA 'Programs')) }
+    if ($env:USERPROFILE) { $roots += (Join-Path $env:USERPROFILE 'Tools') }
+    $walk = {
+        param([string]$Dir, [int]$Depth)
+        if ($Depth -gt 3 -or -not (Test-Path -LiteralPath $Dir -PathType Container)) { return }
+        try {
+            foreach ($sub in [IO.Directory]::GetDirectories($Dir)) {
+                $n = $sub.TrimEnd('\')
+                [void]$set.Add($n)
+                try {
+                    if (([IO.File]::GetAttributes($n) -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+                        & $walk $n ($Depth + 1)
+                    }
+                } catch { }
+            }
+        } catch { }
+    }
+    foreach ($r in ($roots | Where-Object { $_ } | Select-Object -Unique)) {
+        & $walk $r 1
+    }
+    @($set | Select-Object -Unique)
+}
+
+# Resolves ONLY the app's own validated install directory(ies) for -Flow force / crash force setup (reviews H1, R3 M1).
 # If an anchor directory is known from $Main.loc or $App.launch, fp.json InstallRoot entries are restricted to
 # paths equal to, inside, or a safe ancestor of that anchor (never unrelated roots).
-function Resolve-ForceInstallDirs([string]$FpPath, $App, $Main) {
+# When $Snap0Path or $PreExistingDirs is supplied, any directory that already existed before install is refused.
+function Resolve-ForceInstallDirs {
+    param(
+        [string]$FpPath,
+        $App,
+        $Main,
+        [string]$Snap0Path = '',
+        [string[]]$PreExistingDirs = @()
+    )
+    $preSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($pd in @($PreExistingDirs)) {
+        if ($pd) { [void]$preSet.Add("$pd".TrimEnd('\')) }
+    }
+    $existedBefore = {
+        param([string]$Norm)
+        if ($preSet.Count -gt 0 -and $preSet.Contains($Norm)) { return $true }
+        if ($Snap0Path -and (Test-DirInSnap0 $Snap0Path $Norm)) { return $true }
+        $false
+    }
     $anchor = ''
     if ($Main -and "$($Main.loc)".Trim() -and (Test-ForceSafeInstallDir "$($Main.loc)")) {
-        $anchor = [IO.Path]::GetFullPath("$($Main.loc)".Trim().Trim('"')).TrimEnd('\')
+        $anchor = [IO.Path]::GetFullPath("$($Main.loc)".Trim().Trim('"').TrimEnd('\')).TrimEnd('\')
     } elseif ($App -and $App.launch -and $Main -and (Get-Command Resolve-LaunchExe -ErrorAction SilentlyContinue)) {
         $exe = Resolve-LaunchExe $App $Main
         if ($exe) {
             $p = Split-Path -Parent $exe
             if ($p -and (Test-ForceSafeInstallDir $p)) {
-                $anchor = [IO.Path]::GetFullPath($p.Trim().Trim('"')).TrimEnd('\')
+                $anchor = [IO.Path]::GetFullPath($p.Trim().Trim('"').TrimEnd('\')).TrimEnd('\')
             }
         }
     }
@@ -2264,7 +2358,8 @@ function Resolve-ForceInstallDirs([string]$FpPath, $App, $Main) {
     $add = {
         param([string]$Cand)
         if (-not (Test-ForceSafeInstallDir $Cand)) { return }
-        $norm = [IO.Path]::GetFullPath($Cand.Trim().Trim('"')).TrimEnd('\')
+        $norm = [IO.Path]::GetFullPath($Cand.Trim().Trim('"').TrimEnd('\')).TrimEnd('\')
+        if (& $existedBefore $norm) { return }
         if (-not (& $matchesAnchor $norm)) { return }
         if (@($dirs | Where-Object { $_ -ieq $norm }).Count -eq 0) { [void]$dirs.Add($norm) }
     }
