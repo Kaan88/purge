@@ -579,7 +579,7 @@ try {
             pulled = 0; failed_phases = @(); installer_sha256 = $null
         }
         $driftDetected = $false
-        $preBootRefused = $false
+        $runAttempted = $false
         try {
             # M3: fail fast before boot if an offline run lacks any installer/plant file Get-AppFiles needs.
             if ($c1Offline -and $p.id) {
@@ -606,6 +606,7 @@ try {
             $inst = @()
             if ($p.id) { $inst = @(Get-CachedRunFiles -Id $p.id) }
             Push-Tools -Engine $engineFull -Installers $inst
+            $runAttempted = $true
             if ($p.id) {
                 $res = Invoke-Run -Id $p.id -RunPrefix $c1PrefixArg -Engine -Offline:$runOffline
             } else {
@@ -651,9 +652,8 @@ try {
             $rec.error = $_.Exception.Message
             Write-RigLog "!! run $($p.run) failed: $($rec.error)"
             if ($rec.error -like 'HASH_DRIFT:*') { $driftDetected = $true; $summary.hash_drift_stopped = $true }
-            if ($rec.error -like 'OFFLINE_MISSING_FILE:*') { $preBootRefused = $true }
             if ($script:RigDiskStop -or $script:RigRamStop) { $summary.reserve_stopped = $true }
-            if (-not $driftDetected -and -not $preBootRefused -and $ownsVm) {
+            if (-not $driftDetected -and $runAttempted) {
                 try { $rec.pulled = @(Pull-Run -Run $p.run).Count } catch { }
             }
         }

@@ -522,17 +522,18 @@ function Push-RigInnoCompilerInstaller {
 $ErrorActionPreference = 'Stop'
 . 'C:\cr\guest\inno-setup.ps1'
 if (Find-RigInnoCompiler -RequireUsable) { 'RIG-INNO-COMPILER present' }
+elseif (Test-RigInnoInstaller "C:\cr\inst\$RigInnoFile") { 'RIG-INNO-COMPILER installer' }
 else { 'RIG-INNO-COMPILER missing' }
 '@
-        if (-not $probe.done -or $probe.log -notmatch '(?m)^RIG-INNO-COMPILER (present|missing)\r?$') {
-            throw 'Could not verify the Inno Setup compiler in the restored guest'
+        if (-not $probe.done -or $probe.log -notmatch '(?m)^RIG-INNO-COMPILER (present|installer|missing)\r?$') {
+            throw 'Could not verify the Inno Setup compiler or installer in the restored guest'
         }
-        if ($Matches[1] -eq 'present') { return }
+        if ($Matches[1] -ne 'missing') { return }
     }
     if (-not $Installer) { $Installer = Join-Path $script:CacheDir $meta.file }
     if (-not (Test-Path -LiteralPath $Installer -PathType Leaf)) {
         if ($Offline) {
-            throw "Offline compiler work requires $($meta.file) because the restored guest has no usable ISCC.exe. Pass -InnoSetupInstaller or cache it at '$script:CacheDir'."
+            throw "The restored guest has no usable ISCC.exe or pinned $($meta.file). Pass -InnoSetupInstaller or cache it at '$script:CacheDir' for offline compiler work."
         }
         return
     }
@@ -561,13 +562,16 @@ function Get-EnginePush {
     [pscustomobject]@{ engine = (Resolve-Path -LiteralPath $Engine).ProviderPath; baselines = $bl }
 }
 
-# Pure: the files of the host installer cache (vm\cache\inst) a run of app $Id uses: its installer, the
+# Pure: the files of the host installer cache (vm\cache\inst) the run uses: the app installers, the
 # installers of its pre / post / upgrade_from apps and its plant files (apps.ps1 Get-AppFiles), where the cache
 # holds them. Returns full paths.
 function Get-CachedRunFiles {
-    param([Parameter(Mandatory)][string]$Id, [string]$CacheDir = $script:CacheDir)
-    if (-not (Test-Path -LiteralPath (Join-Path $CacheDir 'cache-sources.json'))) { return @() }
-    $names = & { . (Join-Path $script:RigDir (HostPath 'guest\apps.ps1')); Get-AppFiles $Id }
+    param([Parameter(Mandatory)][string[]]$Id, [string]$CacheDir = $script:CacheDir)
+    if (-not (Test-Path -LiteralPath (Join-Path $CacheDir 'cache-sources.json') -PathType Leaf)) { return @() }
+    $names = & {
+        . (Join-Path $script:RigDir (HostPath 'guest\apps.ps1'))
+        $Id | ForEach-Object { Get-AppFiles $_ } | Select-Object -Unique
+    }
     @($names | ForEach-Object { Join-Path $CacheDir $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
 }
 
@@ -587,10 +591,19 @@ function Assert-OfflineAppInstallers([string]$Id, [object[]]$Installers) {
     }
 }
 
-# Before boot, validate host cache files that would be pushed and check snapshot coverage for the rest.
+function Get-FrozenInstallerHash([string]$AppId, [string]$File) {
+    if (-not $AppId) { return }
+    $runPath = Join-Path $script:FrozenDir (HostPath "$AppId\run.json")
+    if (Test-Path -LiteralPath $runPath -PathType Leaf) {
+        $record = [IO.File]::ReadAllText($runPath) | ConvertFrom-Json -ErrorAction Stop
+        if ($record.installer -eq "C:\cr\inst\$File") { $record.installer_sha256 }
+    }
+}
+
+# Before boot, check the installers sharing one cache transfer and the snapshot coverage for the rest.
 function Assert-OfflineRunFiles {
     param(
-        [Parameter(Mandatory)][string] $Id,
+        [Parameter(Mandatory)][string[]] $Id,
         [string] $CacheDir = $script:CacheDir,
         [string] $Snapshot = 'rig-base',
         [string[]] $BakedFiles = $null,
@@ -598,31 +611,47 @@ function Assert-OfflineRunFiles {
     )
     . (Join-Path $script:RigDir (HostPath 'guest\apps.ps1'))
     . (Join-Path $script:RigDir (HostPath 'guest\riglib.ps1')) -InstallerValidationOnly
-    $installers = @(Get-AppRunInstallers $Id)
-    Assert-OfflineAppInstallers -Id $Id -Installers $installers
-    $need = @(Get-AppFiles $Id)
+    $installers = @(foreach ($appId in $Id) {
+        $appInstallers = @(Get-AppRunInstallers $appId)
+        Assert-OfflineAppInstallers -Id $appId -Installers $appInstallers
+        $appInstallers
+    })
+    $need = @($Id | ForEach-Object { Get-AppFiles $_ } | Select-Object -Unique)
+    $cachedFiles = @(Get-CachedRunFiles -Id $Id -CacheDir $CacheDir)
     $manifestPath = Join-Path $CacheDir 'cache-sources.json'
-    $hasManifest = Test-Path -LiteralPath $manifestPath -PathType Leaf
-    $manifest = $null
+    $manifest = @{}
+    # The manifest goes to the guest only when there is at least one cache file to push.
+    if ($cachedFiles.Count) {
+        try {
+            $json = [IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json -ErrorAction Stop
+            foreach ($entry in $json.PSObject.Properties) { $manifest[$entry.Name] = $entry.Value }
+        } catch { throw "OFFLINE_INVALID_FILE: Cannot read '$manifestPath' ($($_.Exception.Message))" }
+    }
     $baked = @()
     if ($null -ne $BakedFiles) {
         $baked = $BakedFiles
     } elseif ($script:RigBakedSnapshots -contains $Snapshot) {
         $baked = $script:RigSnapshotBakedFiles
     }
+    # The frozen M0 runs record the Inbound rig-base installers, also used by m2-base and dirty-base.
+    $hasFrozenHashes = $null -eq $BakedFiles -and $script:VmName -eq 'Inbound-Win11-Test' -and
+        $Snapshot -in 'rig-base', 'm2-base', 'dirty-base'
     $missing = New-Object 'System.Collections.Generic.List[string]'
     foreach ($f in $need) {
         $file = Join-Path $CacheDir $f
-        if (-not ($hasManifest -and (Test-Path -LiteralPath $file -PathType Leaf))) {
-            if ($baked -notcontains $f) { [void]$missing.Add($f) }
+        if ($cachedFiles -notcontains $file) {
+            if ($baked -notcontains $f) {
+                [void]$missing.Add($f)
+            } elseif ($manifest[$f]) {
+                $bakedSha = if ($hasFrozenHashes) {
+                    $baseApp = $Apps | Where-Object { $_.file -eq $f } | Select-Object -First 1
+                    Get-FrozenInstallerHash -AppId $baseApp.id -File $f
+                }
+                if (-not $bakedSha -or $bakedSha -ne $manifest[$f].sha256) {
+                    throw "OFFLINE_INVALID_FILE: Baked '$f' in '$Snapshot' cannot satisfy the pushed manifest sha256 $($manifest[$f].sha256). Cache the matching installer."
+                }
+            }
             continue
-        }
-        if ($null -eq $manifest) {
-            $manifest = @{}
-            try {
-                $json = [IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json -ErrorAction Stop
-                foreach ($entry in $json.PSObject.Properties) { $manifest[$entry.Name] = $entry.Value }
-            } catch { throw "OFFLINE_INVALID_FILE: '$f' cannot be verified against '$manifestPath' ($($_.Exception.Message))" }
         }
         $expected = $manifest[$f].sha256
         if ($expected -notmatch '^[a-f0-9]{64}$') {
@@ -645,8 +674,8 @@ function Assert-OfflineRunFiles {
         }
     }
     if ($missing.Count -gt 0) {
-        $why = if (-not $hasManifest) { "host cache manifest missing at $(Join-Path $CacheDir 'cache-sources.json')" } else { "not in host cache ($CacheDir) or snapshot '$Snapshot'" }
-        throw ("OFFLINE_MISSING_FILE: Offline run of '{0}' cannot fetch missing installer/plant file(s): {1} ({2})" -f $Id, ($missing -join ', '), $why)
+        $why = if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { "host cache manifest missing at $manifestPath" } else { "not in host cache ($CacheDir) or snapshot '$Snapshot'" }
+        throw ("OFFLINE_MISSING_FILE: Offline run of '{0}' cannot fetch missing installer/plant file(s): {1} ({2})" -f ($Id -join ', '), ($missing -join ', '), $why)
     }
     $need
 }
@@ -1141,6 +1170,7 @@ function Invoke-Campaign {
         foreach ($p in $plan) {
             $t = Get-Date
             $rec = [ordered]@{ run = $p.run; id = $p.id; engine = ($useEngine -and [bool]$p.id); network_mode = $null; ok = $false; error = $null; start = $t.ToString('o'); end = $null; seconds = $null; pulled = 0; started = $null; failed_phases = @() }
+            $runAttempted = $false
             try {
                 if ($Offline -and $p.id) { $null = Assert-OfflineRunFiles -Id $p.id -CacheDir $script:CacheDir -Snapshot $Snapshot }
                 # Before anything else, so neither Invoke-Run nor the catch's Pull-Run sees an older run's files.
@@ -1158,6 +1188,7 @@ function Invoke-Campaign {
                 $inst = @(); if ($p.id) { $inst = @(Get-CachedRunFiles -Id $p.id) }
                 Push-Tools -Engine $Engine -NoBaselines:$NoBaselines -Installers $inst -HideExact:$HideExact -ViewFile:$DataRoot
                 if ($DataRoot) { $null = Initialize-RigDataRoot -ExpectTrust $(if ($p.id) { $ExpectTrust } else { '' }) }
+                $runAttempted = $true
                 if ($p.id) { $res = Invoke-Run -Id $p.id -RunPrefix $RunPrefix -Engine:$useEngine -ExtraChecks:$ExtraChecks -M1b $M1b -ExpectTrust $ExpectTrust -Flow $Flow -NoUninstaller:$NoUninstaller -Offline:$appliedOffline }
                 else { $res = Invoke-Run -NullRun $p.null -RunPrefix $RunPrefix -NullWaitSec $NullWaitSec -Offline:$appliedOffline }
                 $rec.pulled = @($res.pulled).Count
@@ -1168,7 +1199,7 @@ function Invoke-Campaign {
             } catch {
                 $rec.error = $_.Exception.Message
                 Write-RigLog "!! run $($p.run) failed: $($rec.error)"
-                if ($rec.error -notlike 'OFFLINE_MISSING_FILE:*') {
+                if ($runAttempted) {
                     try { $rec.pulled = @(Pull-Run -Run $p.run).Count } catch { }
                 }
             }
@@ -1506,12 +1537,9 @@ function Invoke-M2Mode {
         if (-not $appIds.Count) { $appIds = @('npp', 'firefox') }
         if ($appIds -contains 'none') { $appIds = @() }
         foreach ($a in $appIds) { $null = Get-RunName -Id $a -RunPrefix "$run-" -Engine }
-        if ($Offline) {
-            $installers = @(foreach ($a in $appIds) {
-                $null = Assert-OfflineRunFiles -Id $a -Snapshot $Snapshot
-                Get-CachedRunFiles -Id $a
-            })
-            $installers = @($installers | Select-Object -Unique)
+        if ($Offline -and $appIds.Count) {
+            $null = Assert-OfflineRunFiles -Id $appIds -Snapshot $Snapshot
+            $installers = @(Get-CachedRunFiles -Id $appIds)
         }
     }
     New-Item -ItemType Directory -Force $script:RunsDir | Out-Null
@@ -1604,7 +1632,7 @@ function Find-TestInList([string[]]$Lines, [string]$Name) {
 function Invoke-M2ElevatedTests {
     param($Tests = (Get-M2ElevatedTestSpecs), [string]$Snapshot = 'm2-base', [string]$RunPrefix = '',
           [string]$CargoTargetDir = $(if ($env:RIG_TEST_TARGET) { $env:RIG_TEST_TARGET } else { Join-Path $script:RepoRoot (HostPath 'target\rig-elevated') }),
-          [switch]$NoRestore, [int]$TimeoutSec = 900)
+          [switch]$NoRestore, [int]$TimeoutSec = 900, [switch]$Offline)
     Assert-RigVm
     $run = "$RunPrefix" + 'm2-elevated'
     if ($run -cnotmatch '^[a-z0-9][a-z0-9_.-]*$') { throw "bad run name '$run'" }
@@ -1645,7 +1673,10 @@ function Invoke-M2ElevatedTests {
             $rows += $row
         }
         # Guest run.
-        if ($NoRestore) { Wait-Agent -TimeoutSec 120 } else { Restore-Base -Snapshot $Snapshot }
+        if ($NoRestore) {
+            if ($Offline) { Assert-VmOffline }
+            Wait-Agent -TimeoutSec 120
+        } else { Restore-Base -Snapshot $Snapshot -Offline:$Offline }
         $null = Invoke-Guest @('mkdir', '--parents', 'C:\cr\tests')
         $lines = @()
         foreach ($row in @($rows | Where-Object { $_.exe })) {
@@ -2163,7 +2194,7 @@ if ($MyInvocation.InvocationName -ne '.' -and $Mode -ne 'campaign') {
     $m2Modes = @('m2-traps', 'm2-fidelity', 'm2-crash', 'm2-reboot', 'm2-install', 'm2-elevated')
     if ($m2Modes -cnotcontains $Mode) { throw "-Mode must be campaign, m3-elevated-ci, one of $($m1bModes -join ', ') or one of $($m2Modes -join ', ') (got '$Mode')" }
     $m2Snap = $(if ($PSBoundParameters.ContainsKey('Snapshot')) { $Snapshot } else { 'm2-base' })
-    if ($Mode -eq 'm2-elevated') { $null = Invoke-M2ElevatedTests -Snapshot $m2Snap -RunPrefix $RunPrefix; return }
+    if ($Mode -eq 'm2-elevated') { $null = Invoke-M2ElevatedTests -Snapshot $m2Snap -RunPrefix $RunPrefix -Offline:$Offline; return }
     $null = Invoke-M2Mode -Mode $Mode -Snapshot $m2Snap -Engine $Engine -RunPrefix $RunPrefix -HardPowerOff:$M2HardPowerOff -FaultPoints $M2FaultPoints `
                           -Apps $M2Apps -BatchSize $M2BatchSize -Null:$M2Null -AppBands $M2AppBands -ExecutionEngine $ExecutionEngine -No3D:$No3D -Offline:$Offline
 } elseif ($MyInvocation.InvocationName -ne '.' -and ($Ids.Count -gt 0 -or $Nulls -gt 0)) {

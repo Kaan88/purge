@@ -611,13 +611,13 @@ function Invoke-M2Fidelity([string]`$Before, [string]`$After, [string]`$Journal,
     & {
         . (Join-Path $Vm 'rig.ps1')
         $script:RunsDir = $m5Runs
+        $script:CacheDir = Join-Path $m5Work 'cache'
         $script:RigLogFile = $hostLog
         function Get-PwFile { 'pw' }
         function Remove-PwTemp { }
         function Move-RunToOld { param([string]$Run) $null }
         function Restore-Base { param([string]$Snapshot, [string]$ExecutionEngine, [switch]$No3D, [switch]$Offline) }
         function Push-Tools { param([string]$Engine, [switch]$NoBaselines, [string[]]$Installers, [switch]$HideExact, [switch]$ViewFile) }
-        function Get-CachedRunFiles { param([string]$Id) @() }
         function Invoke-Run { param([string]$Id, [string]$RunPrefix, [switch]$Engine, [switch]$ExtraChecks, $M1b, [string]$ExpectTrust, [string]$Flow, [switch]$NoUninstaller, [switch]$Offline) [pscustomobject]@{ run = "$RunPrefix$Id"; done = $true; seconds = 1; pulled = @('run.json') } }
         function Test-RunResult { param([string]$Run, [datetime]$NotBefore) [pscustomobject]@{ ok = $true; started = '2026-12-12T00:00:00Z'; failed_phases = @(); error = $null } }
 

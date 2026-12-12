@@ -68,6 +68,11 @@ Output=no
     }
 }
 
+function Test-RigInnoInstaller([string]$Path) {
+    (Test-Path -LiteralPath $Path -PathType Leaf) -and
+        ((Get-FileHash -Algorithm SHA256 -LiteralPath $Path -ErrorAction Stop).Hash -eq $RigInnoSha256)
+}
+
 # Ensures Inno Setup 6 (ISCC.exe) is installed in the guest under $InstallDir (default C:\cr\tools\inno6, rig-owned).
 # Verifies the official vendor installer SHA-256 against $RigInnoSha256 before running it.
 function Install-RigInnoCompiler([string]$InstallDir = 'C:\cr\tools\inno6', [string]$InstDir = 'C:\cr\inst') {
@@ -76,11 +81,8 @@ function Install-RigInnoCompiler([string]$InstallDir = 'C:\cr\tools\inno6', [str
     if ($existing) { return $existing }
     New-Item -ItemType Directory -Force $InstDir | Out-Null
     $installer = Join-Path $InstDir $RigInnoFile
-    if (Test-Path -LiteralPath $installer -PathType Leaf) {
-        $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash.ToLowerInvariant()
-        if ($h -ne $RigInnoSha256) {
-            Remove-Item -LiteralPath $installer -Force
-        }
+    if ((Test-Path -LiteralPath $installer -PathType Leaf) -and -not (Test-RigInnoInstaller $installer)) {
+        Remove-Item -LiteralPath $installer -Force
     }
     if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
         if (Get-Command Fetch -CommandType Function -ErrorAction SilentlyContinue) {

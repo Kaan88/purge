@@ -2487,6 +2487,27 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
             $node.Extent.Text -match '-Snapshot \$m2Snap\b'
     }, $true)
     Check 'M4: rig.ps1 M2 CLI dispatch forwards -Offline' ($dispatch.Extent.Text -match '-Offline:\$Offline\b')
+    $elevatedDispatch = $rigAst.Find({
+        param($node)
+        $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Invoke-M2ElevatedTests'
+    }, $true)
+    Check 'M2 elevated CLI dispatch forwards -Offline' ($elevatedDispatch.Extent.Text -match '-Offline:\$Offline\b')
+    & {
+        $script:RunsDir = Join-Path $Work 'm2-elevated-offline-runs'
+        $script:elevatedRestore = $null
+        function Get-PwFile { 'fake' }
+        function Remove-PwTemp { }
+        function cargo { throw 'self-test must not build product tests' }
+        function Restore-Base {
+            param([string]$Snapshot, [switch]$Offline)
+            $script:elevatedRestore = [pscustomobject]@{ snapshot = $Snapshot; offline = [bool]$Offline }
+        }
+        function Invoke-Guest { [pscustomobject]@{ code = 0; out = @() } }
+        $elevated = Invoke-M2ElevatedTests -Tests @() -Snapshot 'm2-base' -Offline
+        Check 'M2 elevated tests restore the snapshot offline' (
+            -not $elevated.error -and $script:elevatedRestore.snapshot -eq 'm2-base' -and $script:elevatedRestore.offline
+        ) "$($elevated.error); $($script:elevatedRestore | ConvertTo-Json -Compress)"
+    }
     & {
         $script:RunsDir = Join-Path $Work 'm2-offline-runs'
         function Get-M2Engine { param([string]$Engine) $Engine }
@@ -2511,14 +2532,24 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
         $script:innoHashes = 0
         $script:innoCopies = @()
         $script:innoHash = '0' * 64
+        $guestInstaller = Join-Path $Work 'guest-inno.exe'
+        [IO.File]::WriteAllText($guestInstaller, 'guest installer fixture')
+        $script:guestInnoHash = $RigInnoSha256
         function Invoke-GuestJob {
             param([string]$Text, [string]$Name, [int]$TimeoutSec)
             if ($Text -notmatch 'Find-RigInnoCompiler -RequireUsable') { throw "unexpected probe: $Text" }
             $script:innoProbes++
-            [pscustomobject]@{ done = $true; log = "RIG-INNO-COMPILER $script:innoState" }
+            $log = if ($script:innoState -eq 'installer') {
+                # Run the real probe against a fixture for the guest file, with no compiler in the guest.
+                $localProbe = $Text.Replace(". 'C:\cr\guest\inno-setup.ps1'", 'function Find-RigInnoCompiler { param([switch]$RequireUsable) }')
+                $localProbe = $localProbe.Replace('"C:\cr\inst\$RigInnoFile"', '$guestInstaller')
+                & ([scriptblock]::Create($localProbe))
+            } else { "RIG-INNO-COMPILER $script:innoState" }
+            [pscustomobject]@{ done = $true; log = $log }
         }
         function Get-FileHash {
             param([string]$LiteralPath, [string]$Algorithm, $ErrorAction)
+            if ($LiteralPath -eq $guestInstaller) { return [pscustomobject]@{ Hash = $script:guestInnoHash } }
             $script:innoHashes++
             [pscustomobject]@{ Hash = $script:innoHash }
         }
@@ -2550,6 +2581,18 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
         Check 'M3: online compiler work skips the host probe and hash and allows guest download' (
             $script:innoProbes -eq 4 -and $script:innoHashes -eq 2 -and $script:innoCopies.Count -eq 2
         )
+        $script:innoState = 'installer'
+        $guestInstallerErr = $null
+        try { Push-RigInnoCompilerInstaller -Offline -Installer (Join-Path $script:CacheDir 'missing.exe') } catch { $guestInstallerErr = $_.Exception.Message }
+        Check 'Offline compiler work accepts a pinned installer in the restored guest without a host copy' (
+            -not $guestInstallerErr -and $script:innoProbes -eq 5 -and $script:innoHashes -eq 2 -and $script:innoCopies.Count -eq 2
+        ) "$guestInstallerErr"
+        $script:guestInnoHash = '0' * 64
+        $guestInstallerErr = $null
+        try { Push-RigInnoCompilerInstaller -Offline -Installer (Join-Path $script:CacheDir 'missing.exe') } catch { $guestInstallerErr = $_.Exception.Message }
+        Check 'Offline compiler work still requires a pinned installer when the guest copy is corrupt' (
+            $guestInstallerErr -match 'no usable ISCC\.exe or pinned' -and $script:innoCopies.Count -eq 2
+        ) "$guestInstallerErr"
     }
 
     # M1: Invoke-Campaign -NoRestore sets link state explicitly both ways and records the applied mode
@@ -2645,6 +2688,26 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
     [IO.File]::WriteAllText((Join-Path $m3Cache 'cache-sources.json'), (@{ 'thunderbird.exe' = @{ sha256 = $sha } } | ConvertTo-Json))
     $okTb = (Assert-OfflineRunFiles -Id 'firefox-tb' -CacheDir $m3Cache -Snapshot 'rig-base')
     Check 'M3 Assert-OfflineRunFiles accepts firefox-tb once thunderbird.exe is cached (firefox.exe baked)' (($okTb -join ',') -eq 'firefox.exe,thunderbird.exe')
+    $manifestPath = Join-Path $m3Cache 'cache-sources.json'
+    $manifest = @{ 'thunderbird.exe' = @{ sha256 = $sha }; 'Firefox.EXE' = @{ sha256 = '0' * 64 } }
+    [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json))
+    $conflictingManifest = $null
+    try { $null = Assert-OfflineRunFiles -Id 'firefox-tb' -CacheDir $m3Cache -Snapshot 'rig-base' } catch { $conflictingManifest = $_.Exception.Message }
+    Check 'Offline preflight refuses baked Firefox when the manifest pushed with Thunderbird pins different bytes' (
+        $conflictingManifest -match 'OFFLINE_INVALID_FILE.*firefox\.exe.*manifest'
+    ) "$conflictingManifest"
+    $sharedTransferErr = $null
+    try { $null = Assert-OfflineRunFiles -Id @('thunderbird', 'firefox') -CacheDir $m3Cache -Snapshot 'rig-base' } catch { $sharedTransferErr = $_.Exception.Message }
+    Check 'Offline preflight checks conflicts across separate apps sharing one manifest push' (
+        $sharedTransferErr -match 'OFFLINE_INVALID_FILE.*firefox\.exe.*manifest'
+    ) "$sharedTransferErr"
+    $okFirefox = Assert-OfflineRunFiles -Id 'firefox' -CacheDir $m3Cache -Snapshot 'rig-base'
+    Check 'Offline preflight ignores the host manifest when the run has no cache files to push' ($okFirefox -contains 'firefox.exe')
+    $frozenFirefox = [IO.File]::ReadAllText((Join-Path $script:FrozenDir 'firefox\run.json')) | ConvertFrom-Json
+    $manifest['Firefox.EXE'].sha256 = $frozenFirefox.installer_sha256
+    [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json))
+    $matchesBaked = Assert-OfflineRunFiles -Id 'firefox-tb' -CacheDir $m3Cache -Snapshot 'rig-base'
+    Check 'Offline preflight accepts a pushed manifest entry matching the baked Firefox hash' ($matchesBaked -contains 'firefox.exe')
     $m3Unk = $null; try { $null = Assert-OfflineRunFiles -Id 'firefox' -CacheDir $m3Cache -Snapshot 'custom-snap' } catch { $m3Unk = $_.Exception.Message }
     Check 'M3 Assert-OfflineRunFiles refuses firefox on unknown snapshot when not cached' ($m3Unk -match 'OFFLINE_MISSING_FILE.*firefox\.exe') "$m3Unk"
 
@@ -2654,6 +2717,25 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
         $resFailFast[0].ok -eq $false -and $resFailFast[0].error -match 'OFFLINE_MISSING_FILE' -and
         $script:vboxCalls.Count -eq 0
     ) ("err=$($resFailFast[0].error); vbox=$($script:vboxCalls -join ' | ')")
+    & {
+        function Pull-Run([string]$Run) {
+            [IO.File]::WriteAllText((Join-Path $script:RunsDir "$Run\run.log"), 'stale guest output')
+            'run.log'
+        }
+        $manifest['thunderbird.exe'].sha256 = '0' * 64
+        [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json))
+        foreach ($case in @(@{ id = 'firefox-tb'; error = 'OFFLINE_INVALID_FILE' }, @{ id = 'vs'; error = 'OFFLINE_NETWORK_REQUIRED' })) {
+            $runDir = Join-Path $script:RunsDir $case.id
+            New-Item -ItemType Directory -Path $runDir | Out-Null
+            $runLog = Join-Path $runDir 'run.log'
+            [IO.File]::WriteAllText($runLog, 'previous host output')
+            $refused = @(Invoke-Campaign -Ids @($case.id) -Nulls 0 -Offline)[0]
+            Check "Offline preflight refusal for $($case.id) preserves the host run and skips the pull" (
+                $refused.error -like "$($case.error):*" -and $refused.pulled -eq 0 -and
+                [IO.File]::ReadAllText($runLog) -ceq 'previous host output'
+            ) "$($refused.error); pulled=$($refused.pulled)"
+        }
+    }
 }
 
 # ------------------------------------- m3-e2e ambient set: null runs, one window, the build (RIG.md section 17.1)

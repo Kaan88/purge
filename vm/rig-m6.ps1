@@ -157,17 +157,15 @@ function Assert-M6OfflineBatchPreflight {
         [string]$Snapshot = $M6Snapshot
     )
     $problems = New-Object 'System.Collections.Generic.List[string]'
-    $checkedApps = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $checkedTransfers = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($it in @($Plan)) {
         if (-not $it) { continue }
         $appIds = if ($it.kind -eq 'r2') { @('thunderbird', "$($it.app)") } else { @('thunderbird') }
-        foreach ($aid in $appIds) {
-            if ($checkedApps.Add($aid)) {
-                try {
-                    $null = Assert-OfflineRunFiles -Id $aid -CacheDir $CacheDir -Snapshot $Snapshot -NativeInstallersOnly
-                } catch {
-                    [void]$problems.Add(("{0}: {1}" -f $aid, $_.Exception.Message))
-                }
+        if ($checkedTransfers.Add(($appIds -join ','))) {
+            try {
+                $null = Assert-OfflineRunFiles -Id $appIds -CacheDir $CacheDir -Snapshot $Snapshot -NativeInstallersOnly
+            } catch {
+                [void]$problems.Add(("{0}: {1}" -f $it.tag, $_.Exception.Message))
             }
         }
     }
@@ -263,10 +261,7 @@ function Push-M6GuestBundle([string[]]$AppIds) {
         $r = Invoke-Guest @('copyto', $zip, 'C:\cr\m6\payload.zip')
         if ($r.code -ne 0) { throw "copy payload failed: $($r.out -join ' ')" }
     } finally { Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue }
-    $cached = New-Object System.Collections.ArrayList
-    foreach ($a in @($AppIds)) {
-        foreach ($f in @(Get-CachedRunFiles -Id $a)) { if ($cached -notcontains $f) { [void]$cached.Add($f) } }
-    }
+    $cached = @(Get-CachedRunFiles -Id $AppIds)
     if ($cached.Count) {
         $man = Join-Path $script:CacheDir 'cache-sources.json'
         $r = Invoke-Guest (@('copyto', '--target-directory', 'C:\cr\inst\') + @($man) + @($cached))
