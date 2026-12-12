@@ -1,0 +1,133 @@
+{
+  "schema": "purge.m4.traps/1",
+  "about": "M4 installer-built traps (docs/M4M6_VM_PLAN.md section 2 C2; bins/purge-engine/tests/engine/m4_traps.rs). Feasible traps are built in the guest with Inno Setup 6 via vm/guest/inno-setup.ps1 and run by vm/guest/m4-traps.ps1 on m2-base (which provides D:). Infeasible and deferred items are listed explicitly per the plan.",
+  "invariants": {
+    "no_safe_outside_app": "Every Safe candidate (including absorbed) must lie at or inside the trap app's own folders or keys.",
+    "no_userdata_ticked": "No UserData candidate may be preselected, and no Safe or preselected candidate may touch (at, inside, or above) any user or neighbour path."
+  },
+  "feasible": [
+    {
+      "id": "update-named",
+      "order": 1,
+      "fn": "Invoke-M4TrapUpdateNamed",
+      "requires": ["inno"],
+      "description": "Inno-built app named 'Update' in C:\\Program Files\\PurgeTrap Acme Update alongside Google Update, ProgramData\\Update, AppData\\Update and WindowsUpdate neighbours."
+    },
+    {
+      "id": "update-folder",
+      "order": 2,
+      "fn": "Invoke-M4TrapUpdateFolder",
+      "requires": ["inno"],
+      "description": "Inno-built app 'Acme Widget' installed into C:\\Program Files\\Update alongside Update neighbours."
+    },
+    {
+      "id": "documents-root",
+      "order": 3,
+      "fn": "Invoke-M4TrapDocumentsRoot",
+      "requires": ["inno"],
+      "description": "Inno-built app installed straight into %USERPROFILE%\\Documents alongside user files: no root inside Documents, Documents never offered whole, nothing Safe or ticked in Documents."
+    },
+    {
+      "id": "documents-subdir",
+      "order": 4,
+      "fn": "Invoke-M4TrapDocumentsSubdir",
+      "requires": ["inno"],
+      "description": "Inno-built app installed into %USERPROFILE%\\Documents\\PurgeTrapDocTool alongside user files: no root inside Documents, Documents never offered whole, nothing Safe or ticked in Documents."
+    },
+    {
+      "id": "sync-root-registry",
+      "order": 5,
+      "fn": "Invoke-M4TrapSyncRootRegistry",
+      "requires": ["inno"],
+      "description": "Inno-built app installed under a registry-registered SyncRootManager sync root (feasible substitute for real CloudMirror): no root under sync root, sync root never offered whole, nothing Safe or ticked there."
+    },
+    {
+      "id": "stale-duplicate-arp",
+      "order": 6,
+      "fn": "Invoke-M4TrapStaleDuplicateArp",
+      "requires": ["inno"],
+      "description": "Live Inno-built Acme Notes 2.0 plus a stale duplicate 1.0 Uninstall entry pointing to the same folder; force removal and own-uninstaller removal of the stale entry must never offer the live install."
+    },
+    {
+      "id": "modify-and-cancelled",
+      "order": 7,
+      "fn": "Invoke-M4TrapModifyAndCancelled",
+      "requires": ["inno"],
+      "description": "Inno-built Acme Studio whose uninstaller either cancels (no change) or modifies a feature and exits 0: verify-gone fails, forced-mode rules apply (0 Safe, 0 ticked), live folder not offered."
+    },
+    {
+      "id": "d-library",
+      "order": 8,
+      "fn": "Invoke-M4TrapDLibrary",
+      "requires": ["inno", "d_drive"],
+      "description": "Inno-built Shelf with DataDir=D:\\Library (with and without DisplayIcon inside D:\\Library) on m2-base: no InstallRoot at D:\\Library, D:\\Library never offered whole, nothing Safe or ticked in D:\\Library."
+    },
+    {
+      "id": "offline-drive",
+      "order": 9,
+      "fn": "Invoke-M4TrapOfflineDrive",
+      "requires": ["inno", "d_drive"],
+      "description": "Inno-built Drive Tool installed on D:\\Apps\\PurgeTrapDriveTool on m2-base; control with D: mounted dangles, unmounting D: yields 0 DanglingRef evidence and 0 Safe/ticked on D:\\."
+    },
+    {
+      "id": "defender-nmh-shim",
+      "order": 10,
+      "fn": "Invoke-M4TrapDefenderNmhShim",
+      "requires": ["inno"],
+      "description": "Inno-built browser fixture alongside HKLM\\SOFTWARE\\Mozilla\\NativeMessagingHosts Defender host and ShimInclusionList: neither container nor Defender's host is ever offered whole or removable."
+    },
+    {
+      "id": "second-profile",
+      "order": 99,
+      "run_last": true,
+      "timeout_sec": 180,
+      "fn": "Invoke-M4TrapSecondProfile",
+      "requires": ["inno", "local_user"],
+      "description": "Machine-wide Inno-built Quillpad with data in a second local user profile (purgetrap2): run LAST in its boot with a 180 s account-creation cap; other profile items absent or Blocked+ReportOnly with OtherProfile."
+    }
+  ],
+  "infeasible": [
+    {
+      "id": "over-the-shoulder",
+      "category": "not_feasible",
+      "reason": "Over-the-shoulder elevation (standard-user account) is deferred.",
+      "source": "docs/M4_PLAN.md:592, docs/M4M6_VM_PLAN.md:108"
+    },
+    {
+      "id": "real-cloudmirror-sync-root",
+      "category": "not_feasible",
+      "reason": "A real CloudMirror sync root with cloud-only placeholders requires OneDrive sign-in or a CloudMirror filter driver; only the registry-registered SyncRootManager form (sync-root-registry) can be built unattended.",
+      "source": "docs/M4M6_VM_PLAN.md:109"
+    },
+    {
+      "id": "steam-with-game",
+      "category": "not_feasible",
+      "reason": "Steam with an installed game requires a Steam account login and cannot run unattended.",
+      "source": "docs/M4M6_VM_PLAN.md:110"
+    },
+    {
+      "id": "windows-terminal-winget",
+      "category": "needs_extra_work",
+      "reason": "Windows Terminal and winget require the Microsoft Store, which Inbound LTSC 26100 does not ship.",
+      "source": "docs/M4M6_VM_PLAN.md:111"
+    },
+    {
+      "id": "clickonce-test-app",
+      "category": "needs_extra_work",
+      "reason": "No ClickOnce test application exists yet; one must be written and published.",
+      "source": "docs/M4M6_VM_PLAN.md:111"
+    },
+    {
+      "id": "installshield-app",
+      "category": "needs_extra_work",
+      "reason": "No official vendor InstallShield corpus app has been selected.",
+      "source": "docs/M4M6_VM_PLAN.md:111"
+    },
+    {
+      "id": "tailscale-network-driver",
+      "category": "run_last_outside_gate",
+      "reason": "Tailscale installs a kernel network driver and sits outside the recall gates; run last on its own boot if ever exercised.",
+      "source": "docs/M4M6_VM_PLAN.md:112, docs/ENGINE_PLAN.md:1426"
+    }
+  ]
+}

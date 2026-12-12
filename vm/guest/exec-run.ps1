@@ -578,6 +578,9 @@ function Invoke-FidelityMode {
 function Invoke-AppStage {
     $app = "$(Get-M2Opt $Opts 'app' '')"; $appRun = "$(Get-M2Opt $Opts 'app_run' '')"
     if ($app -cnotmatch '^[a-z0-9][a-z0-9_-]*$' -or $appRun -cnotmatch '^[a-z0-9][a-z0-9_.-]*$') { throw "app stage needs opts app / app_run ('$app', '$appRun')" }
+    if (-not (Test-Path -LiteralPath $RigEngineInstalled -PathType Leaf) -and (Get-M2Opt $Opts 'install_if_missing' $false)) {
+        Phase 'install' { Step-Install } $S
+    }
     $tag = "app-$app"
     $script:AppRec = $null
     Phase "$tag-plan" {

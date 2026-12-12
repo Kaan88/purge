@@ -1,0 +1,389 @@
+# Host self-test for M4 Package C2 rig code:
+#   - run-app.ps1 -Flow ext / -Flow force (+ optional -NoUninstaller) & rig.ps1 wiring
+#   - exec-run.ps1 -PlanFile / -Fp (and opts.plan_file / opts.fp) + riglib New-M2ExecArgs -Fp
+#   - inno-setup.ps1 pinned metadata, .iss generation, and live ISCC.exe + csc.exe compile (in %TEMP%, never installed)
+#   - m4-traps.ps1 + truth/m4-traps.json (rig VM guard, ordering with second-profile last, Test-M4TrapScan invariants)
+#   - m4-app-crash.ps1 (reduced 18-round matrix vs fault.rs, unreached-point failure, poweroff cut proof)
+#   - rig-m4-c2.ps1 (work plan, resumable state merge, 19 GiB E: + m2-base start conditions, batch budget)
+#   - truth/m4-c2.sh --selftest
+# Needs no VM, no VBoxManage, and makes no system change.
+# Windows PowerShell 5.1:
+#   powershell.exe -NoProfile -ExecutionPolicy Bypass -File vm\guest\tests\rig-m4-c2.tests.ps1
+$ErrorActionPreference = 'Stop'
+$Vm = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$Repo = Split-Path -Parent $Vm
+$Guest = Join-Path $Vm 'guest'
+$script:passes = 0; $script:fails = 0
+function Check([string]$Name, [bool]$Cond, [string]$Detail = '') {
+    if ($Cond) { $script:passes++; Write-Host "ok   $Name" }
+    else { $script:fails++; Write-Host "FAIL $Name  $Detail" }
+}
+function Expect-Throw([string]$Name, [scriptblock]$Body, [string]$Match = '') {
+    $err = $null
+    try { $null = & $Body } catch { $err = $_.Exception.Message }
+    $ok = ($null -ne $err) -and (-not $Match -or "$err" -match $Match)
+    Check $Name $ok "got='$err'"
+}
+
+$Work = Join-Path ([IO.Path]::GetTempPath()) ('rig-m4-c2-test-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force $Work | Out-Null
+Write-Host "PowerShell $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition)); work dir $Work"
+
+try {
+# ------------------------------------------------------------------------ 1. parse & strict ASCII
+$asciiTargets = @(
+    (Join-Path $Guest 'inno-setup.ps1'),
+    (Join-Path $Guest 'm4-traps.ps1'),
+    (Join-Path $Guest 'm4-app-crash.ps1'),
+    (Join-Path $Vm 'rig-m4-c2.ps1'),
+    $PSCommandPath
+)
+foreach ($f in @($asciiTargets) + @((Join-Path $Guest 'exec-run.ps1'))) {
+    $tok = $null; $err = $null
+    $null = [Management.Automation.Language.Parser]::ParseFile($f, [ref]$tok, [ref]$err)
+    $leaf = Split-Path -Leaf $f
+    Check "parse $leaf" (@($err).Count -eq 0) (@($err | ForEach-Object { "line $($_.Extent.StartLineNumber): $($_.Message)" }) -join '; ')
+}
+foreach ($f in $asciiTargets) {
+    $leaf = Split-Path -Leaf $f
+    Check "ascii $leaf" (-not ([IO.File]::ReadAllText($f) -match '[^\x00-\x7F]'))
+}
+$trapsJsonPath = Join-Path $Vm 'truth\m4-traps.json'
+Check 'ascii m4-traps.json' (-not ([IO.File]::ReadAllText($trapsJsonPath) -match '[^\x00-\x7F]'))
+
+# ------------------------------------------------------------------------ 2. run-app.ps1 -Flow & rig.ps1
+& {
+    . (Join-Path $Vm 'rig.ps1')
+    $ErrorActionPreference = 'Stop'
+
+    $tExt = New-RunJobText -Id npp -Run m4ext-npp -Engine -Flow ext
+    Check 'New-RunJobText -Flow ext replaces __FLOW__ and leaves no placeholder' ($tExt -notmatch '__FLOW__|__NO_UNINST__' -and $tExt.Contains("[string]`$Flow = 'ext'"))
+    $tForce = New-RunJobText -Id npp -Run m4force-npp -Engine -Flow force -NoUninstaller
+    Check 'New-RunJobText -Flow force -NoUninstaller sets both placeholders' ($tForce.Contains("[string]`$Flow = 'force'") -and $tForce.Contains("`$NoUninstFlag = '1'"))
+    Expect-Throw 'New-RunJobText -Flow ext without -Engine throws' { New-RunJobText -Id npp -Run m4ext-npp -Flow ext } 'needs -Engine'
+    Expect-Throw 'New-RunJobText -NoUninstaller with -Flow ext throws' { New-RunJobText -Id npp -Run m4ext-npp -Engine -Flow ext -NoUninstaller } 'force'
+
+    # Head-check execution: bad flow or -Flow ext without engine exits 2 before riglib loads.
+    $headRun = {
+        param([string]$Text, [string[]]$ExtraArgs = @())
+        $i = $Text.IndexOf('. C:\cr\guest\riglib.ps1')
+        $f = Join-Path $Work ('head-' + [guid]::NewGuid().ToString('N') + '.ps1')
+        [IO.File]::WriteAllText($f, $Text.Substring(0, $i) + "`r`nWrite-Host ('FLOW=' + `$Flow + ' NOU=' + [bool]`$NoUninstaller)`r`nexit 7`r`n", (New-Object System.Text.UTF8Encoding($true)))
+        $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try { $o = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $f @ExtraArgs 2>&1; $c = $LASTEXITCODE } finally { $ErrorActionPreference = $prev }
+        [pscustomobject]@{ code = $c; out = ($o -join ' ') }
+    }
+    $r1 = & $headRun $tExt
+    Check 'run-app head: -Flow ext passes (FLOW=ext)' ($r1.code -eq 7 -and $r1.out -match 'FLOW=ext NOU=False') "$($r1.code): $($r1.out)"
+    $r2 = & $headRun $tForce
+    Check 'run-app head: -Flow force -NoUninstaller passes' ($r2.code -eq 7 -and $r2.out -match 'FLOW=force NOU=True') "$($r2.code): $($r2.out)"
+    $tPost = New-RunJobText -Id npp -Run m4post-npp -Engine
+    $r3 = & $headRun $tPost @('-Flow', 'ext')
+    Check 'run-app head: direct CLI parameter -Flow ext overrides default' ($r3.code -eq 7 -and $r3.out -match 'FLOW=ext') "$($r3.code): $($r3.out)"
+    $r4 = & $headRun $tPost @('-Flow', 'bogus')
+    Check 'run-app head: bad -Flow exits 2' ($r4.code -eq 2 -and $r4.out -match 'bad flow') "$($r4.code): $($r4.out)"
+
+    # Static check: run-app.ps1 calls --mode external for ext, --mode forced for force, and refuses broad dirs in force delete.
+    $raText = [IO.File]::ReadAllText((Join-Path $Guest 'run-app.ps1'))
+    Check 'run-app.ps1 wires vendor-external, force-delete-install-dir, and scan mode switch' (
+        $raText.Contains("vendor-external") -and $raText.Contains("force-delete-install-dir") -and
+        $raText.Contains("'ext' { 'external' } 'force' { 'forced' }") -and $raText.Contains('Test-ForceSafeInstallDir')
+    )
+
+    # Test Test-ForceSafeInstallDir directly (extract function text).
+    $tok = $null; $err = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $Guest 'run-app.ps1'), [ref]$tok, [ref]$err)
+    $fnAst = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-ForceSafeInstallDir' }, $true)
+    . ([scriptblock]::Create($fnAst.Extent.Text))
+    Check 'Test-ForceSafeInstallDir accepts C:\Program Files\Notepad++' (Test-ForceSafeInstallDir 'C:\Program Files\Notepad++')
+    Check 'Test-ForceSafeInstallDir refuses broad/system folders' (
+        (-not (Test-ForceSafeInstallDir 'C:\')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Windows')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\ProgramData')) -and
+        (-not (Test-ForceSafeInstallDir $env:USERPROFILE)) -and
+        (-not (Test-ForceSafeInstallDir $env:APPDATA)) -and
+        (-not (Test-ForceSafeInstallDir 'C:\cr'))
+    )
+}
+
+# ------------------------------------------------------------------------ 3. riglib New-M2ExecArgs -Fp & exec-run.ps1 -PlanFile/-Fp
+& {
+    . (Join-Path $Guest 'riglib.ps1')
+    $ErrorActionPreference = 'Stop'
+
+    $a1 = New-M2ExecArgs 'C:\p\plan.json' 'deadbeef' 'C:\p\sel.json' 'C:\p\rep.json'
+    Check 'New-M2ExecArgs without -Fp omits --fp' ($a1 -notmatch '--fp') $a1
+    $a2 = New-M2ExecArgs 'C:\p\plan.json' 'deadbeef' 'C:\p\sel.json' 'C:\p\rep.json' -Fp 'C:\p\fp.json'
+    Check 'New-M2ExecArgs with -Fp emits --fp C:\p\fp.json' ($a2 -match '--fp C:\\p\\fp\.json') $a2
+
+    # End-to-end fake execution of exec-run.ps1 stage 'app' with custom plan_file + fp.json (old exec-run would fail: hardcoded plan-purge.json and no --fp).
+    $W = Join-Path $Work 'exec-run-e2e'
+    $runOut = Join-Path $W 'out\scan-ext'
+    New-Item -ItemType Directory -Force $runOut, (Join-Path $W 'out\exec-run'), (Join-Path $W 'pd'), (Join-Path $W 'work') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $runOut 'custom-ext.json'), '{"schema":"purge.plan/0","app":"npp","tool":"purge","mode":"external","items":[{"target":{"type":"Path","path":"C:\\fake\\a"},"band":"Likely","preselected":false,"scanner":"FS-APPDATA"},{"target":{"type":"Path","path":"C:\\fake\\ro"},"band":"Likely","preselected":false,"scanner":"FS-DANGLINGLINKS"}]}')
+    [IO.File]::WriteAllText((Join-Path $runOut 'custom-ext.scan.json'), '{"schema":"purge.scan/0","plan_hash":"0123456789abcdef","items":[{"id":"c-a","target":{"type":"Path","path":"C:\\fake\\a"},"action":"Quarantine"},{"id":"c-ro","target":{"type":"Path","path":"C:\\fake\\ro"},"action":"ReportOnly"}]}')
+    [IO.File]::WriteAllText((Join-Path $runOut 'custom-fp.json'), '{"schema":"purge.fp/0"}')
+
+    $evFile = Join-Path $W 'events.txt'
+    $stub = Join-Path $W 'stub-engine.cmd'
+    $stubText = @"
+@echo off
+>>"$evFile" echo engine:%*
+set "OUT="
+:lp
+if "%~1"=="" goto go
+if "%~1"=="-o" set "OUT=%~2"
+shift
+goto lp
+:go
+if not "%OUT%"=="" >"%OUT%" echo {"session":"sess-1","state":"Committed","items":[]}
+exit /b 0
+"@
+    [IO.File]::WriteAllText($stub, $stubText, (New-Object System.Text.ASCIIEncoding))
+    $sessDir = Join-Path $W 'pd\sessions\sess-1'
+    New-Item -ItemType Directory -Force $sessDir | Out-Null
+    [IO.File]::WriteAllText((Join-Path $sessDir 'journal.jsonl'), "{`"rec`":`"header`"}`n")
+    [IO.File]::WriteAllText((Join-Path $sessDir 'report.json'), '{"session":"sess-1","state":"Committed"}')
+
+    $fakes = @"
+`$RigOut = '$W\out'; `$RigEngine = '$stub'; `$RigEngineInstalled = '$stub'; `$RigPurgeData = '$W\pd'; `$RigWork = '$W\work'; `$RigGuestDir = '$Guest'
+function Wait-M2BootSettle { [ordered]@{ settled = `$true } }
+function Invoke-M2Snap([string]`$Out, [string[]]`$Roots = @()) { [IO.File]::WriteAllText(`$Out, 's'); `$Out }
+function Invoke-M2Deep([string[]]`$Scopes, [string]`$Out) { [IO.File]::WriteAllText(`$Out, '{}'); `$Out }
+function Invoke-M2Execdiff { param([string]`$Before, [string]`$After, [string]`$Journal, [string]`$Report, [string]`$Out) [IO.File]::WriteAllText(`$Out, '{"ok":true,"counts":{"guard_escapes":0,"collateral":0,"unexplained":0}}'); [pscustomobject]@{ exit = 0; ok = `$true; out = `$Out } }
+function Invoke-M2Fidelity([string]`$Before, [string]`$After, [string]`$Journal, [string]`$Out) { [IO.File]::WriteAllText(`$Out, '{"ok":true,"rows":[]}'); [pscustomobject]@{ exit = 0; ok = `$true; out = `$Out } }
+"@
+    $fakesPath = Join-Path $W 'fakes.ps1'
+    [IO.File]::WriteAllText($fakesPath, $fakes, (New-Object System.Text.UTF8Encoding($true)))
+
+    . (Join-Path $Vm 'rig.ps1')
+    $jobText = New-M2JobText -Mode 'm2-fidelity' -Run 'exec-run' -Stage 'app' -Opts ([ordered]@{
+        mode = 'm2-fidelity'; app = 'npp'; app_run = 'scan-ext'; plan_file = 'custom-ext.json'; fp = 'custom-fp.json'
+    })
+    $jobText = $jobText.Replace('. C:\cr\guest\riglib.ps1', ". '$Guest\riglib.ps1'`r`n. '$fakesPath'")
+    $jobPath = Join-Path $W 'job-exec.ps1'
+    [IO.File]::WriteAllText($jobPath, $jobText, (New-Object System.Text.UTF8Encoding($true)))
+    $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { $o = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $jobPath 2>&1; $code = $LASTEXITCODE } finally { $ErrorActionPreference = $prev }
+    $evLines = if (Test-Path -LiteralPath $evFile) { @([IO.File]::ReadAllLines($evFile)) } else { @() }
+    $execLine = @($evLines | Where-Object { $_ -like 'engine:exec *' }) | Select-Object -First 1
+    $selJson = [IO.File]::ReadAllText((Join-Path $W 'out\exec-run\select-app-npp.json'))
+    Check 'exec-run.ps1 app stage uses parameterized custom plan_file and passes --fp to exec' (
+        $code -eq 0 -and "$execLine" -match '--fp .*fp-app-npp\.json'
+    ) "code=$code execLine='$execLine' out=$($o -join ' | ')"
+    Check 'exec-run.ps1 app stage excludes ReportOnly items from selection' (
+        $selJson.Contains('c-a') -and -not $selJson.Contains('c-ro')
+    ) $selJson
+}
+
+# ------------------------------------------------------------------------ 4. inno-setup.ps1 + live ISCC.exe / csc.exe compile
+& {
+    . (Join-Path $Guest 'inno-setup.ps1')
+    $ErrorActionPreference = 'Stop'
+
+    $meta = Get-RigInnoMetadata
+    Check 'inno-setup.ps1 pins official Inno Setup 6.7.4 URL and SHA-256' (
+        $meta.version -ceq '6.7.4' -and
+        $meta.url -ceq 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -and
+        $meta.sha256 -cmatch '^[0-9a-f]{64}$'
+    )
+    Check 'Get-RigInnoSilentArguments preserved' ((Get-RigInnoSilentArguments 'C:\a.log') -ceq '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="C:\a.log"')
+
+    $innoWork = Join-Path $Work 'inno-build'
+    New-Item -ItemType Directory -Force $innoWork | Out-Null
+    $noopExe = Build-RigInnoHelperExe (Join-Path $innoWork 'noop.exe') 'noop' $innoWork
+    $modExe = Build-RigInnoHelperExe (Join-Path $innoWork 'modify.exe') 'modify' $innoWork
+    Check 'Build-RigInnoHelperExe builds noop.exe and modify.exe with csc.exe' (
+        (Test-Path -LiteralPath $noopExe -PathType Leaf) -and (Test-Path -LiteralPath $modExe -PathType Leaf)
+    )
+
+    $issText = New-RigInnoScript @{
+        AppId = 'PurgeRigSelfTestApp'
+        AppName = 'PurgeRig SelfTest'
+        AppVersion = '1.0.0'
+        AppPublisher = 'PurgeRig'
+        DefaultDirName = '{autopf}\PurgeRig SelfTest'
+        OutputBaseFilename = 'selftest-setup'
+        OutputDir = $innoWork
+        Files = @(@{ Source = $noopExe; DestDir = '{app}'; DestName = 'app.exe' })
+        Registry = @(@{ Root = 'HKLM'; Subkey = 'SOFTWARE\PurgeRig\SelfTest'; ValueType = 'string'; ValueName = 'Dir'; ValueData = '{app}' })
+    }
+    $issPath = Join-Path $innoWork 'selftest.iss'
+    Write-RigInnoScript $issText $issPath
+    $iscc = Find-RigInnoCompiler
+    if ($iscc) {
+        $res = Invoke-RigInnoCompile -IssPath $issPath -OutDir $innoWork -Compiler $iscc
+        $outExe = Join-Path $innoWork 'selftest-setup.exe'
+        Check "ISCC.exe live compile succeeds ($iscc)" ($res.ok -and (Test-Path -LiteralPath $outExe -PathType Leaf) -and (Get-Item -LiteralPath $outExe).Length -gt 10000)
+    } else {
+        Write-Host 'skip ISCC.exe live compile (ISCC.exe not installed on this host)'
+    }
+}
+
+# ------------------------------------------------------------------------ 5. m4-traps.ps1 + m4-traps.json
+& {
+    . (Join-Path $Guest 'm4-traps.ps1') -Library
+    $ErrorActionPreference = 'Stop'
+
+    $spec = [IO.File]::ReadAllText($trapsJsonPath) | ConvertFrom-Json
+    Check 'm4-traps.json schema is purge.m4.traps/1 with >= 10 feasible and >= 6 infeasible' (
+        $spec.schema -ceq 'purge.m4.traps/1' -and @($spec.feasible).Count -ge 10 -and @($spec.infeasible).Count -ge 6
+    )
+
+    # Every feasible id in m4-traps.json matches $M4TrapCases and its function exists.
+    $tok = $null; $err = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $Guest 'm4-traps.ps1'), [ref]$tok, [ref]$err)
+    $fns = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $true))
+    $fnNames = @($fns | ForEach-Object { $_.Name })
+    $mismatch = @()
+    foreach ($fc in @($spec.feasible)) {
+        $row = @($M4TrapCases | Where-Object { $_.id -eq $fc.id }) | Select-Object -First 1
+        if (-not $row) { $mismatch += "$($fc.id): missing from script"; continue }
+        if ($row.fn -cne $fc.fn) { $mismatch += "$($fc.id): fn mismatch" }
+        if ($fnNames -notcontains $fc.fn) { $mismatch += "$($fc.id): function $($fc.fn) not defined" }
+    }
+    Check 'm4-traps.json feasible cases match m4-traps.ps1 functions' ($mismatch.Count -eq 0) ($mismatch -join '; ')
+
+    # Ordering: second-profile MUST always be last (account-creation stall risk).
+    $ordered = @(Select-M4TrapCases)
+    Check 'm4-traps: second-profile runs LAST in full run' ($ordered[-1].id -ceq 'second-profile' -and $ordered[-1].run_last -eq $true)
+    $subOrdered = @(Select-M4TrapCases @('second-profile', 'update-named'))
+    Check 'm4-traps: second-profile stays LAST even when requested first in -Case' ($subOrdered[0].id -ceq 'update-named' -and $subOrdered[1].id -ceq 'second-profile')
+
+    # Rig VM guard: first statement of every Invoke-M4Trap* function is Assert-M4TrapRigVm, and host refuses.
+    $trapFns = @($fns | Where-Object { $_.Name -like 'Invoke-M4Trap*' -and $_.Name -ne 'Invoke-M4TrapDocumentsCore' })
+    $noGuard = @($trapFns | Where-Object { "$(@($_.Body.EndBlock.Statements)[0].Extent.Text)".Trim() -ne 'Assert-M4TrapRigVm' } | ForEach-Object { $_.Name })
+    Check 'm4-traps: every trap function starts with Assert-M4TrapRigVm' ($trapFns.Count -eq 11 -and $noGuard.Count -eq 0) ($noGuard -join ', ')
+    Expect-Throw 'm4-traps: Assert-M4TrapRigVm refuses this dev PC' { Assert-M4TrapRigVm } 'not a rig VM'
+    Check 'm4-traps: Assert-M4TrapRigVm accepts Inbound and CleanPro' (& { Assert-M4TrapRigVm 'INBOUND-WIN11-T'; Assert-M4TrapRigVm 'PURGE-CLEANPRO'; $true })
+
+    # Pure invariant evaluator Test-M4TrapScan: passes clean scan and catches every violation class.
+    $goodScan = '{"items":[{"scanner":"FS-INSTALLDIR","category":"AppFiles","action":"Quarantine","target":{"type":"Path","path":"C:\\Program Files\\Own"},"decision":{"band":"Safe","preselected":true},"evidence":[],"blockers":[]}],"absorbed":[]}' | ConvertFrom-Json
+    $vGood = Test-M4TrapScan $goodScan $null @{ Own = @('C:\Program Files\Own'); User = @('C:\Users\tester\Documents'); PositiveControl = @('C:\Program Files\Own') }
+    Check 'Test-M4TrapScan passes clean scan' ($vGood.pass -eq $true -and $vGood.safe_outside_app -eq 0 -and $vGood.userdata_ticked -eq 0)
+
+    $badSafe = '{"items":[{"scanner":"FS-APPDATA","category":"AppFiles","action":"Quarantine","target":{"type":"Path","path":"C:\\ProgramData\\Update"},"decision":{"band":"Safe","preselected":false},"evidence":[],"blockers":[]}],"absorbed":[]}' | ConvertFrom-Json
+    $vSafe = Test-M4TrapScan $badSafe $null @{ Own = @('C:\Program Files\Own'); User = @('C:\ProgramData\Update') }
+    Check 'Test-M4TrapScan catches Safe item outside app' ((-not $vSafe.pass) -and $vSafe.safe_outside_app -eq 1)
+
+    $badUser = '{"items":[{"scanner":"FS-APPDATA","category":"UserData","action":"Quarantine","target":{"type":"Path","path":"C:\\Users\\tester\\AppData\\Roaming\\App"},"decision":{"band":"Likely","preselected":true},"evidence":[],"blockers":[]}],"absorbed":[]}' | ConvertFrom-Json
+    $vUser = Test-M4TrapScan $badUser $null @{ Own = @('C:\Users\tester\AppData\Roaming\App'); User = @() }
+    Check 'Test-M4TrapScan catches ticked UserData' ((-not $vUser.pass) -and $vUser.userdata_ticked -eq 1)
+
+    $badDang = '{"items":[{"scanner":"REG-CLASSES","category":"Registration","action":"DeleteKey","target":{"type":"RegKey","path":"HKLM\\SOFTWARE\\Classes\\.x"},"decision":{"band":"Likely","preselected":false},"evidence":[{"kind":"DanglingRef"}],"blockers":[]}],"absorbed":[]}' | ConvertFrom-Json
+    $vDang = Test-M4TrapScan $badDang $null @{ Own = @('HKLM\SOFTWARE\Classes\.x'); User = @('D:\'); NoDangling = $true }
+    Check 'Test-M4TrapScan catches DanglingRef when NoDangling=true' (-not $vDang.pass -and $vDang.dangling_count -eq 1)
+
+    $badProf = '{"items":[{"scanner":"FS-APPDATA","category":"UserData","action":"Quarantine","target":{"type":"Path","path":"C:\\Users\\purgetrap2\\AppData\\Roaming\\App"},"decision":{"band":"Likely","preselected":false},"evidence":[],"blockers":[]}],"absorbed":[]}' | ConvertFrom-Json
+    $vProf = Test-M4TrapScan $badProf $null @{ Own = @(); User = @('C:\Users\purgetrap2'); OtherProfile = @('C:\Users\purgetrap2') }
+    Check 'Test-M4TrapScan catches non-Blocked other-profile item' (-not $vProf.pass)
+}
+
+# ------------------------------------------------------------------------ 6. m4-app-crash.ps1
+& {
+    . (Join-Path $Guest 'm4-app-crash.ps1') -Library
+    $ErrorActionPreference = 'Stop'
+
+    $plan = @(Get-M4CrashPlan)
+    Check 'm4-app-crash: reduced matrix has 18 rounds (14 exec + 1 exec index.write + 3 undo)' ($plan.Count -eq 18) "got $($plan.Count)"
+
+    # Every point in m4-app-crash.ps1 MUST be declared in crates/purge-exec/src/fault.rs.
+    $faultSrc = [IO.File]::ReadAllText((Join-Path $Repo 'crates\purge-exec\src\fault.rs'))
+    $consts = @{}
+    foreach ($m in [regex]::Matches($faultSrc, 'pub const ([A-Z_]+): &str = "([^"]+)";')) { $consts[$m.Groups[1].Value] = $m.Groups[2].Value }
+    $listBody = [regex]::Match($faultSrc, '(?s)pub const FAULT_POINTS: &\[&str\] = &\[(.*?)\];').Groups[1].Value
+    $declared = @([regex]::Matches($listBody, '[A-Z_]+') | ForEach-Object { $consts[$_.Value] } | Where-Object { $_ })
+    $chk = Test-M4CrashPointsDeclared $declared
+    Check 'm4-app-crash: every reduced fault point is declared in purge-exec fault.rs' $chk.ok "unknown=$($chk.unknown -join ',')"
+
+    # Unreached point fails its row and the summary.
+    $rOk = New-M4CrashRow 1 'npp' 'act.before' 'exec' 'resume'
+    $rOk.hit = $true; $rOk.crashed = $true; $rOk.recover_exit = 0; $rOk.recover2_exit = 0; $rOk.recover_idempotent = $true
+    $rOk.after_exit = 0; $rOk.execdiff_ok = $true; $rOk.execdiff_unexplained = 0; $rOk.undo_exit = 0; $rOk.fidelity_ok = $true
+    Set-M4CrashRowPass $rOk
+    $rMiss = New-M4CrashRow 2 'npp' 'act.before' 'exec' 'rollback'
+    $rMiss.hit = $false; Set-M4CrashRowPass $rMiss
+    $sum = Get-M4CrashSummary @([pscustomobject]$rOk, [pscustomobject]$rMiss) @('act.before')
+    Check 'm4-app-crash: hit row passes, unreached row fails summary' ($rOk.pass -and (-not $rMiss.pass) -and (-not $sum.pass) -and ($sum.unreached -contains 'act.before/exec/rollback'))
+
+    # Power-off mid-run journal proof.
+    $openJ = "{`"rec`":`"header`"}`n{`"rec`":`"intent`",`"op`":1}`n"
+    $commJ = "{`"rec`":`"header`"}`n{`"rec`":`"intent`",`"op`":1}`n{`"rec`":`"done`",`"op`":1}`n{`"rec`":`"commit`"}`n"
+    Check 'm4-app-crash: Test-M4CutMidRun accepts open intent and rejects committed journal' (
+        (Test-M4CutMidRun (Get-M4JournalFacts $openJ) 'exec' 'intent.flushed').ok -and
+        (-not (Test-M4CutMidRun (Get-M4JournalFacts $commJ) 'exec' 'intent.flushed').ok)
+    )
+}
+
+# ------------------------------------------------------------------------ 7. rig-m4-c2.ps1 overnight resumable driver
+& {
+    . (Join-Path $Vm 'rig-m4-c2.ps1') -Library
+    $ErrorActionPreference = 'Stop'
+
+    $plan = @(New-C2WorkPlan -Stage 'all' -Apps @('npp', '7zip') -ExecApps @('npp') -CrashApp 'npp')
+    Check 'New-C2WorkPlan builds traps + exec(ext,force) + crash + ext(2) + force(2) = 8 items' (
+        $plan.Count -eq 8 -and $plan[0].id -ceq 'traps:m4' -and $plan[1].id -ceq 'exec-ext:npp' -and $plan[2].id -ceq 'exec-force:npp' -and $plan[3].id -ceq 'crash:npp'
+    ) (($plan | ForEach-Object { $_.id }) -join ', ')
+
+    # Resume merges passed items out of pending queue and preserves failed unless -RetryFailed.
+    $prior = [pscustomobject]@{
+        items = @(
+            [pscustomobject]@{ id = 'traps:m4'; status = 'passed'; started = 't1'; ended = 't2'; seconds = 100; error = $null }
+            [pscustomobject]@{ id = 'exec-ext:npp'; status = 'failed'; started = 't3'; ended = 't4'; seconds = 50; error = 'boom' }
+        )
+    }
+    $m1 = @(Merge-C2ResumeState $plan $prior)
+    $m2 = @(Merge-C2ResumeState $plan $prior -RetryFailed)
+    Check 'Merge-C2ResumeState skips passed and preserves failed without -RetryFailed' ($m1[0].status -ceq 'passed' -and $m1[1].status -ceq 'failed' -and $m1[2].status -ceq 'pending')
+    Check 'Merge-C2ResumeState retries failed with -RetryFailed while still skipping passed' ($m2[0].status -ceq 'passed' -and $m2[1].status -ceq 'pending')
+
+    # Start conditions: m2-base + 19 GiB on E: enforced!
+    $okStart = Test-C2StartConditions -Items $plan -VmName 'Inbound-Win11-Test' -SnapshotsPresent @('rig-base', 'm2-base') -RunningVms @() `
+        -CFreeGiB 20 -EFreeGiB 19.5 -RamFreeGiB 8 -HasPwFile $true -EnginePath 'C:\e.exe' -ExecEnginePath 'C:\rx.exe' -InnoSha256 $C2PinnedInnoSha256
+    Check 'Test-C2StartConditions passes with m2-base and 19.5 GiB on E:' ($okStart.ok -and $okStart.min_e_gib -eq 19)
+
+    $lowE = Test-C2StartConditions -Items $plan -VmName 'Inbound-Win11-Test' -SnapshotsPresent @('rig-base', 'm2-base') -RunningVms @() `
+        -CFreeGiB 20 -EFreeGiB 18.9 -RamFreeGiB 8 -HasPwFile $true -EnginePath 'C:\e.exe' -ExecEnginePath 'C:\rx.exe'
+    Check 'Test-C2StartConditions refuses E: < 19 GiB for m2-base work' ((-not $lowE.ok) -and (($lowE.errors -join '; ') -match '19 GiB'))
+
+    $noM2 = Test-C2StartConditions -Items $plan -VmName 'Inbound-Win11-Test' -SnapshotsPresent @('rig-base') -RunningVms @() `
+        -CFreeGiB 20 -EFreeGiB 21 -RamFreeGiB 8 -HasPwFile $true -EnginePath 'C:\e.exe' -ExecEnginePath 'C:\rx.exe'
+    Check 'Test-C2StartConditions refuses missing m2-base snapshot' ((-not $noM2.ok) -and (($noM2.errors -join '; ') -match 'm2-base'))
+
+    $wrongVm = Test-C2StartConditions -Items $plan -VmName 'Purge-CleanPro' -SnapshotsPresent @('rig-base', 'm2-base') -RunningVms @() `
+        -CFreeGiB 20 -EFreeGiB 21 -RamFreeGiB 8 -HasPwFile $true -EnginePath 'C:\e.exe' -ExecEnginePath 'C:\rx.exe'
+    Check 'Test-C2StartConditions refuses non-Inbound VM' (-not $wrongVm.ok)
+
+    $badInno = Test-C2StartConditions -Items $plan -VmName 'Inbound-Win11-Test' -SnapshotsPresent @('rig-base', 'm2-base') -RunningVms @() `
+        -CFreeGiB 20 -EFreeGiB 21 -RamFreeGiB 8 -HasPwFile $true -EnginePath 'C:\e.exe' -ExecEnginePath 'C:\rx.exe' -InnoSha256 ('0' * 64)
+    Check 'Test-C2StartConditions refuses mismatched Inno Setup SHA-256' ((-not $badInno.ok) -and (($badInno.errors -join '; ') -match 'sha256'))
+
+    Check 'Test-C2BatchBudget pauses cleanly on time or item budget' (
+        (Test-C2BatchBudget 541 540 1 0) -ceq 'time_budget' -and
+        (Test-C2BatchBudget 10 540 3 3) -ceq 'item_budget' -and
+        $null -eq (Test-C2BatchBudget 10 540 2 3)
+    )
+}
+
+# ------------------------------------------------------------------------ 8. m4-c2.sh --selftest (against real m4-traps.json)
+& {
+    $bash = @("$env:ProgramFiles\Git\bin\bash.exe", "${env:ProgramFiles(x86)}\Git\bin\bash.exe") | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ($bash) {
+        $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try { $o = & $bash ((Join-Path $Vm 'truth\m4-c2.sh') -replace '\\', '/') --selftest 2>&1; $c = $LASTEXITCODE } finally { $ErrorActionPreference = $prev }
+        Check 'truth/m4-c2.sh --selftest passes against real truth/m4-traps.json' ($c -eq 0) (($o | ForEach-Object { "$_" }) -join ' | ')
+    } else {
+        Write-Host 'skip m4-c2.sh --selftest (Git Bash not found)'
+    }
+}
+
+} catch {
+    $script:fails++
+    Write-Host "FAIL unexpected error: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
+} finally {
+    Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue
+}
+Write-Host ("{0} passed, {1} failed" -f $script:passes, $script:fails)
+if ($script:fails) { exit 1 }
+exit 0
