@@ -32,7 +32,7 @@ EVID=${M4_EVID:-$DEF_EVID}
 OUT=${M4_OUT:-$DEF_OUT}
 SCANNER_ROOTS=${M4_SCANNER_ROOTS:-}
 
-GATE_VARS="M4_RUNS M4_CLEAN M4_DIRTY M4_APPS M4_DIRTY_APPS M4_EVID M4_OUT"
+GATE_VARS="M4_RUNS M4_CLEAN M4_DIRTY M4_APPS M4_DIRTY_APPS M4_EVID M4_OUT M4_NO_GIT"
 def_of() {
   case "$1" in
     M4_RUNS) echo "$DEF_RUNS" ;;
@@ -42,6 +42,7 @@ def_of() {
     M4_DIRTY_APPS) echo "$DEF_DIRTY_APPS" ;;
     M4_EVID) echo "$DEF_EVID" ;;
     M4_OUT) echo "$DEF_OUT" ;;
+    M4_NO_GIT) echo "" ;;
   esac
 }
 CONFIG=default; CONFIG_VARS=""
@@ -80,7 +81,9 @@ import hashlib, json, os, re, subprocess, sys
 # tools/xtask, and UI/broker/MCP-only crates so rig-only commits sharing the same engine binary
 # pass BIND engine-source equivalence.
 ENGINE_SOURCE_PATHS = (
+    '.cargo',
     'bins/purge-engine',
+    'bins/versioninfo.rs',
     'crates/purge-exec',
     'crates/purge-guard',
     'crates/purge-harvest',
@@ -333,16 +336,18 @@ def evaluate(evid_dir, out_json, mode, expected_clean_apps, expected_dirty_apps,
     missing_runs = []
     seen_app_hashes = {}
     network_modes = {'offline': [], 'online': [], 'unrecorded': []}
-    run_network_mode = {}
+    per_app_network_mode = {}
 
-    def record_network_mode(rn, rs, ri):
+    def record_network_mode(rn, rs, ri, is_app=True):
         nm = (ri.get('network_mode') or ((rs.get('build') or {}).get('network_mode')) or '').strip().lower()
         if nm in ('offline', 'online'):
             network_modes[nm].append(rn)
-            run_network_mode[rn] = nm
+            if is_app:
+                per_app_network_mode[rn] = nm
         else:
             network_modes['unrecorded'].append(rn)
-            run_network_mode[rn] = 'unrecorded'
+            if is_app:
+                per_app_network_mode[rn] = 'unrecorded'
 
     def check_null_set(prefix, label):
         valid = 0
@@ -352,7 +357,7 @@ def evaluate(evid_dir, out_json, mode, expected_clean_apps, expected_dirty_apps,
             if not rs or not rs.get('run_json'):
                 continue
             ri = rs['run_json']
-            record_network_mode(rn, rs, ri)
+            record_network_mode(rn, rs, ri, is_app=False)
             if not ri.get('finished') or ri.get('failed_phases'):
                 run_problems.append(f'{rn}: unfinished or failed phases {ri.get("failed_phases")}')
                 continue
@@ -453,8 +458,12 @@ def evaluate(evid_dir, out_json, mode, expected_clean_apps, expected_dirty_apps,
     commit_check, commit_check_detail = check_engine_source_equivalence(commits, repo_dir)
     if commit_check in ('differ', 'missing_commit'):
         bind_problems.append(commit_check_detail)
+    elif commit_check == 'git_unavailable' and mode == 'gate':
+        bind_problems.append(f'gate requires git to verify engine-source equivalence across {len(commits_sorted)} commits ({commit_check_detail})')
     bind_detail_parts = list(bind_problems[:10])
-    if commit_check in ('equivalent', 'git_unavailable') and commit_check_detail:
+    if commit_check == 'equivalent' and commit_check_detail:
+        bind_detail_parts.append(commit_check_detail)
+    elif commit_check == 'git_unavailable' and mode != 'gate' and commit_check_detail:
         bind_detail_parts.append(commit_check_detail)
     add_row(
         'BIND', 'provenance',
@@ -758,7 +767,7 @@ def evaluate(evid_dir, out_json, mode, expected_clean_apps, expected_dirty_apps,
         'engine_source_paths': list(ENGINE_SOURCE_PATHS),
         'missing_runs': missing_runs,
         'network_modes': network_modes,
-        'per_app_network_mode': run_network_mode,
+        'per_app_network_mode': per_app_network_mode,
         'recall_visible_macro': macro_vis,
         'recall_safe_capped': macro_safe_capped,
         'recall_safe_uncapped': macro_safe_uncapped,
@@ -819,7 +828,7 @@ def evaluate(evid_dir, out_json, mode, expected_clean_apps, expected_dirty_apps,
     ):
         for app in app_list:
             rn = f'{pref}-{app}'
-            nm = run_network_mode.get(rn, 'missing')
+            nm = per_app_network_mode.get(rn, 'missing')
             if app in idx:
                 _, t = idx[app]
                 lines.append(
@@ -1265,6 +1274,8 @@ pref = sys.argv[3]
 assert d['pass'] and d['gate']
 assert set(nm['offline']) == {f'{pref}-chrome', f'{pref}-null3'}, nm
 assert len(nm['online']) == 0 and len(nm['unrecorded']) > 0, nm
+assert f'{pref}-null1' not in d['per_app_network_mode'] and f'{pref}-null3' not in d['per_app_network_mode'], d['per_app_network_mode']
+assert d['per_app_network_mode'].get(f'{pref}-chrome') == 'offline' and d['per_app_network_mode'].get(f'{pref}-firefox') == 'unrecorded', d['per_app_network_mode']
 assert 'network_modes**: offline=2,' in md, md
 assert f'- **offline (2)**: {pref}-null3, {pref}-chrome' in md or f'- **offline (2)**: {pref}-chrome, {pref}-null3' in md, md
 assert f'| clean | chrome | {pref}-chrome | offline |' in md, md
@@ -1277,11 +1288,13 @@ assert f'| clean | firefox | {pref}-firefox | unrecorded |' in md, md
 
   # 7. H1 BIND engine-source equivalence across commits with same engine_sha256
   local grepo="$tmp/grepo"
-  mkdir -p "$grepo/vm" "$grepo/tools/xtask/src" "$grepo/crates/purge-scan/src"
+  mkdir -p "$grepo/.cargo" "$grepo/bins" "$grepo/vm" "$grepo/tools/xtask/src" "$grepo/crates/purge-scan/src"
   git -C "$grepo" init -q
   git -C "$grepo" config core.autocrlf false
   git -C "$grepo" config user.email "test@example.invalid"
   git -C "$grepo" config user.name "Test"
+  echo 'rustflags = ["-C", "target-feature=+crt-static"]' >"$grepo/.cargo/config.toml"
+  echo '// versioninfo v1' >"$grepo/bins/versioninfo.rs"
   echo "rig v1" >"$grepo/vm/rig.ps1"
   echo "xtask v1" >"$grepo/tools/xtask/src/replay_diff.rs"
   echo "scan v1" >"$grepo/crates/purge-scan/src/lib.rs"
@@ -1294,6 +1307,14 @@ assert f'| clean | firefox | {pref}-firefox | unrecorded |' in md, md
   echo "scan v2" >"$grepo/crates/purge-scan/src/lib.rs"
   git -C "$grepo" add . && git -C "$grepo" commit -q -m "c3 engine-src"
   local c3; c3=$(git -C "$grepo" rev-parse HEAD)
+  git -C "$grepo" checkout -q -b cargo-branch "$c1"
+  echo 'rustflags = []' >"$grepo/.cargo/config.toml"
+  git -C "$grepo" add . && git -C "$grepo" commit -q -m "c4 cargo-config"
+  local c4; c4=$(git -C "$grepo" rev-parse HEAD)
+  git -C "$grepo" checkout -q -b verinfo-branch "$c1"
+  echo '// versioninfo v2' >"$grepo/bins/versioninfo.rs"
+  git -C "$grepo" add . && git -C "$grepo" commit -q -m "c5 versioninfo"
+  local c5; c5=$(git -C "$grepo" rev-parse HEAD)
 
   # 7a. Different rig-only commits + same engine sha -> BIND passes and lists commits
   rm -rf "$tmp/h1ok"; cp -r "$tmp/fx" "$tmp/h1ok"
@@ -1323,43 +1344,77 @@ assert c1 in md and c2 in md, md
     no_ h1_bind_passes_for_rig_only_commit_diff_same_engine_sha "exit $rc: $(cat "$tmp/h1ok.out")"
   fi
 
-  # 7b. Different engine-source commits + same engine sha -> BIND fails
-  rm -rf "$tmp/h1bad"; cp -r "$tmp/fx" "$tmp/h1bad"
-  "$PY" -I - "$tmp/h1bad" "$DEF_CLEAN" "$c1" "$c3" <<'EOF'
+  # 7b. Different engine-source commits (crates/, .cargo/config.toml, bins/versioninfo.rs) -> BIND fails
+  local tag c_other want_path
+  for spec in "crates:$c3:crates/purge-scan/src/lib.rs" "cargo:$c4:.cargo/config.toml" "versioninfo:$c5:bins/versioninfo.rs"; do
+    IFS=: read -r tag c_other want_path <<<"$spec"
+    rm -rf "$tmp/h1bad-$tag"; cp -r "$tmp/fx" "$tmp/h1bad-$tag"
+    "$PY" -I - "$tmp/h1bad-$tag" "$DEF_CLEAN" "$c1" "$c_other" <<'EOF'
 import json, os, sys
-base, pref, c1, c3 = sys.argv[1:5]
+base, pref, c1, c_other = sys.argv[1:5]
 for fn in os.listdir(os.path.join(base, 'runs')):
     p = os.path.join(base, 'runs', fn)
     d = json.load(open(p, encoding='utf-8'))
     if d.get('build'):
-        d['build']['commit'] = c3 if fn == f'{pref}-chrome.json' else c1
+        d['build']['commit'] = c_other if fn == f'{pref}-chrome.json' else c1
         json.dump(d, open(p, 'w', encoding='utf-8'))
 EOF
-  py_m4 evaluate "$tmp/h1bad" "$tmp/h1bad.json" gate "$DEF_APPS" "$DEF_DIRTY_APPS" "$DEF_CLEAN" "$DEF_DIRTY" default "" "" "$grepo" >"$tmp/h1bad.out" 2>&1; rc=$?
-  if [ $rc -eq 1 ] && "$PY" -I -c "
+    py_m4 evaluate "$tmp/h1bad-$tag" "$tmp/h1bad-$tag.json" gate "$DEF_APPS" "$DEF_DIRTY_APPS" "$DEF_CLEAN" "$DEF_DIRTY" default "" "" "$grepo" >"$tmp/h1bad-$tag.out" 2>&1; rc=$?
+    if [ $rc -eq 1 ] && "$PY" -I -c "
 import json, sys
 d = json.load(open(sys.argv[1], encoding='utf-8'))
 bind = [r for r in d['criteria'] if r['id'] == 'BIND'][0]
 assert not bind['pass'] and not d['pass'], bind
-assert d['commit_check'] == 'differ' and 'crates/purge-scan/src/lib.rs' in bind['detail'], bind
-" "$tmp/h1bad.json"; then
-    ok_ h1_bind_fails_for_engine_source_commit_diff
+assert d['commit_check'] == 'differ' and sys.argv[2] in bind['detail'], bind
+" "$tmp/h1bad-$tag.json" "$want_path"; then
+      ok_ "h1_bind_fails_for_engine_source_commit_diff_$tag"
+    else
+      no_ "h1_bind_fails_for_engine_source_commit_diff_$tag" "exit $rc: $(cat "$tmp/h1bad-$tag.out")"
+    fi
+  done
+
+  # 7c. Git unavailable: multi-commit FAILS in gate mode, PASSES non-gate in evaluate mode; single-commit PASSES in gate mode; M4_NO_GIT is in GATE_VARS
+  M4_NO_GIT=1 py_m4 evaluate "$tmp/h1ok" "$tmp/h1nogit-gate.json" gate "$DEF_APPS" "$DEF_DIRTY_APPS" "$DEF_CLEAN" "$DEF_DIRTY" default "" "" "$grepo" >"$tmp/h1nogit-gate.out" 2>&1; rc=$?
+  if [ $rc -eq 1 ] && "$PY" -I -c "
+import json, sys
+d = json.load(open(sys.argv[1], encoding='utf-8'))
+bind = [r for r in d['criteria'] if r['id'] == 'BIND'][0]
+assert not bind['pass'] and not d['pass'] and not d['gate'] and d['commit_check'] == 'git_unavailable', (d['commit_check'], bind)
+" "$tmp/h1nogit-gate.json"; then
+    ok_ h1_bind_fails_multi_commit_in_gate_mode_when_git_unavailable
   else
-    no_ h1_bind_fails_for_engine_source_commit_diff "exit $rc: $(cat "$tmp/h1bad.out")"
+    no_ h1_bind_fails_multi_commit_in_gate_mode_when_git_unavailable "exit $rc: $(cat "$tmp/h1nogit-gate.out")"
   fi
 
-  # 7c. Git unavailable with multiple commits + single engine sha -> reported and passes
-  M4_NO_GIT=1 py_m4 evaluate "$tmp/h1ok" "$tmp/h1nogit.json" gate "$DEF_APPS" "$DEF_DIRTY_APPS" "$DEF_CLEAN" "$DEF_DIRTY" default "" "" "$grepo" >"$tmp/h1nogit.out" 2>&1; rc=$?
-  if [ $rc -eq 0 ] && "$PY" -I -c "
+  M4_NO_GIT=1 py_m4 evaluate "$tmp/h1ok" "$tmp/h1nogit-ev.json" evaluate "$DEF_APPS" "$DEF_DIRTY_APPS" "$DEF_CLEAN" "$DEF_DIRTY" default "" "" "$grepo" >"$tmp/h1nogit-ev.out" 2>&1; rc=$?
+  if [ $rc -eq 3 ] && "$PY" -I -c "
 import json, sys
 d = json.load(open(sys.argv[1], encoding='utf-8'))
 md = open(sys.argv[2], encoding='utf-8').read()
-assert d['pass'] and d['commit_check'] == 'git_unavailable', d
+assert d['pass'] and not d['gate'] and d['commit_check'] == 'git_unavailable', d
 assert 'git_unavailable' in md, md
-" "$tmp/h1nogit.json" "$tmp/h1nogit.md"; then
-    ok_ h1_bind_reports_git_unavailable_and_gates_on_single_engine_sha
+" "$tmp/h1nogit-ev.json" "$tmp/h1nogit-ev.md"; then
+    ok_ h1_bind_evaluate_mode_reports_git_unavailable_on_single_engine_sha
   else
-    no_ h1_bind_reports_git_unavailable_and_gates_on_single_engine_sha "exit $rc: $(cat "$tmp/h1nogit.out")"
+    no_ h1_bind_evaluate_mode_reports_git_unavailable_on_single_engine_sha "exit $rc: $(cat "$tmp/h1nogit-ev.out")"
+  fi
+
+  M4_NO_GIT=1 py_m4 evaluate "$tmp/fx" "$tmp/h1nogit-one.json" gate "$DEF_APPS" "$DEF_DIRTY_APPS" "$DEF_CLEAN" "$DEF_DIRTY" default "" "" "$grepo" >"$tmp/h1nogit-one.out" 2>&1; rc=$?
+  if [ $rc -eq 0 ] && "$PY" -I -c "
+import json, sys
+d = json.load(open(sys.argv[1], encoding='utf-8'))
+assert d['pass'] and d['gate'] and d['commit_check'] == 'single', d
+" "$tmp/h1nogit-one.json"; then
+    ok_ h1_bind_single_commit_passes_gate_when_git_unavailable
+  else
+    no_ h1_bind_single_commit_passes_gate_when_git_unavailable "exit $rc: $(cat "$tmp/h1nogit-one.out")"
+  fi
+
+  local cfg_nogit; cfg_nogit=$(M4_NO_GIT=1 bash "$0" --config)
+  if [ "$cfg_nogit" = "custom M4_NO_GIT" ]; then
+    ok_ m4_no_git_is_in_gate_vars
+  else
+    no_ m4_no_git_is_in_gate_vars "got '$cfg_nogit'"
   fi
 
   rm -rf "$tmp"

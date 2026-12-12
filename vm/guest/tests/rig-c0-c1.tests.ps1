@@ -16,10 +16,11 @@ function Check([string]$Name, [bool]$Cond, [string]$Detail = '') {
     else { $script:fails++; Write-Host "FAIL $Name  $Detail" }
 }
 
-function Expect-Throw([string]$Name, [scriptblock]$Body) {
-    $threw = $false
-    try { $null = & $Body } catch { $threw = $true }
-    Check $Name $threw
+function Expect-Throw([string]$Name, [scriptblock]$Body, [string]$Match = '') {
+    $threw = $false; $msg = ''
+    try { $null = & $Body } catch { $threw = $true; $msg = $_.Exception.Message }
+    $ok = $threw -and (-not $Match -or ($msg -match $Match))
+    Check $Name $ok "threw=$threw msg=$msg"
 }
 
 Write-Host "PowerShell $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))"
@@ -243,6 +244,27 @@ foreach ($f in $targets) {
     $dirtyOutside = @($dirtyApps | Where-Object { $cleanApps -notcontains $_ })
     Check 'Get-C1DirtyApps is a non-empty subset of Get-C1CleanApps' ($dirtyApps.Count -ge 6 -and $dirtyOutside.Count -eq 0)
 
+    # M2: every non-baked installer/plant file needed offline by C1 (clean + dirty) is in c1-cache-sources.json with official HTTPS URL and matching apps.ps1 sha256 when pinned
+    $bakedFiles = @('npp.exe', '7zip.msi', 'vscode.exe', 'git.exe', 'vlc.exe', 'python.exe', 'node.msi', 'vc_redist.exe', 'firefox.exe', 'vs_community.exe')
+    $extraOfflineFiles = @('python313.exe', 'thunderbird.exe', 'vlc-3.0.21-win64.exe', 'vscode-user.exe', 'winmerge.exe', 'powershell.msi', 'temurin21.msi')
+    $c1CacheMissing = @(); $c1CacheBad = @()
+    foreach ($id in @($cleanApps + $dirtyApps | Select-Object -Unique)) {
+        foreach ($fn in @(Get-AppFiles $id)) {
+            if ($bakedFiles -contains $fn.ToLowerInvariant()) { continue }
+            $man = $trackedByFile[$fn]
+            if ($null -eq $man) { $c1CacheMissing += "${id}:${fn}"; continue }
+            if ("$($man.url)" -notlike 'https://*' -or "$($man.sha256)" -cnotmatch '^[0-9a-f]{64}$') { $c1CacheBad += "${fn}:bad-url-or-sha" }
+            $def = Get-App "$($man.id)"
+            if ($def.sha256 -and "$($def.sha256)" -cne "$($man.sha256)") { $c1CacheBad += "${fn}:sha-mismatch" }
+        }
+    }
+    foreach ($ef in $extraOfflineFiles) {
+        if (-not $trackedByFile.ContainsKey($ef)) { $c1CacheMissing += $ef }
+    }
+    Check 'M2 c1-cache-sources.json covers every non-baked C1 offline file with HTTPS URLs and matching apps.ps1 hashes' (
+        $c1CacheMissing.Count -eq 0 -and $c1CacheBad.Count -eq 0
+    ) "missing=$($c1CacheMissing -join ',') bad=$($c1CacheBad -join ',')"
+
     $pe = Get-App 'procexp'
     $runAppText = [IO.File]::ReadAllText((Join-Path $Guest 'run-app.ps1'))
     $peLabel = [IO.File]::ReadAllText((Join-Path $Truth 'labels\procexp.json')) | ConvertFrom-Json
@@ -422,11 +444,43 @@ foreach ($f in $targets) {
             $c1Text.IndexOf('Assert-OfflineRunFiles') -lt $c1Text.IndexOf('Restore-Base -Snapshot') -and
             $c1Text.Contains('-RequireCached:$reqCached')
         )
+        Check 'M1 rig-c1-campaign.ps1 source_dirty git status pathspec includes .cargo' (
+            $c1Text.Contains('-- .cargo crates bins tools kb Cargo.toml Cargo.lock rust-toolchain.toml')
+        )
+        Check 'M2 rig-c1-campaign.ps1 runs Assert-C1OfflineBatchPreflight before the first boot loop' (
+            $c1Text.IndexOf('Assert-C1OfflineBatchPreflight -Pending') -gt 0 -and
+            $c1Text.IndexOf('Assert-C1OfflineBatchPreflight -Pending') -lt $c1Text.IndexOf('for ($idx = 0; $idx -lt $pending.Count; $idx++)')
+        )
         Expect-Throw 'M3 Assert-C1PreBootHash -RequireCached throws OFFLINE_MISSING_FILE when expected file is absent' {
             Assert-C1PreBootHash -AppId 'chrome' -InstallerFile 'missing-chrome.msi' -CacheDir $cacheDir -LockedHashes @{} -RequireCached
-        }
+        } -Match 'OFFLINE_MISSING_FILE'
         $optNull = Assert-C1PreBootHash -AppId 'firefox' -InstallerFile 'not-in-cache.exe' -CacheDir $cacheDir -LockedHashes @{}
         Check 'M3 Assert-C1PreBootHash without -RequireCached returns null when file is absent' ($null -eq $optNull)
+
+        # M2: whole-batch offline preflight refuses before first boot with a named list of all missing files
+        & {
+            . (Join-Path $Vm 'rig.ps1')
+            $pfCache = Join-Path $tmp 'pf-cache'
+            New-Item -ItemType Directory -Force -Path $pfCache | Out-Null
+            [IO.File]::WriteAllText((Join-Path $pfCache 'cache-sources.json'), '{}')
+            $pfPending = @(
+                [pscustomobject]@{ run = 'm4r0-null3'; null = 3; id = $null },
+                [pscustomobject]@{ run = 'm4r0-firefox'; null = 0; id = 'firefox' },
+                [pscustomobject]@{ run = 'm4r0-chrome'; null = 0; id = 'chrome' },
+                [pscustomobject]@{ run = 'm4r0-python313'; null = 0; id = 'python313' },
+                [pscustomobject]@{ run = 'm4r0-firefox-tb'; null = 0; id = 'firefox-tb' }
+            )
+            Expect-Throw 'M2 Assert-C1OfflineBatchPreflight refuses batch before first boot naming all missing files' {
+                Assert-C1OfflineBatchPreflight -Pending $pfPending -CacheDir $pfCache -Snapshot 'rig-base'
+            } -Match 'OFFLINE_PREFLIGHT_MISSING.*chrome-enterprise64\.msi.*python313\.exe.*thunderbird\.exe'
+            foreach ($f in 'chrome-enterprise64.msi', 'python313.exe', 'thunderbird.exe') {
+                [IO.File]::WriteAllText((Join-Path $pfCache $f), 'stub')
+            }
+            $pfThrew = $false
+            try { Assert-C1OfflineBatchPreflight -Pending $pfPending -CacheDir $pfCache -Snapshot 'rig-base' } catch { $pfThrew = $true }
+            Check 'M2 Assert-C1OfflineBatchPreflight passes once all pending non-baked files are cached' (-not $pfThrew)
+        }
+
         Check 'LOW rig-c1-campaign.ps1 final snapshot restore uses 6-try retry loop with 3 s sleep' (
             $c1Text.Contains('for ($i = 1; $i -le 6 -and -not $ok; $i++)') -and
             $c1Text.Contains('final restore try $i failed') -and

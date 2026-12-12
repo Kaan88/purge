@@ -297,6 +297,28 @@ function Assert-C1PreBootHash {
     return (Test-C1HashLock -LockedHashes $LockedHashes -AppId $AppId -ActualSha256 $gotSha)
 }
 
+# Whole-batch offline preflight (M2): checks Assert-OfflineRunFiles across every pending app run before the
+# first boot and refuses to start with a named list of all missing files if any are unavailable offline.
+function Assert-C1OfflineBatchPreflight {
+    param(
+        [Parameter(Mandatory)][object[]] $Pending,
+        [Parameter(Mandatory)][string] $CacheDir,
+        [string] $Snapshot = 'rig-base'
+    )
+    $problems = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($item in @($Pending)) {
+        if (-not $item -or -not $item.id) { continue }
+        try {
+            $null = Assert-OfflineRunFiles -Id "$($item.id)" -CacheDir $CacheDir -Snapshot $Snapshot
+        } catch {
+            [void]$problems.Add(("{0}: {1}" -f $item.run, $_.Exception.Message))
+        }
+    }
+    if ($problems.Count -gt 0) {
+        throw ("OFFLINE_PREFLIGHT_MISSING: Offline batch refused before first boot ({0} run(s) missing cached/baked files): {1}" -f $problems.Count, ($problems -join '; '))
+    }
+}
+
 # Downloads missing C1 installers from official vendor URLs in $TrackedManifestPath, verifies SHA-256,
 # and merges their entries into $CacheDir\cache-sources.json without losing existing M0/M1a/M1b entries.
 function Sync-C1InstallerCache {
@@ -442,7 +464,7 @@ $gitCommit = ''
 $gitDirty = $true
 try {
     $gitCommit = (& git -C $script:C1RepoRoot rev-parse HEAD 2>$null | Select-Object -First 1).Trim()
-    $stOut = @(& git -C $script:C1RepoRoot status --porcelain --untracked-files=no -- crates bins tools kb Cargo.toml Cargo.lock rust-toolchain.toml 2>$null)
+    $stOut = @(& git -C $script:C1RepoRoot status --porcelain --untracked-files=no -- .cargo crates bins tools kb Cargo.toml Cargo.lock rust-toolchain.toml 2>$null)
     $gitDirty = ($stOut.Count -gt 0)
 } catch { }
 
@@ -526,8 +548,11 @@ Write-RigLog ("C1 batch ({0}): total={1} skipped={2} pending={3} snapshot={4} pr
 
 $ownsVm = $false
 try {
-    $null = Get-PwFile
     $pending = @($sel.batch)
+    if ($c1Offline -and $pending.Count -gt 0) {
+        Assert-C1OfflineBatchPreflight -Pending $pending -CacheDir $script:CacheDir -Snapshot $c1SnapArg
+    }
+    $null = Get-PwFile
     for ($idx = 0; $idx -lt $pending.Count; $idx++) {
         $p = $pending[$idx]
         $elapsedMin = ((Get-Date) - $started).TotalMinutes

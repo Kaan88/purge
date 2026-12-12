@@ -1,4 +1,76 @@
 {
+  "thunderbird.exe": {
+    "id": "thunderbird",
+    "url": "https://ftp.mozilla.org/pub/thunderbird/releases/160.0/win64/en-US/Thunderbird%20Setup%20160.0.exe",
+    "fallback_url": "https://download.mozilla.org/?product=thunderbird-latest-ssl&os=win64&lang=en-US",
+    "version": "160.0",
+    "size": 85257664,
+    "sha256": "27c75ecb78609505b1c89e139fa172b634c74eb1b5e823c49aefee15286111a0",
+    "signer": "Mozilla Corporation",
+    "floating": false,
+    "verified_date": "2026-11-13"
+  },
+  "vlc-3.0.21-win64.exe": {
+    "id": "vlc",
+    "url": "https://download.videolan.org/pub/videolan/vlc/3.0.21/win64/vlc-3.0.21-win64.exe",
+    "fallback_url": "https://get.videolan.org/vlc/3.0.21/win64/vlc-3.0.21-win64.exe",
+    "version": "3.0.21",
+    "size": 44943296,
+    "sha256": "9742689a50e96ddc04d80ceff046b28da2beefd617be18166f8c5e715ec60c59",
+    "signer": "VideoLAN",
+    "floating": false,
+    "verified_date": "2026-11-13"
+  },
+  "vscode-user.exe": {
+    "id": "vscode-user",
+    "url": "https://update.code.visualstudio.com/1.146.0/win32-x64-user/stable",
+    "version": "1.146.0",
+    "size": 286108864,
+    "sha256": "da5aad5fd88244ffc35d5f6c86c5214f9ceed6520888e4c5ccf3e8678e5bbf0a",
+    "signer": "Microsoft Corporation",
+    "floating": false,
+    "verified_date": "2026-11-13"
+  },
+  "winmerge.exe": {
+    "id": "winmerge",
+    "url": "https://github.com/WinMerge/winmerge/releases/download/v2.16.60/WinMerge-2.16.60-x64-Setup.exe",
+    "version": "2.16.60",
+    "size": 18697696,
+    "sha256": "ed01097f60b63b3e7d58b3036064c40f05504a47c23c231a1081142295815f7f",
+    "signer": "Thingamahoochie Software",
+    "floating": false,
+    "verified_date": "2026-11-13"
+  },
+  "powershell.msi": {
+    "id": "powershell",
+    "url": "https://github.com/PowerShell/PowerShell/releases/download/v7.6.10/PowerShell-7.6.10-win-x64.msi",
+    "version": "7.6.10",
+    "size": 117518336,
+    "sha256": "7d8daea48b450d4d62fcd1ac4d6faa7ac2db5e11aba5061ee81b7496adca8c07",
+    "signer": "Microsoft Corporation",
+    "floating": false,
+    "verified_date": "2026-11-17"
+  },
+  "temurin21.msi": {
+    "id": "temurin",
+    "url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jdk_x64_windows_hotspot_21.0.13_9.msi",
+    "version": "21.0.13+9",
+    "size": 179666944,
+    "sha256": "9dcbb8ebe24aa9ee5a47a7fab2106a7c8988d7acee461260fef107411df91dc5",
+    "signer": "Eclipse.org Foundation, Inc.",
+    "floating": false,
+    "verified_date": "2026-11-17"
+  },
+  "python313.exe": {
+    "id": "python313",
+    "url": "https://www.python.org/ftp/python/3.13.17/python-3.13.17-amd64.exe",
+    "version": "3.13.17",
+    "size": 29941280,
+    "sha256": "5da012101ba2e17113a9a1cd901e9ce1441086f2b7ecb5de06ec94163899a190",
+    "signer": "Python Software Foundation",
+    "floating": false,
+    "verified_date": "2026-11-17"
+  },
   "obs-studio.exe": {
     "id": "obs",
     "url": "https://github.com/obsproject/obs-studio/releases/download/33.0.3/OBS-Studio-33.0.3-Windows-x64-Installer.exe",
