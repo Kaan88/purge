@@ -14,7 +14,7 @@ package that stops using it.
 | `view::view(&BoundPlan, &Facts)` | quarantine dialog of `plan.execute` |
 | `view::view_restore(&BoundPlan, &RestoreFacts)` | `undo.run`: ops to put back, conflicts as attention |
 | `view::view_recover(&BoundPlan, &RecoverFacts)` | `journal.resume`, `.rollback`, `.retry_held` |
-| `view::view_purge(&[PurgeUnit])`, `view_purge_user_data(unit)`, `split_purge(items, backups)` | `quarantine.purge`; user data one unit per dialog |
+| `view::view_purge(&[PurgeUnit])`, `view_purge_user_data(&[PurgeUnit])`, `split_purge(items, backups)` | `quarantine.purge`; user data in one dedicated dialog per kind (DECISIONS 2026-12-12) |
 | `view::view_uninstall(&UninstallFacts)` | `uninstall.run` (R2 M1): program name, the frozen command's program file and arguments, signer, quiet or interactive, the restore-point choice; `ConsentView::describes_uninstall(&QuietCommand, quiet)` is the handler's check |
 | `ConsentView` | strings only (instruction, summary, attention entries, other entries, box, button, footer), counts, code |
 | `dialog::pages(&ConsentView) -> Vec<Page>`, `dialog::ask(ctx, &view) -> Outcome` | TaskDialog pages; asks through `Ctx::consent`, which sends `consent.shown {request, code}` once the window is up |

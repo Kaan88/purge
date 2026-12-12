@@ -676,7 +676,7 @@ fn a_backup_unit_names_every_one_of_its_files_in_the_consent() {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// User data: one dialog each, never in the bulk dialog.
+// User data: one dialog of its own per kind, never in the bulk dialog.
 // ---------------------------------------------------------------------------------------------------
 
 #[test]
@@ -744,10 +744,10 @@ fn a_user_data_item_gets_its_own_dialog_and_a_decline_keeps_it() {
 }
 
 #[test]
-fn every_user_data_item_gets_a_dialog_of_its_own() {
+fn all_user_data_items_go_in_one_dialog_naming_every_item() {
     // The executor marks every unit as user data when a session has no scan copy (its own test
-    // `without_a_scan_copy_every_item_counts_as_user_data`); the broker then asks one dialog per
-    // unit, backup units included.
+    // `without_a_scan_copy_every_item_counts_as_user_data`); the broker asks for all of them in
+    // ONE user-data dialog naming every item and backup file individually (DECISIONS 2026-12-12).
     let source = Arc::new(Scripted::new());
     source.add_item(item(1, true));
     source.add_item(item(2, true));
@@ -758,35 +758,32 @@ fn every_user_data_item_gets_a_dialog_of_its_own() {
     let three = live.wire(&expiry(3));
 
     live.send_purge(2, &[one, two, three]);
-    let mut seen = 0;
-    let mut seen_text = Vec::new();
-    for _ in 0..3 {
-        let (number, pages) = live
-            .consent
-            .next_dialog(seen, SECS)
-            .expect("each user-data item has a dialog");
-        seen = number;
-        seen_text.push(pages_text(&pages));
-        live.consent.answer(Outcome::Approved);
-    }
+    let (seen, pages) = live
+        .consent
+        .next_dialog(0, SECS)
+        .expect("one user-data dialog opened for all units");
+    let text = pages_text(&pages);
+    assert!(
+        text.contains("Delete 3 user-data items for good? This cannot be undone."),
+        "{text}"
+    );
+    assert!(text.contains(r"C:\Vendor\app-1"), "{text}");
+    assert!(text.contains(r"C:\Vendor\app-2"), "{text}");
+    assert!(text.contains(r"reg\000003.regbackup.json"), "{text}");
+    assert!(text.contains(r"def\000003.json"), "{text}");
+    let last = pages.last().unwrap();
+    assert_eq!(
+        last.verification.as_deref(),
+        Some("I reviewed the 3 items marked \u{26A0}")
+    );
+    assert_eq!(last.buttons[0].label, "Delete 3 items for good");
+    live.consent.answer(Outcome::Approved);
     assert!(
         live.consent
             .next_dialog(seen, Duration::from_millis(150))
             .is_none(),
-        "exactly one dialog per user-data item"
+        "exactly one dialog for all user-data items"
     );
-
-    let seen = seen_text;
-    assert!(seen[0].contains(r"C:\Vendor\app-1"), "{}", seen[0]);
-    assert!(!seen[0].contains(r"C:\Vendor\app-2"), "{}", seen[0]);
-    assert!(seen[1].contains(r"C:\Vendor\app-2"), "{}", seen[1]);
-    assert!(!seen[1].contains(r"C:\Vendor\app-1"), "{}", seen[1]);
-    assert!(
-        seen[2].contains(r"reg\000003.regbackup.json"),
-        "{}",
-        seen[2]
-    );
-    assert!(!seen[2].contains(r"C:\Vendor\app-1"), "{}", seen[2]);
 
     let reply = live.client.reply();
     let result = result_of(&reply);
@@ -797,6 +794,74 @@ fn every_user_data_item_gets_a_dialog_of_its_own() {
     assert_eq!(calls[0].confirmed.get(&expiry(1)), Some(&true));
     assert_eq!(calls[0].confirmed.get(&expiry(2)), Some(&true));
     assert_eq!(calls[0].confirmed.get(&expiry(3)), Some(&true));
+    assert!(
+        calls[0].files[&expiry(3)].iter().all(|(_, named)| *named),
+        "every file of the approved user-data backup is named"
+    );
+    live.finish();
+}
+
+#[test]
+fn cancelling_the_user_data_dialog_keeps_all_user_data_while_bulk_purges() {
+    let source = Arc::new(Scripted::new());
+    source.add_item(item(1, false));
+    source.add_item(item(2, false));
+    source.add_item(item(3, true));
+    source.add_item(item(4, true));
+    source.add_item(item(5, true));
+    let live = Live::start(source.clone());
+    let ids = [1, 2, 3, 4, 5].map(|n| live.wire(&expiry(n)));
+
+    live.send_purge(2, &ids);
+    let (seen, bulk_pages) = live
+        .consent
+        .next_dialog(0, SECS)
+        .expect("the bulk dialog opened");
+    let bulk = pages_text(&bulk_pages);
+    assert!(bulk.contains(r"C:\Vendor\app-1") && bulk.contains(r"C:\Vendor\app-2"));
+    assert!(
+        !bulk.contains(r"C:\Vendor\app-3")
+            && !bulk.contains(r"C:\Vendor\app-4")
+            && !bulk.contains(r"C:\Vendor\app-5"),
+        "no user data in the bulk dialog: {bulk}"
+    );
+    live.consent.answer(Outcome::Approved);
+
+    let (seen, user_pages) = live
+        .consent
+        .next_dialog(seen, SECS)
+        .expect("one user-data dialog opened");
+    let user_text = pages_text(&user_pages);
+    assert!(
+        user_text.contains("Delete 3 user-data items for good? This cannot be undone."),
+        "{user_text}"
+    );
+    assert!(
+        user_text.contains(r"C:\Vendor\app-3")
+            && user_text.contains(r"C:\Vendor\app-4")
+            && user_text.contains(r"C:\Vendor\app-5"),
+        "all 3 user-data items named in the one dialog: {user_text}"
+    );
+    live.consent.answer(Outcome::Declined);
+    assert!(
+        live.consent
+            .next_dialog(seen, Duration::from_millis(150))
+            .is_none(),
+        "no second user-data dialog after Cancel"
+    );
+
+    let reply = live.client.reply();
+    let result = result_of(&reply);
+    assert_eq!((result.purged, result.kept), (2, 3), "{reply}");
+    assert_eq!(result.outcome, purge_rpc::error::Outcome::Partial);
+    let calls = source.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].ids, vec![expiry(1), expiry(2)]);
+    for n in [3, 4, 5] {
+        assert_eq!(calls[0].named.get(&expiry(n)), Some(&false));
+        assert_eq!(calls[0].confirmed.get(&expiry(n)), Some(&false));
+    }
+    assert_eq!(source.held_ids(), vec![expiry(3), expiry(4), expiry(5)]);
     live.finish();
 }
 
@@ -845,20 +910,18 @@ fn declining_every_dialog_is_consent_declined_and_does_not_end_the_broker() {
     let two = live.wire(&expiry(2));
 
     live.send_purge(2, &[one, two]);
-    let mut seen = 0;
-    for _ in 0..2 {
-        let (number, _) = live
-            .consent
-            .next_dialog(seen, SECS)
-            .expect("each user-data item has a dialog");
-        seen = number;
-        live.consent.answer(Outcome::Declined);
-    }
+    let (seen, pages) = live
+        .consent
+        .next_dialog(0, SECS)
+        .expect("one user-data dialog opened");
+    let text = pages_text(&pages);
+    assert!(text.contains(r"C:\Vendor\app-1") && text.contains(r"C:\Vendor\app-2"));
+    live.consent.answer(Outcome::Declined);
     assert!(
         live.consent
             .next_dialog(seen, Duration::from_millis(150))
             .is_none(),
-        "exactly one dialog per user-data item"
+        "exactly one dialog for all user-data items"
     );
 
     let reply = live.client.reply();
@@ -1240,8 +1303,10 @@ fn user_data_that_is_not_due_gets_a_delete_now_dialog_of_its_own() {
     source.add_not_due(item(2, true));
     source.add_not_due(item(3, true));
     let live = Live::start(source.clone());
+    live.open_session();
     let ids = [1, 2, 3].map(|n| live.wire(&expiry(n)));
 
+    // Bulk approved, user-data dialog declined: bulk item goes, both user-data items stay.
     live.send_purge(2, &ids);
     let (seen, bulk_pages) = live
         .consent
@@ -1258,41 +1323,75 @@ fn user_data_that_is_not_due_gets_a_delete_now_dialog_of_its_own() {
     let (seen, second) = live
         .consent
         .next_dialog(seen, SECS)
-        .expect("the first user-data dialog opened");
+        .expect("one user-data Delete now dialog opened");
     let text = pages_text(&second);
     assert!(
-        text.contains("Delete this user data now, before its retention ends?"),
+        text.contains("Delete 2 user-data items now, before their retention ends?"),
         "{text}"
     );
     assert_says_delete_now(&text);
-    assert!(text.contains(r"C:\Vendor\app-2"), "{text}");
-    assert!(!text.contains(r"C:\Vendor\app-3"), "{text}");
+    assert!(
+        text.contains(r"C:\Vendor\app-2") && text.contains(r"C:\Vendor\app-3"),
+        "both user-data items named in the one dialog: {text}"
+    );
+    let last = second.last().unwrap();
+    assert_eq!(
+        last.verification.as_deref(),
+        Some("I reviewed the 2 items marked \u{26A0}")
+    );
+    assert_eq!(last.buttons[0].label, "Delete 2 items now, for good");
     live.consent.answer(Outcome::Declined);
-
-    let (_, third) = live
-        .consent
-        .next_dialog(seen, SECS)
-        .expect("the second user-data dialog opened");
-    let text = pages_text(&third);
-    assert!(text.contains(r"C:\Vendor\app-3"), "{text}");
-    live.consent.answer(Outcome::Approved);
+    assert!(
+        live.consent
+            .next_dialog(seen, Duration::from_millis(150))
+            .is_none(),
+        "no second user-data dialog after Cancel"
+    );
 
     let reply = live.client.reply();
     let result = result_of(&reply);
-    assert_eq!((result.purged, result.kept), (2, 1), "{reply}");
+    assert_eq!((result.purged, result.kept), (1, 2), "{reply}");
     assert_eq!(result.outcome, purge_rpc::error::Outcome::Partial);
     let calls = source.calls();
-    assert_eq!(calls[0].ids, vec![expiry(1), expiry(3)]);
+    assert_eq!(calls[0].ids, vec![expiry(1)]);
     assert_eq!(calls[0].confirmed.get(&expiry(1)), Some(&false));
-    assert_eq!(calls[0].confirmed.get(&expiry(3)), Some(&true));
-    assert_eq!(calls[0].early.get(&expiry(3)), Some(&true));
-    assert_eq!(
-        calls[0].named.get(&expiry(2)),
-        Some(&false),
-        "the declined user data is not named"
+    for n in [2, 3] {
+        assert_eq!(
+            calls[0].named.get(&expiry(n)),
+            Some(&false),
+            "declined user data is not named"
+        );
+        assert_eq!(calls[0].confirmed.get(&expiry(n)), Some(&false));
+        assert_eq!(calls[0].early.get(&expiry(n)), Some(&false));
+    }
+    assert_eq!(source.held_ids(), vec![expiry(2), expiry(3)]);
+
+    // Now approve the one user-data Delete now dialog for the remaining two items: both purge with
+    // `confirm_user_data` and `allow_early`.
+    live.send_purge(3, &ids[1..]);
+    let (seen, user_pages) = live
+        .consent
+        .next_dialog(seen, SECS)
+        .expect("one user-data Delete now dialog opened");
+    let text = pages_text(&user_pages);
+    assert!(text.contains(r"C:\Vendor\app-2") && text.contains(r"C:\Vendor\app-3"));
+    live.consent.answer(Outcome::Approved);
+    assert!(
+        live.consent
+            .next_dialog(seen, Duration::from_millis(150))
+            .is_none()
     );
-    assert_eq!(calls[0].early.get(&expiry(2)), Some(&false));
-    assert_eq!(source.held_ids(), vec![expiry(2)]);
+    let reply = live.client.reply();
+    let result = result_of(&reply);
+    assert_eq!((result.purged, result.kept), (2, 0), "{reply}");
+    assert_eq!(result.outcome, purge_rpc::error::Outcome::Complete);
+    let calls = source.calls();
+    assert_eq!(calls[1].ids, vec![expiry(2), expiry(3)]);
+    for n in [2, 3] {
+        assert_eq!(calls[1].confirmed.get(&expiry(n)), Some(&true));
+        assert_eq!(calls[1].early.get(&expiry(n)), Some(&true));
+    }
+    assert!(source.held_ids().is_empty());
     live.finish();
 }
 
@@ -1589,8 +1688,8 @@ fn a_cancelled_delete_now_of_the_files_asks_for_no_backup() {
     live.finish();
 }
 
-/// Review L4: a request whose files are all user data has no bulk "Delete now" dialog. When every
-/// one of its file dialogs is declined, the backups are not asked for either; when one is approved,
+/// Review L4: a request whose files are all user data has no bulk "Delete now" dialog. When its
+/// user-data file dialog is declined, the backups are not asked for either; when it is approved,
 /// they are.
 #[test]
 fn declining_every_user_data_file_dialog_asks_for_no_backup() {
@@ -1603,9 +1702,9 @@ fn declining_every_user_data_file_dialog_asks_for_no_backup() {
     let ids = [1, 2, 3].map(|n| live.wire(&expiry(n)));
 
     live.send_purge(2, &ids);
-    let (seen, _) = live.consent.next_dialog(0, SECS).expect("user data 1");
-    live.consent.answer(Outcome::Declined);
-    let (seen, _) = live.consent.next_dialog(seen, SECS).expect("user data 2");
+    let (seen, pages) = live.consent.next_dialog(0, SECS).expect("user data dialog");
+    let text = pages_text(&pages);
+    assert!(text.contains(r"C:\Vendor\app-1") && text.contains(r"C:\Vendor\app-2"));
     live.consent.answer(Outcome::Declined);
     assert!(
         live.consent
@@ -1618,12 +1717,13 @@ fn declining_every_user_data_file_dialog_asks_for_no_backup() {
     assert_eq!(source.call_count(), 0);
     assert_eq!(source.held_ids().len(), 3);
 
-    // One file approved: the backups are asked for, in their own dialog.
+    // Approved: the backups are asked for, in their own dialog.
     live.send_purge(3, &ids);
-    let (seen, _) = live.consent.next_dialog(seen, SECS).expect("user data 1");
+    let (seen, _) = live
+        .consent
+        .next_dialog(seen, SECS)
+        .expect("user data dialog");
     live.consent.answer(Outcome::Approved);
-    let (seen, _) = live.consent.next_dialog(seen, SECS).expect("user data 2");
-    live.consent.answer(Outcome::Declined);
     let (_, pages) = live
         .consent
         .next_dialog(seen, SECS)
@@ -1634,10 +1734,10 @@ fn declining_every_user_data_file_dialog_asks_for_no_backup() {
     let result = result_of(&reply);
     assert_eq!(
         (result.purged, result.kept, result.purged_backups),
-        (1, 2, 0),
+        (2, 1, 0),
         "{reply}"
     );
-    assert_eq!(source.held_ids(), vec![expiry(2), expiry(3)]);
+    assert_eq!(source.held_ids(), vec![expiry(3)]);
     live.finish();
 }
 
@@ -1648,8 +1748,10 @@ fn a_user_data_backup_that_is_not_due_gets_a_dialog_of_its_own() {
     source.add_not_due_backup(backup(2, true));
     source.add_not_due_backup(backup(3, true));
     let live = Live::start(source.clone());
+    live.open_session();
     let ids = [1, 2, 3].map(|n| live.wire(&expiry(n)));
 
+    // Bulk approved, user-data backups dialog declined: bulk backup goes, both user-data backups stay.
     live.send_purge(2, &ids);
     let (seen, pages) = live.consent.next_dialog(0, SECS).expect("the bulk dialog");
     let bulk = pages_text(&pages);
@@ -1660,35 +1762,84 @@ fn a_user_data_backup_that_is_not_due_gets_a_dialog_of_its_own() {
     );
     live.consent.answer(Outcome::Approved);
 
-    let (seen, pages) = live.consent.next_dialog(seen, SECS).expect("user data 1");
+    let (seen, pages) = live
+        .consent
+        .next_dialog(seen, SECS)
+        .expect("one user-data backups dialog");
     let text = pages_text(&pages);
     assert!(
-        text.contains("Delete this registry backup of user data now, before its retention ends?"),
+        text.contains("Delete 2 registry backups of user data now, before their retention ends?"),
         "{text}"
     );
     assert_says_backups_now(&text);
-    assert!(text.contains("Key2") && !text.contains("Key3"), "{text}");
+    assert!(
+        text.contains("Key2") && text.contains("Key3"),
+        "both user-data backups named in the one dialog: {text}"
+    );
+    let last = pages.last().unwrap();
+    assert_eq!(
+        last.verification.as_deref(),
+        Some("I reviewed the 2 backups marked \u{26A0}")
+    );
+    assert_eq!(
+        last.buttons[0].label,
+        "Delete 2 registry backups now, for good"
+    );
     live.consent.answer(Outcome::Declined);
-
-    let (_, pages) = live.consent.next_dialog(seen, SECS).expect("user data 2");
-    assert!(pages_text(&pages).contains("Key3"));
-    live.consent.answer(Outcome::Approved);
+    assert!(
+        live.consent
+            .next_dialog(seen, Duration::from_millis(150))
+            .is_none(),
+        "no second user-data backup dialog after Cancel"
+    );
 
     let reply = live.client.reply();
     let result = result_of(&reply);
     assert_eq!(
         (result.purged, result.kept, result.purged_backups),
-        (2, 1, 2),
+        (1, 2, 1),
         "{reply}"
     );
     let calls = source.calls();
-    assert_eq!(calls[0].ids, vec![expiry(1), expiry(3)]);
+    assert_eq!(calls[0].ids, vec![expiry(1)]);
     assert_eq!(calls[0].confirmed.get(&expiry(1)), Some(&false));
-    assert_eq!(calls[0].confirmed.get(&expiry(3)), Some(&true));
-    assert_eq!(calls[0].early_backups.get(&expiry(3)), Some(&true));
-    assert_eq!(calls[0].named.get(&expiry(2)), Some(&false));
-    assert_eq!(calls[0].early_backups.get(&expiry(2)), Some(&false));
-    assert_eq!(source.held_ids(), vec![expiry(2)]);
+    for n in [2, 3] {
+        assert_eq!(calls[0].named.get(&expiry(n)), Some(&false));
+        assert_eq!(calls[0].confirmed.get(&expiry(n)), Some(&false));
+        assert_eq!(calls[0].early_backups.get(&expiry(n)), Some(&false));
+    }
+    assert_eq!(source.held_ids(), vec![expiry(2), expiry(3)]);
+
+    // Approving the one user-data backups dialog purges both with confirm_user_data and
+    // allow_early_backup and names every backup file.
+    live.send_purge(3, &ids[1..]);
+    let (seen, pages) = live
+        .consent
+        .next_dialog(seen, SECS)
+        .expect("one user-data backups dialog");
+    let text = pages_text(&pages);
+    assert!(text.contains("Key2") && text.contains("Key3"));
+    live.consent.answer(Outcome::Approved);
+    assert!(
+        live.consent
+            .next_dialog(seen, Duration::from_millis(150))
+            .is_none()
+    );
+    let reply = live.client.reply();
+    let result = result_of(&reply);
+    assert_eq!(
+        (result.purged, result.kept, result.purged_backups),
+        (2, 0, 2),
+        "{reply}"
+    );
+    let calls = source.calls();
+    assert_eq!(calls[1].ids, vec![expiry(2), expiry(3)]);
+    for n in [2, 3] {
+        assert_eq!(calls[1].confirmed.get(&expiry(n)), Some(&true));
+        assert_eq!(calls[1].early_backups.get(&expiry(n)), Some(&true));
+        assert!(calls[1].files[&expiry(n)].iter().all(|(_, named)| *named));
+    }
+    assert!(source.held_ids().is_empty());
     live.finish();
 }
 
@@ -1702,5 +1853,7 @@ fn a_backup_has_no_delete_now_dialog() {
     let unit = backup(1, false);
     assert!(super::view::view_delete_now(&[super::PurgeUnit::Backup(&unit)]).is_err());
     let personal = backup(2, true);
-    assert!(super::view::view_delete_now_user_data(super::PurgeUnit::Backup(&personal)).is_err());
+    assert!(
+        super::view::view_delete_now_user_data(&[super::PurgeUnit::Backup(&personal)]).is_err()
+    );
 }

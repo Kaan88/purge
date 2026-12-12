@@ -23,12 +23,14 @@
 //!
 //! The units the request named are split with [`purge_exec::expiry::ExpiryListing`]'s own user-data
 //! flag (`consent::view::split_purge`): the items that are not user data are named in one dialog
-//! ([`view::view_purge`]), and **every user-data item gets a dialog of its own**
-//! ([`view::view_purge_user_data`]). `view_purge` itself refuses a user-data unit
+//! ([`view::view_purge`]), and **all expired user-data items of the request go in one dialog of
+//! their own** ([`view::view_purge_user_data`], DECISIONS 2026-12-12), naming every item and backup
+//! file individually. `view_purge` itself refuses a user-data unit
 //! (`ViewError::UserDataMisplaced`), so a missed split fails closed. Cancelling the bulk dialog
-//! answers `consent_declined` and nothing is purged; cancelling one user-data dialog keeps that item
-//! and leaves the other decisions standing. When every dialog of the request is declined the answer is
-//! `consent_declined`, not `partial`, and the broker does not end on it (review S3).
+//! answers `consent_declined` and nothing is purged; cancelling the user-data dialog keeps all its
+//! user-data items and leaves the other decisions standing. When every dialog of the request is
+//! declined the answer is `consent_declined`, not `partial`, and the broker does not end on it
+//! (review S3).
 //!
 //! # Delete now: a quarantined item before its retention ends
 //!
@@ -37,11 +39,11 @@
 //! ended is therefore not `gone`: it is asked for in dialogs of its own kind, after those of the
 //! expired units. The broker reads "not due" from its own listing at purge time; the request cannot
 //! say it, and cannot hide it. The items that are not user data are named in one dialog
-//! ([`view::view_delete_now`]) and every user-data item in a dialog of its own
+//! ([`view::view_delete_now`]) and all user-data items of the request in one dialog of their own
 //! ([`view::view_delete_now_user_data`]); each says that this is before the retention date, that it
 //! cannot be undone, and that Undo and History can no longer restore the items. Cancelling the
-//! "Delete now" bulk dialog keeps every not-due item of the request (no user-data dialog of them is
-//! asked) and leaves the decisions about expired units standing.
+//! "Delete now" bulk dialog keeps every not-due item of the request (the user-data dialog of them
+//! is not asked) and leaves the decisions about expired units standing.
 //!
 //! That dialog is for quarantined items only: `view_delete_now` refuses a backup unit, and the early
 //! mark it gives ([`PurgeConsent::allow_early`]) deletes no backup file in the executor.
@@ -51,12 +53,13 @@
 //! `quarantine.expiring {include_backups_not_due}` also lists, per op, the backups (registry backups
 //! and definitions) whose class is not due and that nothing holds. An id of the fresh listing that
 //! names such a backup is asked for **last, in a dialog kind of its own**
-//! ([`view::view_delete_backups_now`], user data one backup per dialog): it names each backup with the
+//! ([`view::view_delete_backups_now`], and [`view::view_delete_backups_now_user_data`] for all
+//! user-data backups of the request in one dialog of their own): it names each backup with the
 //! change it would undo and every file, says that Undo can then no longer restore those registry
 //! changes, and has its own confirmation code. Only its approval sets
 //! [`PurgeConsent::allow_early_backup`]; the "Delete now" approval of the files never does. Cancel
 //! keeps every such backup. When the request named files that are not due and none of their "Delete
-//! now" dialogs was approved (the bulk dialog cancelled, or every user-data dialog of a request that
+//! now" dialogs was approved (the bulk dialog cancelled, or the user-data dialog of a request that
 //! had only those), the backup dialog is not asked at all: whoever kept every file is not asked to
 //! give up the registry undo. The request itself still says nothing but ids; a client's checkbox is
 //! a request, never the consent.
@@ -71,11 +74,11 @@
 //! # The consent
 //!
 //! [`PurgeConsent`] is then built from **only** the units whose dialog was approved: the ids are
-//! named, user-data units are confirmed one by one, every backup file of an approved backup unit
-//! is named by its session-relative path, an item approved in a "Delete now" dialog is allowed
-//! early ([`PurgeConsent::allow_early`]) and a backup approved in the dialog that deletes backups
-//! early likewise ([`PurgeConsent::allow_early_backup`]), which is what the executor's `expire`
-//! record then says.
+//! named, every approved user-data unit is confirmed ([`PurgeConsent::confirm_user_data`]), every
+//! backup file of an approved backup unit is named by its session-relative path, an item approved
+//! in a "Delete now" dialog is allowed early ([`PurgeConsent::allow_early`]) and a backup approved
+//! in the dialog that deletes backups early likewise ([`PurgeConsent::allow_early_backup`]), which
+//! is what the executor's `expire` record then says.
 //! `purge_exec::expiry::purge` refuses the whole request if the
 //! consent misses an id, so the dialog is the only gate to a deletion.
 //!
@@ -473,20 +476,17 @@ impl Purger {
             }
         }
 
-        for unit in personal {
-            let Ok(page_view) = view::view_purge_user_data(unit) else {
-                // A name that cannot be shown fails safe: that item stays.
-                continue;
-            };
-            if dialog::ask(ctx, &page_view) == Outcome::Approved {
+        if !personal.is_empty()
+            && !ctx.lost()
+            && let Ok(page_view) = view::view_purge_user_data(&personal)
+            && dialog::ask(ctx, &page_view) == Outcome::Approved
+        {
+            for unit in &personal {
                 named.push(unit.id().clone());
                 confirmed.push(unit.id().clone());
                 if let PurgeUnit::Backup(backup) = unit {
                     files.push((backup.id.clone(), backup.files.clone()));
                 }
-            } else if ctx.lost() {
-                // Every other dialog would be declined without asking; stop.
-                break;
             }
         }
 
@@ -501,14 +501,12 @@ impl Purger {
                 named.push(unit.id().clone());
                 early.push(unit.id().clone());
             }
-            for unit in now_personal {
-                if ctx.lost() {
-                    break;
-                }
-                let Ok(page_view) = view::view_delete_now_user_data(unit) else {
-                    continue;
-                };
-                if dialog::ask(ctx, &page_view) == Outcome::Approved {
+            if !now_personal.is_empty()
+                && !ctx.lost()
+                && let Ok(page_view) = view::view_delete_now_user_data(&now_personal)
+                && dialog::ask(ctx, &page_view) == Outcome::Approved
+            {
+                for unit in &now_personal {
                     named.push(unit.id().clone());
                     confirmed.push(unit.id().clone());
                     early.push(unit.id().clone());
@@ -518,8 +516,8 @@ impl Purger {
 
         // Backups before their retention ends, last and in a dialog kind of their own. Not asked at
         // all when the request named files that are not due and none of their "Delete now" dialogs
-        // was approved (the bulk one cancelled, or, for a request of user data only, every one of
-        // them): a user who kept every file is not then asked to give up the registry undo. A view
+        // was approved (the bulk one cancelled, or, for a request of user data only, its user-data
+        // dialog): a user who kept every file is not then asked to give up the registry undo. A view
         // that cannot be built fails safe: those backups stay.
         let files_declined = !not_due.is_empty() && early.is_empty();
         let backups_approved = !files_declined
@@ -538,15 +536,13 @@ impl Purger {
             for unit in &backups_bulk {
                 approve(unit);
             }
-            for unit in backups_personal {
-                if ctx.lost() {
-                    break;
-                }
-                let Ok(page_view) = view::view_delete_backups_now_user_data(unit) else {
-                    continue;
-                };
-                if dialog::ask(ctx, &page_view) == Outcome::Approved {
-                    approve(&unit);
+            if !backups_personal.is_empty()
+                && !ctx.lost()
+                && let Ok(page_view) = view::view_delete_backups_now_user_data(&backups_personal)
+                && dialog::ask(ctx, &page_view) == Outcome::Approved
+            {
+                for unit in &backups_personal {
+                    approve(unit);
                     confirmed.push(unit.id().clone());
                 }
             }

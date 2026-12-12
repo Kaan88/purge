@@ -480,7 +480,7 @@ pub fn all() -> Vec<Sample> {
         s("purge", view_purge(&expired).expect("the purge sample")),
         s(
             "purge-user-data",
-            view_purge_user_data(PurgeUnit::Item(&private)).expect("the user-data sample"),
+            view_purge_user_data(&[PurgeUnit::Item(&private)]).expect("the user-data sample"),
         ),
         s(
             "delete-now",
@@ -488,12 +488,12 @@ pub fn all() -> Vec<Sample> {
         ),
         s(
             "delete-now-user-data",
-            view_delete_now_user_data(PurgeUnit::Item(&private))
+            view_delete_now_user_data(&[PurgeUnit::Item(&private)])
                 .expect("the delete-now user-data sample"),
         ),
         s(
             "delete-now-long-entry",
-            view_delete_now_user_data(PurgeUnit::Item(&long_entry))
+            view_delete_now_user_data(&[PurgeUnit::Item(&long_entry)])
                 .expect("the maximum-length delete entry sample"),
         ),
         s(

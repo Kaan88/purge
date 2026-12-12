@@ -1563,7 +1563,7 @@ fn purge_view(
     units: &[PurgeUnit<'_>],
     instruction: String,
     button: String,
-    single: bool,
+    box_text: String,
 ) -> Result<ConsentView, ViewError> {
     if units.is_empty() {
         return Err(ViewError::NothingToRun);
@@ -1580,11 +1580,6 @@ fn purge_view(
     }
     transcribed_note(flags, &mut summary);
     let code = purge_code(units);
-    let box_text = if single {
-        format!("I reviewed the item marked {MARK}")
-    } else {
-        format!("I reviewed the items and files marked {MARK}")
-    };
     Ok(ConsentView {
         variant: Variant::Purge,
         code,
@@ -1607,7 +1602,7 @@ fn purge_view(
 
 /// The purge dialog of `quarantine.purge` (design 8.2) for expired items that are not user data. Every
 /// item and every backup file is named, in pages, never cut. User data belongs in
-/// [`view_purge_user_data`], one item per dialog.
+/// [`view_purge_user_data`], in one dialog of its own.
 pub fn view_purge(units: &[PurgeUnit<'_>]) -> Result<ConsentView, ViewError> {
     if let Some(u) = units.iter().find(|u| u.user_data()) {
         return Err(ViewError::UserDataMisplaced(u.id().to_string()));
@@ -1619,21 +1614,36 @@ pub fn view_purge(units: &[PurgeUnit<'_>]) -> Result<ConsentView, ViewError> {
             count(units.len() as u64, "expired item", "expired items")
         ),
         format!("Delete {} for good", items(units.len() as u32)),
-        false,
+        format!("I reviewed the items and files marked {MARK}"),
     )
 }
 
-/// The purge dialog for one user-data item (DECISIONS 2026-11-16): the item and its backup files, in a
-/// dialog of its own.
-pub fn view_purge_user_data(unit: PurgeUnit<'_>) -> Result<ConsentView, ViewError> {
-    if !unit.user_data() {
-        return Err(ViewError::UserDataMisplaced(unit.id().to_string()));
+/// The purge dialog for expired user-data items (DECISIONS 2026-12-12): every user-data item and
+/// backup file of the request, named individually in one dialog of its own, separate from the
+/// non-user-data bulk dialog.
+pub fn view_purge_user_data(units: &[PurgeUnit<'_>]) -> Result<ConsentView, ViewError> {
+    if let Some(u) = units.iter().find(|u| !u.user_data()) {
+        return Err(ViewError::UserDataMisplaced(u.id().to_string()));
     }
+    let n = units.len() as u64;
+    let instruction = if n == 1 {
+        "Delete this user data for good? This cannot be undone.".to_owned()
+    } else {
+        format!(
+            "Delete {} for good? This cannot be undone.",
+            count(n, "user-data item", "user-data items")
+        )
+    };
+    let box_text = if n == 1 {
+        format!("I reviewed the item marked {MARK}")
+    } else {
+        format!("I reviewed the {} marked {MARK}", items(units.len() as u32))
+    };
     purge_view(
-        &[unit],
-        "Delete this user data for good? This cannot be undone.".to_owned(),
-        "Delete 1 item for good".to_owned(),
-        true,
+        units,
+        instruction,
+        format!("Delete {} for good", items(units.len() as u32)),
+        box_text,
     )
 }
 
@@ -1662,7 +1672,7 @@ fn delete_now_view(
     units: &[PurgeUnit<'_>],
     instruction: String,
     button: String,
-    single: bool,
+    box_text: String,
 ) -> Result<ConsentView, ViewError> {
     if units.is_empty() {
         return Err(ViewError::NothingToRun);
@@ -1682,7 +1692,7 @@ fn delete_now_view(
             ),
             size(counts.bytes),
         ),
-        if single || units.len() == 1 {
+        if units.len() == 1 {
             DELETE_NOW_WARNING_ONE
         } else {
             DELETE_NOW_WARNING
@@ -1694,11 +1704,6 @@ fn delete_now_view(
     }
     transcribed_note(flags, &mut summary);
     let code = delete_now_code(units);
-    let box_text = if single {
-        format!("I reviewed the item marked {MARK}")
-    } else {
-        format!("I reviewed the items marked {MARK}")
-    };
     Ok(ConsentView {
         variant: Variant::DeleteNow,
         code,
@@ -1723,7 +1728,7 @@ fn delete_now_view(
 /// ended and that are not user data: every item is named, in pages, never cut, and the dialog says
 /// that this is before the retention date, that it cannot be undone, and that Undo will no longer
 /// restore the items. A backup is refused ([`ViewError::BackupNotDue`]); user data belongs in
-/// [`view_delete_now_user_data`], one item per dialog.
+/// [`view_delete_now_user_data`], in one dialog of its own.
 pub fn view_delete_now(units: &[PurgeUnit<'_>]) -> Result<ConsentView, ViewError> {
     if let Some(u) = units.iter().find(|u| u.user_data()) {
         return Err(ViewError::UserDataMisplaced(u.id().to_string()));
@@ -1737,21 +1742,35 @@ pub fn view_delete_now(units: &[PurgeUnit<'_>]) -> Result<ConsentView, ViewError
             if n == 1 { "its" } else { "their" },
         ),
         format!("Delete {} now, for good", items(units.len() as u32)),
-        false,
+        format!("I reviewed the items marked {MARK}"),
     )
 }
 
-/// The "Delete now" dialog for one user-data item whose retention has not ended, in a dialog of its
-/// own.
-pub fn view_delete_now_user_data(unit: PurgeUnit<'_>) -> Result<ConsentView, ViewError> {
-    if !unit.user_data() {
-        return Err(ViewError::UserDataMisplaced(unit.id().to_string()));
+/// The "Delete now" dialog for user-data items whose retention has not ended (DECISIONS
+/// 2026-12-12): every user-data item of the request, named individually in one dialog of its own.
+pub fn view_delete_now_user_data(units: &[PurgeUnit<'_>]) -> Result<ConsentView, ViewError> {
+    if let Some(u) = units.iter().find(|u| !u.user_data()) {
+        return Err(ViewError::UserDataMisplaced(u.id().to_string()));
     }
+    let n = units.len() as u64;
+    let instruction = if n == 1 {
+        "Delete this user data now, before its retention ends? This cannot be undone.".to_owned()
+    } else {
+        format!(
+            "Delete {} now, before their retention ends? This cannot be undone.",
+            count(n, "user-data item", "user-data items")
+        )
+    };
+    let box_text = if n == 1 {
+        format!("I reviewed the item marked {MARK}")
+    } else {
+        format!("I reviewed the {} marked {MARK}", items(units.len() as u32))
+    };
     delete_now_view(
-        &[unit],
-        "Delete this user data now, before its retention ends? This cannot be undone.".to_owned(),
-        "Delete 1 item now, for good".to_owned(),
-        true,
+        units,
+        instruction,
+        format!("Delete {} now, for good", items(units.len() as u32)),
+        box_text,
     )
 }
 
@@ -1781,7 +1800,7 @@ fn delete_backups_now_view(
     units: &[PurgeUnit<'_>],
     instruction: String,
     button: String,
-    single: bool,
+    box_text: String,
 ) -> Result<ConsentView, ViewError> {
     if units.is_empty() {
         return Err(ViewError::NothingToRun);
@@ -1835,7 +1854,7 @@ fn delete_backups_now_view(
             });
         }
     }
-    let one = single || units.len() == 1;
+    let one = units.len() == 1;
     let mut summary = vec![
         format!(
             "{} ({}), {} in all. Every backup is listed with the change it would undo; nothing \
@@ -1860,11 +1879,6 @@ fn delete_backups_now_view(
     }
     transcribed_note(flags, &mut summary);
     let code = delete_backups_now_code(units);
-    let box_text = if one {
-        format!("I reviewed the backup marked {MARK}")
-    } else {
-        format!("I reviewed the backups marked {MARK}")
-    };
     Ok(ConsentView {
         variant: Variant::DeleteBackupsNow,
         code,
@@ -1890,13 +1904,18 @@ fn delete_backups_now_view(
 /// named with the change it would undo and every file of it, in pages, never cut, and the dialog says
 /// that this is before the retention date, that it cannot be undone, and that Undo can then no
 /// longer undo the registry, service and task changes. A quarantined item is refused
-/// ([`ViewError::NotABackup`]); user data belongs in [`view_delete_backups_now_user_data`], one
-/// backup per dialog.
+/// ([`ViewError::NotABackup`]); user data belongs in [`view_delete_backups_now_user_data`], in one
+/// dialog of its own.
 pub fn view_delete_backups_now(units: &[PurgeUnit<'_>]) -> Result<ConsentView, ViewError> {
     if let Some(u) = units.iter().find(|u| u.user_data()) {
         return Err(ViewError::UserDataMisplaced(u.id().to_string()));
     }
     let n = units.len() as u64;
+    let box_text = if n == 1 {
+        format!("I reviewed the backup marked {MARK}")
+    } else {
+        format!("I reviewed the backups marked {MARK}")
+    };
     delete_backups_now_view(
         units,
         format!(
@@ -1914,22 +1933,46 @@ pub fn view_delete_backups_now(units: &[PurgeUnit<'_>]) -> Result<ConsentView, V
             "Delete {} now, for good",
             count(n, "registry backup", "registry backups")
         ),
-        false,
+        box_text,
     )
 }
 
-/// The dialog that deletes the backup of one user-data op early, in a dialog of its own.
-pub fn view_delete_backups_now_user_data(unit: PurgeUnit<'_>) -> Result<ConsentView, ViewError> {
-    if !unit.user_data() {
-        return Err(ViewError::UserDataMisplaced(unit.id().to_string()));
+/// The dialog that deletes backups of user-data ops early (DECISIONS 2026-12-12): every user-data
+/// backup and backup file of the request, named individually in one dialog of its own.
+pub fn view_delete_backups_now_user_data(
+    units: &[PurgeUnit<'_>],
+) -> Result<ConsentView, ViewError> {
+    if let Some(u) = units.iter().find(|u| !u.user_data()) {
+        return Err(ViewError::UserDataMisplaced(u.id().to_string()));
     }
-    delete_backups_now_view(
-        &[unit],
+    let n = units.len() as u64;
+    let instruction = if n == 1 {
         "Delete this registry backup of user data now, before its retention ends? Undo can then no \
          longer restore this registry change. This cannot be undone."
-            .to_owned(),
-        "Delete 1 registry backup now, for good".to_owned(),
-        true,
+            .to_owned()
+    } else {
+        format!(
+            "Delete {} of user data now, before their retention ends? Undo can then no longer \
+             restore these registry changes. This cannot be undone.",
+            count(n, "registry backup", "registry backups")
+        )
+    };
+    let box_text = if n == 1 {
+        format!("I reviewed the backup marked {MARK}")
+    } else {
+        format!(
+            "I reviewed the {} marked {MARK}",
+            count(n, "backup", "backups")
+        )
+    };
+    delete_backups_now_view(
+        units,
+        instruction,
+        format!(
+            "Delete {} now, for good",
+            count(n, "registry backup", "registry backups")
+        ),
+        box_text,
     )
 }
 
@@ -2060,8 +2103,8 @@ pub fn view_uninstall(facts: &UninstallFacts) -> Result<ConsentView, ViewError> 
     })
 }
 
-/// Splits an expiry listing into the units one bulk dialog may name and the user-data units that each
-/// need a dialog of their own, both in the listing's order.
+/// Splits an expiry listing into the units one bulk dialog may name and the user-data units that go
+/// in their own dialog, both in the listing's order.
 pub fn split_purge<'a>(
     items: &'a [ExpiringItem],
     backups: &'a [ExpiringBackup],

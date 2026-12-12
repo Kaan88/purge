@@ -1255,11 +1255,11 @@ fn a_declined_delete_after_the_move_leaves_everything_in_quarantine() {
     assert_eq!(rig.exec.calls(), 1);
 }
 
-/// User data the run moved gets a "Delete now" dialog of its own; declining it keeps that item and
-/// the answer is `partial`.
+/// User data the run moved gets one "Delete now" dialog of its own naming every user-data item;
+/// declining it keeps all of them and the answer is `partial`.
 #[test]
-fn delete_after_asks_for_user_data_one_item_per_dialog() {
-    let store = MovedStore::after_run(&[(1, false), (2, true)]);
+fn delete_after_asks_for_user_data_in_one_dialog() {
+    let store = MovedStore::after_run(&[(1, false), (2, true), (3, true)]);
     let rig = Rig::start_over(store.clone());
     let c = rig.client();
     let p = planned(&rig, &c, &[broker_id()]);
@@ -1270,30 +1270,37 @@ fn delete_after_asks_for_user_data_one_item_per_dialog() {
     let (seen, pages) = rig.consent.next_dialog(seen, SECS).expect("the bulk");
     let text = text_of(&pages);
     assert!(
-        text.contains("moved-1") && !text.contains("moved-2"),
+        text.contains("moved-1") && !text.contains("moved-2") && !text.contains("moved-3"),
         "{text}"
     );
     rig.consent.answer(Answer::Approved);
-    let (_, pages) = rig.consent.next_dialog(seen, SECS).expect("the user data");
+    let (seen, pages) = rig.consent.next_dialog(seen, SECS).expect("the user data");
     let text = text_of(&pages);
     assert!(
-        text.contains("Delete this user data now, before its retention ends?"),
+        text.contains("Delete 2 user-data items now, before their retention ends?"),
         "{text}"
     );
     assert!(
-        text.contains("moved-2") && !text.contains("moved-1"),
+        text.contains("moved-2") && text.contains("moved-3") && !text.contains("moved-1"),
         "{text}"
     );
     rig.consent.answer(Answer::Declined);
+    assert!(
+        rig.consent
+            .next_dialog(seen, Duration::from_millis(150))
+            .is_none(),
+        "only one user-data dialog for delete_after"
+    );
 
     let reply = answer_of(&c);
     assert_eq!(
         reply["result"]["delete_after"],
-        json!({ "outcome": "partial", "purged": 1, "kept": 1 }),
+        json!({ "outcome": "partial", "purged": 1, "kept": 2 }),
         "{reply}"
     );
     assert_eq!(store.purged_ids(), vec![moved_ids(&[1])]);
     assert!(store.left().contains(&format!("{}/2", session_id())));
+    assert!(store.left().contains(&format!("{}/3", session_id())));
 }
 
 /// Without `delete_after` there is one dialog, it says nothing of a second prompt, the store is never
