@@ -1512,3 +1512,207 @@ fn show_all_lists_every_removed_program() {
     m.show_all_removed(false);
     assert_eq!(m.view().removed.expect("the group").rows.len(), 5);
 }
+
+fn many_removed_changes(n: usize) -> InventoryChanges {
+    let mut c = changes();
+    let template = c.disappeared[0].clone();
+    c.disappeared.clear();
+    for k in 0..n {
+        let mut p = template.clone();
+        p.program_id = pid(&format!("Gone{k}"));
+        p.name = format!("Gone {k}");
+        c.disappeared.push(p);
+    }
+    c
+}
+
+#[test]
+fn removed_rows_toggle_selection_and_disabled_when_empty() {
+    let (mut m, _) = page();
+    m.on_changes(Some(many_removed_changes(4)));
+
+    // Initially nothing is selected: Dismiss selected is disabled and emits nothing.
+    let g = m.view().removed.expect("the group");
+    assert_eq!(g.selected_count, 0);
+    assert_eq!(g.dismissable_count, 4);
+    assert!(!g.all_selected);
+    assert!(!g.can_dismiss_selected);
+    assert_eq!(g.dismiss_selected_label, "Dismiss selected");
+    assert!(g.rows.iter().all(|r| !r.selected));
+    assert!(m.dismiss_selected_removed().is_empty());
+
+    // Plain click toggles rows independently (multi-select toggle).
+    m.toggle_removed(&pid("Gone0"));
+    m.toggle_removed(&pid("Gone2"));
+    let g = m.view().removed.expect("the group");
+    assert_eq!(g.selected_count, 2);
+    assert!(!g.all_selected);
+    assert!(g.can_dismiss_selected);
+    assert_eq!(g.dismiss_selected_label, "Dismiss selected (2)");
+    assert!(g.rows[0].selected);
+    assert!(!g.rows[1].selected);
+    assert!(g.rows[2].selected);
+    assert!(!g.rows[3].selected);
+
+    // Toggling an already-selected row deselects only that row.
+    m.toggle_removed(&pid("Gone0"));
+    let g = m.view().removed.expect("the group");
+    assert_eq!(g.selected_count, 1);
+    assert!(!g.rows[0].selected);
+    assert!(g.rows[2].selected);
+    assert_eq!(g.dismiss_selected_label, "Dismiss selected (1)");
+
+    // Toggling the last selected row disables Dismiss selected again.
+    m.toggle_removed(&pid("Gone2"));
+    let g = m.view().removed.expect("the group");
+    assert_eq!(g.selected_count, 0);
+    assert!(!g.can_dismiss_selected);
+    assert_eq!(g.dismiss_selected_label, "Dismiss selected");
+}
+
+#[test]
+fn removed_select_all_clear_and_batch_dismiss_persists_once_and_leaves_others_untouched() {
+    let (mut m, _) = page();
+    m.on_changes(Some(many_removed_changes(43)));
+
+    // Select all selects every dismissable removed program, even those behind "Show all", and
+    // discloses the hidden count while collapsed.
+    m.select_all_removed();
+    let g = m.view().removed.expect("the group");
+    assert_eq!(g.total, 43);
+    assert_eq!(g.selected_count, 43);
+    assert_eq!(g.hidden_selected_count, 38);
+    assert!(g.all_selected);
+    assert!(g.can_dismiss_selected);
+    assert_eq!(
+        g.dismiss_selected_label,
+        "Dismiss selected (43 \u{b7} 38 hidden)"
+    );
+    assert!(g.rows.iter().all(|r| r.selected));
+
+    // Overview propagates bulk state including the hidden count.
+    let attn = super::overview::attention(true, Some(&g), &[], &[], false).expect("attention view");
+    let bulk = attn.removed_bulk.expect("removed bulk controls");
+    assert_eq!(bulk.selected_count, 43);
+    assert_eq!(bulk.hidden_selected_count, 38);
+    assert_eq!(bulk.dismissable_count, 43);
+    assert!(bulk.all_selected);
+    assert!(bulk.can_dismiss);
+    assert_eq!(bulk.dismiss_label, "Dismiss selected (43 \u{b7} 38 hidden)");
+
+    // Expanding Show all drops the hidden suffix while keeping all 43 selected.
+    m.show_all_removed(true);
+    let g = m.view().removed.expect("the group");
+    assert_eq!(g.hidden_selected_count, 0);
+    assert_eq!(g.dismiss_selected_label, "Dismiss selected (43)");
+    m.show_all_removed(false);
+
+    // Clear resets selection and disables Dismiss selected.
+    m.clear_removed_selection();
+    let g = m.view().removed.expect("the group");
+    assert_eq!(g.selected_count, 0);
+    assert_eq!(g.hidden_selected_count, 0);
+    assert!(!g.all_selected);
+    assert!(!g.can_dismiss_selected);
+    assert_eq!(g.dismiss_selected_label, "Dismiss selected");
+
+    // Pick a subset across visible and hidden rows, then dismiss selected in one batch write.
+    m.toggle_removed(&pid("Gone1"));
+    m.toggle_removed(&pid("Gone3"));
+    m.toggle_removed(&pid("Gone40"));
+    let out = m.dismiss_selected_removed();
+    assert_eq!(
+        out,
+        vec![ProgramsRequest::Forget {
+            program_ids: vec![pid("Gone1"), pid("Gone3"), pid("Gone40")],
+        }],
+        "one batch Forget in group order"
+    );
+
+    // Selection is cleared, dismissed rows are gone, and the other 40 rows remain untouched.
+    assert!(m.removed_selected().is_empty());
+    m.show_all_removed(true);
+    let g = m.view().removed.expect("the group");
+    assert_eq!(g.total, 40);
+    assert_eq!(g.rows.len(), 40);
+    assert_eq!(g.selected_count, 0);
+    assert!(!g.can_dismiss_selected);
+    assert!(!g.rows.iter().any(|r| r.program_id == pid("Gone1")));
+    assert!(!g.rows.iter().any(|r| r.program_id == pid("Gone3")));
+    assert!(!g.rows.iter().any(|r| r.program_id == pid("Gone40")));
+    assert!(g.rows.iter().any(|r| r.program_id == pid("Gone0")));
+    assert!(g.rows.iter().any(|r| r.program_id == pid("Gone42")));
+}
+
+#[test]
+fn removed_dismiss_all_43_in_one_batch_empties_group() {
+    let (mut m, _) = page();
+    m.on_changes(Some(many_removed_changes(43)));
+    m.select_all_removed();
+    let out = m.dismiss_selected_removed();
+    assert_eq!(out.len(), 1, "one batch request");
+    match &out[0] {
+        ProgramsRequest::Forget { program_ids } => {
+            assert_eq!(program_ids.len(), 43);
+            assert_eq!(program_ids[0], pid("Gone0"));
+            assert_eq!(program_ids[42], pid("Gone42"));
+        }
+        other => panic!("expected Forget, got {other:?}"),
+    }
+    assert!(m.view().removed.is_none());
+    assert!(m.removed_selected().is_empty());
+}
+
+#[test]
+fn a_row_whose_check_is_running_cannot_be_selected_or_bulk_dismissed() {
+    let (mut m, _) = page();
+    m.on_changes(Some(many_removed_changes(3)));
+    m.select_all_removed();
+    assert_eq!(m.removed_selected().len(), 3);
+
+    // Starting a check on Gone0 clears its selection and excludes it from dismissable rows.
+    m.check_removed(&pid("Gone0"));
+    let g = m.view().removed.expect("the group");
+    assert!(!g.rows[0].can_dismiss);
+    assert!(!g.rows[0].selected);
+    assert_eq!(g.dismissable_count, 2);
+    assert_eq!(g.selected_count, 2);
+    assert!(g.all_selected);
+
+    // Toggling the checking row does nothing.
+    m.toggle_removed(&pid("Gone0"));
+    assert!(!m.removed_selected().contains(&pid("Gone0")));
+
+    // Dismiss selected forgets only the two non-checking rows and keeps Gone0 running.
+    let out = m.dismiss_selected_removed();
+    assert_eq!(
+        out,
+        vec![ProgramsRequest::Forget {
+            program_ids: vec![pid("Gone1"), pid("Gone2")],
+        }]
+    );
+    let g = m.view().removed.expect("the group");
+    assert_eq!(g.total, 1);
+    assert_eq!(g.rows[0].program_id, pid("Gone0"));
+    assert_eq!(g.selected_count, 0);
+    assert!(!g.can_dismiss_selected);
+}
+
+#[test]
+fn checking_a_removed_row_past_five_keeps_its_program_name() {
+    let (mut m, _) = page();
+    m.on_changes(Some(many_removed_changes(7)));
+    m.show_all_removed(true);
+    m.check_removed(&pid("Gone6"));
+    m.on_check_launch(Ok(crate::pipeline::LaunchResult::started()));
+    m.on_check_stored(Ok(vec![pid("Gone6")]));
+    let out = m.on_check_scan(Ok(scan()));
+    assert!(
+        out.iter().any(|r| matches!(
+            r,
+            ProgramsRequest::OpenLeftovers(o)
+                if o.program_id == pid("Gone6") && o.program_name == "Gone 6"
+        )),
+        "scan outcome keeps the name of a row past five: {out:?}"
+    );
+}
