@@ -344,6 +344,10 @@ pub enum ScanFrom {
         fp: PathBuf,
         /// The scan mode.
         mode: ScanMode,
+        /// `scan --no-uninstaller` (`rig-exec` only): call [`crate::pipeline::scan_without_uninstaller`]
+        /// instead of [`crate::pipeline::scan`].
+        #[cfg(feature = "rig-exec")]
+        no_uninstaller: bool,
     },
     /// A portable app's directory (`--path`), always scanned in `forced` mode.
     Path(String),
@@ -705,10 +709,40 @@ fn uninstall(args: &[String]) -> Result<UninstallArgs, String> {
 }
 
 fn scan(args: &[String]) -> Result<ScanArgs, String> {
-    let p = options("scan", args, &["out", "fp", "mode", "path", "app"], &[])?;
+    let flags: &[&str] = if cfg!(feature = "rig-exec") {
+        &["no-uninstaller"]
+    } else {
+        &[]
+    };
+    let p = options("scan", args, &["out", "fp", "mode", "path", "app"], flags)?;
     no_positional("scan", &p)?;
+    #[cfg(feature = "rig-exec")]
+    let no_uninstaller = p.flag("no-uninstaller");
     let from = match (p.path("fp"), p.value("path")) {
         (Some(fp), None) => {
+            #[cfg(feature = "rig-exec")]
+            let mode = if no_uninstaller {
+                match p.value("mode") {
+                    None | Some("forced") => ScanMode::Forced,
+                    Some(other) => {
+                        return Err(format!(
+                            "scan: --no-uninstaller implies --mode forced, not '{other}'"
+                        ));
+                    }
+                }
+            } else {
+                match p.value("mode").unwrap_or("post") {
+                    "post" => ScanMode::Post,
+                    "external" => ScanMode::External,
+                    "forced" => ScanMode::Forced,
+                    other => {
+                        return Err(format!(
+                            "scan: unknown mode '{other}' (post, external or forced)"
+                        ));
+                    }
+                }
+            };
+            #[cfg(not(feature = "rig-exec"))]
             let mode = match p.value("mode").unwrap_or("post") {
                 "post" => ScanMode::Post,
                 "external" => ScanMode::External,
@@ -719,9 +753,18 @@ fn scan(args: &[String]) -> Result<ScanArgs, String> {
                     ));
                 }
             };
-            ScanFrom::Fingerprint { fp, mode }
+            ScanFrom::Fingerprint {
+                fp,
+                mode,
+                #[cfg(feature = "rig-exec")]
+                no_uninstaller,
+            }
         }
         (None, Some(path)) => {
+            #[cfg(feature = "rig-exec")]
+            if no_uninstaller {
+                return Err("scan: --no-uninstaller is for --fp only".into());
+            }
             if p.value("mode").is_some() {
                 return Err("scan: --path always scans in forced mode; drop --mode".into());
             }
@@ -1277,7 +1320,9 @@ mod tests {
             Ok(Invocation::Scan(ScanArgs {
                 from: ScanFrom::Fingerprint {
                     fp: "fp.json".into(),
-                    mode: ScanMode::Post
+                    mode: ScanMode::Post,
+                    #[cfg(feature = "rig-exec")]
+                    no_uninstaller: false,
                 },
                 app: Some("firefox".into()),
                 out: "plan.json".into()
@@ -1318,6 +1363,40 @@ mod tests {
         assert!(err("scan --fp f").contains("-o <plan.json>"));
         assert!(err("scan --path d --mode post -o p").contains("forced"));
         assert!(err("scan --fp f -o p extra").contains("unexpected argument"));
+        #[cfg(feature = "rig-exec")]
+        {
+            assert_eq!(
+                p("scan --fp fp.json --no-uninstaller --app npp -o plan.json"),
+                Ok(Invocation::Scan(ScanArgs {
+                    from: ScanFrom::Fingerprint {
+                        fp: "fp.json".into(),
+                        mode: ScanMode::Forced,
+                        no_uninstaller: true,
+                    },
+                    app: Some("npp".into()),
+                    out: "plan.json".into()
+                }))
+            );
+            assert_eq!(
+                p("scan --fp fp.json --mode forced --no-uninstaller -o plan.json"),
+                Ok(Invocation::Scan(ScanArgs {
+                    from: ScanFrom::Fingerprint {
+                        fp: "fp.json".into(),
+                        mode: ScanMode::Forced,
+                        no_uninstaller: true,
+                    },
+                    app: None,
+                    out: "plan.json".into()
+                }))
+            );
+            assert!(err("scan --fp f --mode post --no-uninstaller -o p").contains("forced"));
+            assert!(err("scan --fp f --mode external --no-uninstaller -o p").contains("forced"));
+            assert!(err("scan --path d --no-uninstaller -o p").contains("--fp only"));
+        }
+        #[cfg(not(feature = "rig-exec"))]
+        {
+            assert!(err("scan --fp f --no-uninstaller -o p").contains("unknown option"));
+        }
     }
 
     #[test]

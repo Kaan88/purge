@@ -683,7 +683,12 @@ fn scan(a: &ScanArgs, env: &mut Env<'_>, started: Instant) -> Exit {
     let sources = env.sources;
     let settings = env.settings.clone();
     let result = match &a.from {
-        ScanFrom::Fingerprint { fp, mode } => {
+        ScanFrom::Fingerprint {
+            fp,
+            mode,
+            #[cfg(feature = "rig-exec")]
+            no_uninstaller,
+        } => {
             let fp: Fingerprint = match output::read_json(fp) {
                 Ok(fp) => fp,
                 Err(e) => {
@@ -693,14 +698,35 @@ fn scan(a: &ScanArgs, env: &mut Env<'_>, started: Instant) -> Exit {
             };
             let stderr = &mut *env.stderr;
             let mut progress = |line: &str| progress_line(stderr, started, line);
-            pipeline::scan(
+            #[cfg(feature = "rig-exec")]
+            let scanned = if *no_uninstaller {
+                pipeline::scan_without_uninstaller(
+                    sources,
+                    &fp,
+                    a.app.as_deref(),
+                    &settings,
+                    &mut progress,
+                )
+            } else {
+                pipeline::scan(
+                    sources,
+                    &fp,
+                    *mode,
+                    a.app.as_deref(),
+                    &settings,
+                    &mut progress,
+                )
+            };
+            #[cfg(not(feature = "rig-exec"))]
+            let scanned = pipeline::scan(
                 sources,
                 &fp,
                 *mode,
                 a.app.as_deref(),
                 &settings,
                 &mut progress,
-            )
+            );
+            scanned
         }
         ScanFrom::Path(dir) => {
             let stderr = &mut *env.stderr;
@@ -1190,5 +1216,115 @@ mod tests {
         let (exit, _, err) = run_line(&format!("plan show {}", missing.display()));
         assert_eq!(exit, Exit::Usage);
         assert!(err.contains("cannot read the plan"), "{err}");
+    }
+
+    #[cfg(feature = "rig-exec")]
+    #[test]
+    fn scan_no_uninstaller_runs_scan_without_uninstaller() {
+        const SID: &str = "S-1-5-21-1-2-3-1001";
+        let dir =
+            std::env::temp_dir().join(format!("purge-cli-no-uninstaller-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let arp = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\ForceTool";
+        let install_dir = r"C:\Program Files\ForceTool";
+        let fixture = Fixture::builder()
+            .os("Professional", 26340, 9882)
+            .user_sid(SID)
+            .env("SYSTEMDRIVE", "C:")
+            .env("WINDIR", r"C:\Windows")
+            .env("PROGRAMFILES", r"C:\Program Files")
+            .env("PROGRAMDATA", r"C:\ProgramData")
+            .profile(SID, r"C:\Users\tester")
+            .sz(
+                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList",
+                "ProfilesDirectory",
+                r"C:\Users",
+            )
+            .volume(r"C:\", Some(0x1234_5678), true, "NTFS")
+            .dir(install_dir)
+            .file(&format!(r"{install_dir}\forcetool.exe"), 400_000)
+            .sz(arp, "DisplayName", "ForceTool")
+            .sz(arp, "Publisher", "Force Makers")
+            .sz(arp, "InstallLocation", install_dir)
+            .sz(arp, "DisplayIcon", &format!(r"{install_dir}\forcetool.exe"))
+            .sz(
+                arp,
+                "UninstallString",
+                &format!(r"{install_dir}\uninst.exe"),
+            )
+            .key(&format!(r"HKU\{SID}\Software"))
+            .build();
+        let fp_path = dir.join("fp.json");
+        let plan_forced = dir.join("plan-forced.json");
+        let plan_no_uninst = dir.join("plan-no-uninst.json");
+        let invoke = |args: Vec<String>| -> (Exit, String) {
+            let mut host = NoHost;
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let exit = run(
+                &args,
+                &mut Env {
+                    sources: Sources::of(&fixture),
+                    host: &mut host,
+                    settings: Settings::default(),
+                    run_options: RunOptions::default(),
+                    stdout: &mut out,
+                    stderr: &mut err,
+                },
+            );
+            (exit, String::from_utf8(err).unwrap())
+        };
+        let (exit, err) = invoke(vec![
+            "harvest".into(),
+            "ForceTool".into(),
+            "-o".into(),
+            fp_path.display().to_string(),
+        ]);
+        assert_eq!(exit, Exit::Ok, "{err}");
+
+        let (exit, err) = invoke(vec![
+            "scan".into(),
+            "--fp".into(),
+            fp_path.display().to_string(),
+            "--mode".into(),
+            "forced".into(),
+            "-o".into(),
+            plan_forced.display().to_string(),
+        ]);
+        assert_eq!(exit, Exit::Ok, "{err}");
+        let (exit, err) = invoke(vec![
+            "scan".into(),
+            "--fp".into(),
+            fp_path.display().to_string(),
+            "--no-uninstaller".into(),
+            "-o".into(),
+            plan_no_uninst.display().to_string(),
+        ]);
+        assert_eq!(exit, Exit::Ok, "{err}");
+
+        let p_forced: Plan = output::read_json(&plan_forced).unwrap();
+        let p_no_uninst: Plan = output::read_json(&plan_no_uninst).unwrap();
+        assert_eq!(p_forced.mode, purge_model::ScanMode::Forced);
+        assert_eq!(p_no_uninst.mode, purge_model::ScanMode::Forced);
+        assert!(
+            p_no_uninst
+                .items
+                .iter()
+                .all(|i| i.band != purge_model::Band::Safe && !i.preselected),
+            "forced-mode rules still apply: {:?}",
+            p_no_uninst.items
+        );
+        let s_forced: ScanDoc = output::read_json(&output::sidecar_path(&plan_forced)).unwrap();
+        let s_no_uninst: ScanDoc =
+            output::read_json(&output::sidecar_path(&plan_no_uninst)).unwrap();
+        let has_not_gone = |s: &ScanDoc| {
+            s.items
+                .iter()
+                .find(|c| c.scanner == "FS-INSTALLDIR")
+                .map(|c| c.blockers.contains(&purge_model::Blocker::NotGone))
+        };
+        assert_eq!(has_not_gone(&s_forced), Some(true));
+        assert_eq!(has_not_gone(&s_no_uninst), Some(false));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
