@@ -210,5 +210,83 @@ try {
     )
 }
 
+# ------------------------------------------------------------------------ 7. loopback provider startup helper (scored-01 fix)
+& {
+    . (Join-Path $Guest 'ui-m4.ps1')
+    $ErrorActionPreference = 'Stop'
+    $haveStart = [bool](Get-Command Start-M4LoopbackProvider -CommandType Function -ErrorAction SilentlyContinue)
+    Check 'ui-m4.ps1: Start-M4LoopbackProvider helper is defined' $haveStart
+    $uiM4Text = [IO.File]::ReadAllText((Join-Path $Guest 'ui-m4.ps1'))
+    Check 'ui-m4.ps1: assist-suggest-setup uses Start-M4LoopbackProvider with 60s timeout instead of 20x500ms loop' (
+        $uiM4Text.Contains("Start-M4LoopbackProvider -ProviderScript 'C:\cr\guest\ui-run-provider.ps1' -OutDir `$out -AnswerFile `$answerPath -TimeoutSec 60") -and
+        -not $uiM4Text.Contains('for ($i = 0; $i -lt 20 -and -not (Test-Path -LiteralPath $ready)')
+    )
+    if ($haveStart) {
+        $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ('m4-prov-test-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+        $startedPids = New-Object 'System.Collections.Generic.List[int]'
+        try {
+            # (a) Slow starter (1.5 s delay before writing provider-ready, then stays alive) succeeds.
+            $slowStub = Join-Path $tmpDir 'slow-provider.ps1'
+            $slowOut = Join-Path $tmpDir 'out-slow'
+            $ansFile = Join-Path $tmpDir 'answer.json'
+            [IO.File]::WriteAllText($ansFile, '{"opinions":[],"places":[],"warnings":[],"answer":null}', (New-Object Text.UTF8Encoding($false)))
+            @(
+                'param([string]$Out, [string]$AnswerFile = "")'
+                'if (-not (Test-Path -LiteralPath $AnswerFile -PathType Leaf)) { throw "missing answer file" }'
+                'Start-Sleep -Milliseconds 1500'
+                '[IO.File]::WriteAllText((Join-Path $Out "provider-ready"), "$PID")'
+                'Start-Sleep -Seconds 30'
+            ) | Set-Content -LiteralPath $slowStub -Encoding ASCII
+            $res = Start-M4LoopbackProvider -ProviderScript $slowStub -OutDir $slowOut -AnswerFile $ansFile -TimeoutSec 15 -PollMs 150
+            [void]$startedPids.Add([int]$res.pid)
+            Check 'Start-M4LoopbackProvider waits for slow-starting provider and returns matching pid' (
+                [int]$res.pid -gt 0 -and "$($res.ready_pid)" -ceq "$($res.pid)" -and [int]$res.elapsed_ms -ge 1200
+            ) "pid=$($res.pid) ready_pid=$($res.ready_pid) elapsed_ms=$($res.elapsed_ms)"
+
+            # (b) Timeout stops the hung child and reports diagnostic details.
+            $hangStub = Join-Path $tmpDir 'hang-provider.ps1'
+            $hangOut = Join-Path $tmpDir 'out-hang'
+            @(
+                'param([string]$Out, [string]$AnswerFile = "")'
+                'Start-Sleep -Seconds 30'
+            ) | Set-Content -LiteralPath $hangStub -Encoding ASCII
+            $hangErr = ''
+            try {
+                $null = Start-M4LoopbackProvider -ProviderScript $hangStub -OutDir $hangOut -TimeoutSec 1 -PollMs 150
+            } catch {
+                $hangErr = $_.Exception.Message
+            }
+            $hangPid = if ($hangErr -match 'pid=(\d+)') { [int]$Matches[1] } else { 0 }
+            $hangAlive = if ($hangPid -gt 0) { [bool](Get-Process -Id $hangPid -ErrorAction SilentlyContinue) } else { $true }
+            Check 'Start-M4LoopbackProvider times out cleanly, kills hung process, and includes diagnostics' (
+                $hangErr -match 'within 1s' -and $hangErr -match 'exited=False' -and $hangErr -match 'exit=running' -and $hangPid -gt 0 -and -not $hangAlive
+            ) "err='$hangErr' alive=$hangAlive"
+
+            # (c) Crashing provider fails fast (<10 s) with exit code and error text.
+            $failStub = Join-Path $tmpDir 'fail-provider.ps1'
+            $failOut = Join-Path $tmpDir 'out-fail'
+            @(
+                'param([string]$Out, [string]$AnswerFile = "")'
+                'throw "synthetic bind error 11438"'
+            ) | Set-Content -LiteralPath $failStub -Encoding ASCII
+            $tFail = Get-Date
+            $failErr = ''
+            try {
+                $null = Start-M4LoopbackProvider -ProviderScript $failStub -OutDir $failOut -TimeoutSec 15 -PollMs 150
+            } catch {
+                $failErr = $_.Exception.Message
+            }
+            $failSec = ((Get-Date) - $tFail).TotalSeconds
+            Check 'Start-M4LoopbackProvider fails fast on provider crash with exit=1 and error text' (
+                $failSec -lt 10 -and $failErr -match 'exited=True' -and $failErr -match 'exit=1' -and $failErr -match 'synthetic bind error 11438'
+            ) "sec=$([math]::Round($failSec, 2)) err='$failErr'"
+        } finally {
+            foreach ($p in $startedPids) { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 Write-Host "$($script:passes) passed, $($script:fails) failed"
 if ($script:fails -ne 0) { exit 1 }
