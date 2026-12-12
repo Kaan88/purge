@@ -14,8 +14,8 @@
 //! | Code | [`Exit`] | When |
 //! |---|---|---|
 //! | 0 | `Ok` | success |
-//! | 1 | `NotImplemented` | `kb lint --baselines`: the conflict check against baselines (after 1.0) |
-//! | 2 | `Usage` | a usage error or a broken precondition (unknown program id, unreadable input file, a knowledge pack that fails `kb lint`, `--mode post` without an uninstall window, no quiet uninstall command; an unknown session, a store that is not installed, a malformed fault or clock variable) |
+//! | 1 | `NotImplemented` | reserved for verbs of later milestones |
+//! | 2 | `Usage` | a usage error or a broken precondition (unknown program id, unreadable input file, a knowledge pack that fails `kb lint` or conflicts with a baseline/footprint, `--mode post` without an uninstall window, no quiet uninstall command; an unknown session, a store that is not installed, a malformed fault or clock variable) |
 //! | 3 | `Runtime` | a runtime error (an output file cannot be written) |
 //! | 4 | `UninstallFailed` | the uninstaller failed, was cancelled or timed out (`run.json` is still written) |
 //! | 5 | `NeedsConsent` | an executor verb (`exec`, `undo`, `journal`, `quarantine`, `plan from-targets`) in a build without `rig-exec`: it needs the consent dialog of a later version |
@@ -44,6 +44,7 @@ pub mod args;
 pub mod baseline;
 #[cfg(feature = "rig-exec")]
 pub mod exec;
+pub mod kb;
 pub mod output;
 pub mod show;
 
@@ -60,8 +61,8 @@ use purge_source::metered::{Meter, MeterSnapshot};
 
 use crate::pipeline::{self, PipelineError, Scanned, Settings, Sources};
 use args::{
-    ExecVerb, HarvestArgs, InventoryArgs, Invocation, KbLintArgs, PlanShowArgs, ScanArgs, ScanFrom,
-    USAGE, UninstallArgs, WalkFloorArgs,
+    ExecVerb, HarvestArgs, InventoryArgs, Invocation, PlanShowArgs, ScanArgs, ScanFrom, USAGE,
+    UninstallArgs, WalkFloorArgs,
 };
 
 /// The process exit code of a CLI run.
@@ -384,21 +385,12 @@ fn run_inner(
             let _ = write!(env.stdout, "{USAGE}");
             Exit::Ok
         }
-        Invocation::NotImplemented(cmd, _) => {
-            let _ = writeln!(
-                env.stderr,
-                "purge-engine {}: not implemented yet (milestone {})",
-                cmd.name(),
-                cmd.milestone()
-            );
-            Exit::NotImplemented
-        }
         Invocation::Inventory(a) => inventory(&a, env, started),
         Invocation::Harvest(a) => with_local_build(env, |env| harvest(&a, env, started)),
         Invocation::Uninstall(a) => with_local_build(env, |env| uninstall(&a, env, started)),
         Invocation::Scan(a) => with_local_build(env, |env| scan(&a, env, started)),
         Invocation::PlanShow(a) => plan_show(&a, env),
-        Invocation::KbLint(a) => kb_lint(&a, env),
+        Invocation::KbLint(a) => kb::lint_verb(&a, env),
         Invocation::BaselineBuild(a) => baseline::build_verb(
             &a,
             env,
@@ -772,58 +764,6 @@ fn plan_show(a: &PlanShowArgs, env: &mut Env<'_>) -> Exit {
     env.emit(None, &text, "plan table")
 }
 
-/// The largest pack file `kb lint` reads; a pack is a few kilobytes.
-const MAX_PACK_BYTES: u64 = 1 << 20;
-
-/// `kb lint`: each file is parsed and linted (`purge_kb::lint_json`) against the deny list of a sample
-/// system (`GuardEnv::sample`), so the verdict is the same on every machine and in CI; the guard checks
-/// the real system's facts again at scan time. One line per file on stdout (`ok <file>: <id> v<n>`),
-/// one line per problem on stderr. A pack that fails is a broken precondition, exit code 2 like an
-/// unreadable file: the exit-code table is mirrored in vm/RIG.md §11.7, which M4 does not edit. The file is read here, never by `purge-kb`, and nothing it holds
-/// becomes part of a pack set a scan uses (I6).
-fn kb_lint(a: &KbLintArgs, env: &mut Env<'_>) -> Exit {
-    let deny = purge_guard::deny::DenyList::compile(&purge_guard::canon::GuardEnv::sample());
-    let mut failed = false;
-    for path in &a.packs {
-        let text = match read_pack(path) {
-            Ok(text) => text,
-            Err(e) => {
-                env.error(&format!("cannot read {}: {e}", path.display()));
-                return Exit::Usage;
-            }
-        };
-        match purge_kb::lint_json(&text, &deny) {
-            Ok(pack) => {
-                let _ = writeln!(
-                    env.stdout,
-                    "ok {}: {} v{}",
-                    path.display(),
-                    pack.id,
-                    pack.version
-                );
-            }
-            Err(errors) => {
-                failed = true;
-                for e in errors {
-                    let _ = writeln!(env.stderr, "{}: {e}", path.display());
-                }
-            }
-        }
-    }
-    if failed { Exit::Usage } else { Exit::Ok }
-}
-
-fn read_pack(path: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-    if !meta.is_file() {
-        return Err("not a file".into());
-    }
-    if meta.len() > MAX_PACK_BYTES {
-        return Err(format!("larger than {MAX_PACK_BYTES} bytes"));
-    }
-    std::fs::read_to_string(path).map_err(|e| e.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1052,13 +992,129 @@ mod tests {
         assert!(!h.elevated);
     }
 
+    /// `kb lint --baselines` and `--fp` pass clean packs, exit 2 on baseline or footprint
+    /// conflicts, and reject missing or empty baseline directories.
     #[test]
-    fn later_milestones_report_not_implemented() {
-        let line = "kb lint a.json --baselines vm/baselines";
-        let (exit, out, err) = run_line(line);
-        assert_eq!(exit, Exit::NotImplemented, "{line}");
-        assert!(out.is_empty(), "{line}");
-        assert!(err.contains("not implemented yet"), "{line}: {err}");
+    fn kb_lint_baselines_and_footprints_report_conflicts() {
+        let dir =
+            std::env::temp_dir().join(format!("purge-kb-lint-conflicts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let baselines = dir.join("baselines");
+        let empty_dir = dir.join("empty");
+        std::fs::create_dir_all(&baselines).unwrap();
+        std::fs::create_dir_all(&empty_dir).unwrap();
+
+        std::fs::write(
+            baselines.join("Fixture-1.0.tsv"),
+            concat!(
+                "#purge-baseline 1\t2026-12-12T00:00:00Z\tTEST\tFixture\t1.0\n",
+                "D\tC:\\\\Program Files\\\\Windows Inbox Tool\n",
+                "K\tHKLM\\\\SOFTWARE\\\\InboxVendor\\\\InboxApp\n",
+            ),
+        )
+        .unwrap();
+        // Non-baseline files in the directory (like README.md and view.json) are skipped.
+        std::fs::write(baselines.join("README.md"), "notes").unwrap();
+        std::fs::write(baselines.join("view.json"), "{}").unwrap();
+
+        let fp_path = dir.join("other-fp.json");
+        std::fs::write(
+            &fp_path,
+            r#"{
+              "schema": "purge.fp/0",
+              "app": {"program_id": "HKLM|64|OtherTool", "display_name": "Other Tool 1.0"},
+              "identity": {"names": ["Other Tool 1.0"], "vendors": ["Other Corp"], "tokens": [], "mega_vendor": false},
+              "roots": [{"path": "C:\\Program Files\\OtherCorp\\OtherTool", "kind": "InstallRoot", "source": "ArpInstallLocation", "trust": "AdminOnly", "volume_serial": null, "parent_existed": true}],
+              "exes": [], "outside_root_files": [],
+              "anchors": {"progids": ["OtherTool.File"], "clsids": [], "appids": [], "typelibs": [], "aumids": [], "package_families": [], "package_full_names": [], "run_entries": []},
+              "tokens": [], "inno": [], "ref_snapshot": [], "subtrees": [], "ext_journal": [], "co_removed": [],
+              "os": {"edition": "Fixture", "build": 1, "ubr": 0},
+              "user_sid": "S-1-5-21-1-2-3-1001",
+              "window": {"install_time": null, "t_start": null, "t_end": null},
+              "verify_gone": null, "warnings": []
+            }"#,
+        )
+        .unwrap();
+
+        let clean = dir.join("clean.json");
+        let hits_baseline = dir.join("hits-baseline.json");
+        let hits_fp = dir.join("hits-fp.json");
+        std::fs::write(
+            &clean,
+            r#"{"id":"clean-tool","version":1,"title":"Clean","match":[{"program":"Clean","arp_name":"Clean Tool*"}],"leftovers":[{"at":"%APPDATA%\\CleanTool"}],"max_weight":4}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &hits_baseline,
+            r#"{"id":"bad-bl","version":1,"title":"BadBL","match":[{"program":"BadBL","arp_name":"BadBL*"}],"leftovers":[{"at":"%PROGRAMFILES%\\Windows Inbox Tool"}],"max_weight":4}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &hits_fp,
+            r#"{"id":"bad-fp","version":1,"title":"BadFP","match":[{"program":"BadFP","arp_name":"BadFP*"}],"leftovers":[{"at":"%PROGRAMFILES%\\OtherCorp\\OtherTool\\plugins"}],"max_weight":4}"#,
+        )
+        .unwrap();
+
+        let bl = baselines.display().to_string();
+        let fp = fp_path.display().to_string();
+        let c = clean.display().to_string();
+        let hb = hits_baseline.display().to_string();
+        let hf = hits_fp.display().to_string();
+
+        // Clean pack passes both baselines and footprints.
+        let (exit, out, err) = run_args(vec![
+            "kb".into(),
+            "lint".into(),
+            c.clone(),
+            "--baselines".into(),
+            bl.clone(),
+            "--fp".into(),
+            fp.clone(),
+        ]);
+        assert_eq!(exit, Exit::Ok, "{err}");
+        assert_eq!(out, format!("ok {c}: clean-tool v1\n"));
+        assert!(err.is_empty(), "{err}");
+
+        // Conflicting packs fail with exit code 2 while the clean pack still reports ok.
+        let (exit, out, err) = run_args(vec![
+            "kb".into(),
+            "lint".into(),
+            c.clone(),
+            hb.clone(),
+            hf.clone(),
+            "--baselines".into(),
+            bl.clone(),
+            "--fp".into(),
+            fp.clone(),
+        ]);
+        assert_eq!(exit, Exit::Usage, "{err}");
+        assert_eq!(out, format!("ok {c}: clean-tool v1\n"));
+        assert!(err.contains("conflicts with baseline Fixture-1.0"), "{err}");
+        assert!(err.contains("conflicts with footprint"), "{err}");
+        assert!(err.contains("Other Tool 1.0"), "{err}");
+
+        // Empty or missing baseline directory is a usage error.
+        let (exit, _, err) = run_args(vec![
+            "kb".into(),
+            "lint".into(),
+            c.clone(),
+            "--baselines".into(),
+            empty_dir.display().to_string(),
+        ]);
+        assert_eq!(exit, Exit::Usage, "{err}");
+        assert!(err.contains("no baseline"), "{err}");
+
+        let (exit, _, err) = run_args(vec![
+            "kb".into(),
+            "lint".into(),
+            c,
+            "--baselines".into(),
+            dir.join("missing").display().to_string(),
+        ]);
+        assert_eq!(exit, Exit::Usage, "{err}");
+        assert!(err.contains("cannot read --baselines"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `kb lint` passes a good pack, names each problem of a bad one with its file, and refuses a

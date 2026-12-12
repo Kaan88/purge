@@ -276,6 +276,51 @@ pub enum PathKind {
     File,
 }
 
+/// Metadata parsed from a baseline file's header and record stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineHeader {
+    /// The Windows `EditionID` the baseline was taken on (e.g. `Professional`).
+    pub edition: String,
+    /// The build number (e.g. `26100`).
+    pub build: u32,
+    /// The update build revision (e.g. `1742`).
+    pub ubr: u32,
+    /// When the baseline was written, as the header's ISO-8601 text.
+    pub captured_at: String,
+    /// The machine it was taken on.
+    pub computer: String,
+    /// The snapshot it was built from (the `#source` line); empty when the file has none.
+    pub source: String,
+    /// The number of records of each type in the file.
+    pub counts: RecordCounts,
+}
+
+impl BaselineHeader {
+    /// The baseline's canonical name (`<EditionID>-<build>.<ubr>`).
+    pub fn name(&self) -> String {
+        format!("{}-{}.{}", self.edition, self.build, self.ubr)
+    }
+}
+
+/// One parsed and normalised record handed to [`Baseline::visit_file`], [`Baseline::visit_bytes`]
+/// and [`Baseline::visit_reader`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaselineRecord<'a> {
+    /// A normalised registry key (`K`).
+    Key(&'a str),
+    /// A normalised registry value (`V`): normalised key and case-folded value name (`""` for default).
+    Value {
+        /// Normalised key path.
+        key: &'a str,
+        /// Case-folded value name (`""` for the default value).
+        name: &'a str,
+    },
+    /// A normalised directory path (`D`).
+    Dir(&'a str),
+    /// A normalised file path (`F`).
+    File(&'a str),
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ValueRec {
     id: u64,
@@ -386,6 +431,75 @@ impl Baseline {
         }
         out.finish_sets();
         Ok(out)
+    }
+
+    /// Streams every normalised record of a baseline file (gzipped or plain text) to `visit`
+    /// without building the hashed membership sets. Useful for pattern checks such as
+    /// `purge-engine kb lint --baselines`.
+    pub fn visit_file<F>(path: &Path, visit: F) -> Result<BaselineHeader, BaselineError>
+    where
+        F: FnMut(BaselineRecord<'_>),
+    {
+        let file = fs::File::open(path)?;
+        let mut reader = BufReader::with_capacity(1 << 18, file);
+        let is_gzip = reader.fill_buf()?.starts_with(&[0x1f, 0x8b]);
+        if is_gzip {
+            let gz = flate2::bufread::MultiGzDecoder::new(reader);
+            Self::visit_reader(BufReader::with_capacity(1 << 18, gz), visit)
+        } else {
+            Self::visit_reader(reader, visit)
+        }
+    }
+
+    /// Streams every normalised record of a baseline in memory (gzipped or plain text) to `visit`.
+    pub fn visit_bytes<F>(bytes: &[u8], visit: F) -> Result<BaselineHeader, BaselineError>
+    where
+        F: FnMut(BaselineRecord<'_>),
+    {
+        if bytes.starts_with(&[0x1f, 0x8b]) {
+            let gz = flate2::bufread::MultiGzDecoder::new(bytes);
+            Self::visit_reader(BufReader::with_capacity(1 << 18, gz), visit)
+        } else {
+            Self::visit_reader(bytes, visit)
+        }
+    }
+
+    /// Streams every normalised record from plain (already decompressed) baseline text to `visit`.
+    pub fn visit_reader<R, F>(mut reader: R, mut visit: F) -> Result<BaselineHeader, BaselineError>
+    where
+        R: BufRead,
+        F: FnMut(BaselineRecord<'_>),
+    {
+        let mut line: Vec<u8> = Vec::with_capacity(512);
+        let mut line_no: u64 = 1;
+        if !read_line(&mut reader, &mut line)? {
+            return Err(BaselineError::BadHeader(String::new()));
+        }
+        let parsed = parse_header(&line)?;
+        let mut header = BaselineHeader {
+            edition: parsed.edition,
+            build: parsed.build,
+            ubr: parsed.ubr,
+            captured_at: parsed.captured_at,
+            computer: parsed.computer,
+            source: parsed.source,
+            counts: RecordCounts::default(),
+        };
+        let mut records = RecordParser::new();
+        while read_line(&mut reader, &mut line)? {
+            line_no += 1;
+            if line.is_empty() {
+                continue;
+            }
+            if line[0] == b'#' {
+                if let Some(rest) = line.strip_prefix(SOURCE_TAG.as_bytes()) {
+                    header.source = String::from_utf8_lossy(rest).trim().to_owned();
+                }
+                continue;
+            }
+            records.visit(&line, line_no, &mut header.counts, &mut visit)?;
+        }
+        Ok(header)
     }
 
     /// A baseline with no records yet, for a reader of another header (the local baseline,
@@ -812,6 +926,63 @@ impl RecordParser {
                     out.files.push(h);
                     out.counts.files += 1;
                 }
+            }
+            _ => return Err(bad("unknown record type")),
+        }
+        Ok(())
+    }
+
+    /// Parses and normalises one record line, updates `counts`, and hands the record to `visit`.
+    fn visit<F>(
+        &mut self,
+        line: &[u8],
+        line_no: u64,
+        counts: &mut RecordCounts,
+        visit: &mut F,
+    ) -> Result<(), BaselineError>
+    where
+        F: FnMut(BaselineRecord<'_>),
+    {
+        let bad = |reason: &'static str| BaselineError::BadRecord {
+            line: line_no,
+            reason,
+        };
+        let (folded, norm) = (&mut self.folded, &mut self.norm);
+        if line.len() < 2 || line[1] != b'\t' {
+            return Err(bad("no field after the record type"));
+        }
+        let mut fields = line[2..].split(|b| *b == b'\t');
+        let first = fields.next().unwrap_or_default();
+        let text = fold_field(first, folded).map_err(bad)?;
+        match line[0] {
+            b'K' => {
+                normalise_key(text, norm);
+                counts.keys += 1;
+                visit(BaselineRecord::Key(norm));
+            }
+            b'V' => {
+                normalise_key(text, norm);
+                let (Some(name), Some(ty), Some(data)) =
+                    (fields.next(), fields.next(), fields.next())
+                else {
+                    return Err(bad("a value record needs key, name, type and hash"));
+                };
+                let name = fold_field(name, folded).map_err(bad)?;
+                let _ = parse_dec(ty).ok_or_else(|| bad("the value type is not a number"))?;
+                let _ =
+                    parse_hex(data).ok_or_else(|| bad("the value hash is not 16 hex digits"))?;
+                counts.values += 1;
+                visit(BaselineRecord::Value { key: norm, name });
+            }
+            b'D' => {
+                normalise_path(text, norm);
+                counts.dirs += 1;
+                visit(BaselineRecord::Dir(norm));
+            }
+            b'F' => {
+                normalise_path(text, norm);
+                counts.files += 1;
+                visit(BaselineRecord::File(norm));
             }
             _ => return Err(bad("unknown record type")),
         }
@@ -1832,5 +2003,46 @@ mod tests {
         if !cfg!(debug_assertions) {
             assert!(best.as_millis() < 1000, "load took {best:?}");
         }
+    }
+
+    #[test]
+    fn visit_streams_every_normalised_record_from_plain_and_gzip() {
+        let mut keys = Vec::new();
+        let mut values = Vec::new();
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        let header = Baseline::visit_bytes(SYNTHETIC.as_bytes(), |rec| match rec {
+            BaselineRecord::Key(k) => keys.push(k.to_owned()),
+            BaselineRecord::Value { key, name } => values.push((key.to_owned(), name.to_owned())),
+            BaselineRecord::Dir(d) => dirs.push(d.to_owned()),
+            BaselineRecord::File(f) => files.push(f.to_owned()),
+        })
+        .expect("synthetic visits");
+        assert_eq!(header.name(), "Synthetic-12345.678");
+        assert_eq!(header.counts, synthetic().counts());
+        assert_eq!(keys.len() as u64, header.counts.keys);
+        assert_eq!(values.len() as u64, header.counts.values);
+        assert_eq!(dirs.len() as u64, header.counts.dirs);
+        assert_eq!(files.len() as u64, header.counts.files);
+        assert!(keys.iter().any(|k| k == r"hklm\software\classes\.txt"));
+        assert!(values.iter().any(|(k, n)| {
+            k == r"hku\<sid>\software\microsoft\windows\currentversion\run" && n == "onedrivesetup"
+        }));
+        assert!(
+            dirs.iter()
+                .any(|d| d == r"c:\users\<user>\appdata\local\microsoft")
+        );
+        assert!(files.iter().any(|f| f == r"c:\users\<user>\ntuser.dat"));
+
+        let dir = fixture_dir("visit");
+        let gz_path = dir.join(Baseline::file_name("Synthetic", 12345, 678));
+        let mut gz_count = 0usize;
+        let gz_header = Baseline::visit_file(&gz_path, |_| gz_count += 1).expect("gzip visit");
+        assert_eq!(gz_header, header);
+        assert_eq!(
+            gz_count,
+            keys.len() + values.len() + dirs.len() + files.len()
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

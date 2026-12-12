@@ -18,6 +18,7 @@
 
 use std::fmt;
 
+use purge_guard::prefix;
 use purge_model::{PlaceKind, PlaceToken};
 
 /// The longest template accepted, in characters.
@@ -147,6 +148,47 @@ impl Segment {
         glob_match(&parts, &name.to_lowercase())
     }
 
+    /// Whether this segment can match `name` (case-insensitive) for any valid placeholder values
+    /// and any wildcard expansion (one or more characters per `*`). Literal segments match
+    /// themselves case-insensitively. Matches under both [`purge_guard::prefix::fold`] and
+    /// [`str::to_lowercase`] so conflict checks are at least as broad as runtime
+    /// [`Segment::matches`].
+    pub fn matches_any(&self, name: &str) -> bool {
+        if name.is_ascii() {
+            self.matches_any_folded(&name.to_ascii_lowercase(), None)
+        } else {
+            self.matches_any_folded(&prefix::fold(name), None)
+        }
+    }
+
+    /// Like [`Segment::matches_any`] when `folded_name` is already folded with
+    /// [`purge_guard::prefix::fold`]. When `sid_placeholder` is `Some(token)` (such as the
+    /// baseline's `<sid>`), `{sid}` also matches that placeholder token. Matches under both
+    /// `prefix::fold` and `to_lowercase()` (the runtime folding of [`Segment::matches`]).
+    pub fn matches_any_folded(&self, folded_name: &str, sid_placeholder: Option<&str>) -> bool {
+        if let Some(lit) = self.literal() {
+            if lit.is_ascii() && folded_name.is_ascii() {
+                return lit.eq_ignore_ascii_case(folded_name);
+            }
+            return prefix::fold(lit) == folded_name
+                || lit.to_lowercase() == folded_name.to_lowercase();
+        }
+        if loose_parts(&self.parts, folded_name, sid_placeholder, FoldMode::Prefix) {
+            return true;
+        }
+        // On pure ASCII, `prefix::fold` and `to_lowercase()` are identical.
+        if folded_name.is_ascii()
+            && self
+                .parts
+                .iter()
+                .all(|p| !matches!(p, Part::Lit(lit) if !lit.is_ascii()))
+        {
+            return false;
+        }
+        let lowered = folded_name.to_lowercase();
+        loose_parts(&self.parts, &lowered, sid_placeholder, FoldMode::Lowercase)
+    }
+
     /// The parts with every placeholder replaced: literals (lowercased) and `None` for the star.
     fn resolved(&self, values: &Values) -> Result<Vec<Option<String>>, ExpandError> {
         self.parts
@@ -199,6 +241,59 @@ fn glob_match(parts: &[Option<String>], name: &str) -> bool {
             .chain(std::iter::once(name.len()))
             .filter(|&i| i > 0)
             .any(|i| glob_match(rest, &name[i..])),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FoldMode {
+    Prefix,
+    Lowercase,
+}
+
+/// Loose segment match over folded text: `*` takes one or more characters, a placeholder any text
+/// of its shape (and `sid_placeholder` for `{sid}` when given).
+fn loose_parts(parts: &[Part], name: &str, sid_placeholder: Option<&str>, mode: FoldMode) -> bool {
+    match parts.split_first() {
+        None => name.is_empty(),
+        Some((Part::Lit(lit), rest)) => {
+            if lit.is_ascii() {
+                name.get(..lit.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(lit))
+                    && loose_parts(rest, &name[lit.len()..], sid_placeholder, mode)
+            } else {
+                let folded_lit = match mode {
+                    FoldMode::Prefix => prefix::fold(lit),
+                    FoldMode::Lowercase => lit.to_lowercase(),
+                };
+                name.strip_prefix(folded_lit.as_str())
+                    .is_some_and(|tail| loose_parts(rest, tail, sid_placeholder, mode))
+            }
+        }
+        Some((Part::Star, [])) => !name.is_empty(),
+        Some((Part::Ph(p), [])) => placeholder_accepts_folded(*p, name, sid_placeholder),
+        Some((part, rest)) => name.char_indices().map(|(i, c)| i + c.len_utf8()).any(|i| {
+            let taken = &name[..i];
+            let fits = match part {
+                Part::Star => true,
+                Part::Ph(p) => placeholder_accepts_folded(*p, taken, sid_placeholder),
+                Part::Lit(_) => false,
+            };
+            fits && loose_parts(rest, &name[i..], sid_placeholder, mode)
+        }),
+    }
+}
+
+/// [`Placeholder::accepts`] over folded (lower-case) text.
+fn placeholder_accepts_folded(p: Placeholder, folded: &str, sid_placeholder: Option<&str>) -> bool {
+    match p {
+        Placeholder::Sid => {
+            sid_placeholder.is_some_and(|sp| folded == sp)
+                || p.accepts(folded)
+                || folded
+                    .strip_prefix("s-1-")
+                    .is_some_and(|tail| p.accepts(&format!("S-1-{tail}")))
+        }
+        Placeholder::Guid | Placeholder::Ver | Placeholder::InstallHash => p.accepts(folded),
     }
 }
 
@@ -627,5 +722,30 @@ mod tests {
         assert!(seg("a*b").matches("aXXb", &none));
         assert!(!seg("a*b").matches("ab", &none));
         assert!(seg("Été*").matches("étéx", &none));
+    }
+
+    #[test]
+    fn matches_any_handles_literals_wildcards_and_placeholders() {
+        let seg = |s: &str| parse_segment(s).unwrap();
+        assert!(seg("Notepad++").matches_any("notepad++"));
+        assert!(!seg("Notepad++").matches_any("notepad"));
+        assert!(seg("Code*").matches_any("code - insiders"));
+        assert!(!seg("Code*").matches_any("code"));
+        assert!(seg("{install_hash}").matches_any("308046b0af4a39cb"));
+        assert!(!seg("{install_hash}").matches_any("not-a-hash"));
+        assert!(seg("{guid}").matches_any("{042d2b7d-308b-4032-a569-466a8e0de728}"));
+        assert!(!seg("{guid}").matches_any("Protect"));
+        assert!(seg("{sid}").matches_any("s-1-5-21-1-2-3-1001"));
+        assert!(seg("{sid}").matches_any_folded("<sid>", Some("<sid>")));
+        assert!(!seg("{sid}").matches_any_folded("<sid>", None));
+        assert!(seg("Python{ver}").matches_any("python3.12.7"));
+        assert!(!seg("Python{ver}").matches_any("python3x"));
+        // U+212A (Kelvin sign) folds to 'k' under runtime `Segment::matches` (`to_lowercase()`),
+        // while `prefix::fold` leaves it unfolded. `matches_any` / `matches_any_folded` match both.
+        assert!(seg(".\u{212A}ub*").matches_any(".kube"));
+        assert!(seg("\u{212A}ey*").matches_any_folded("keys", None));
+        assert!(seg("\u{212A}eys").matches_any_folded("keys", None));
+        assert!(seg("\u{212A}eys").matches_any_folded("\u{212A}eys", None));
+        assert!(seg("key*").matches_any_folded("\u{212A}eys", None));
     }
 }

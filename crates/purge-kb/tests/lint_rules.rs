@@ -289,6 +289,14 @@ fn leftovers_never_name_a_blocked_dotfile() {
             .any(|e| matches!(e, LintError::BlockedDotfile { name: ".ssh", .. })),
         "{errs:?}"
     );
+    // U+212A (Kelvin sign) folds to 'k' under runtime `Segment::matches` (`to_lowercase()`), so
+    // the lint must still reject `.\u{212A}ub*` as reaching `.kube`.
+    let errs = errors(&with_leftover("%APPDATA%\\Sample App\\.\u{212A}ub*"));
+    assert!(
+        errs.iter()
+            .any(|e| matches!(e, LintError::BlockedDotfile { name: ".kube", .. })),
+        "{errs:?}"
+    );
 }
 
 // Rule 5: unknown fields, at every level.

@@ -10,10 +10,12 @@ A pack is compiled into the engine, never read from disk at run time (invariants
 here **and** a line to `crates/purge-kb/src/shipped.rs`, in file-name order. `cargo test -p purge-kb` fails
 when the folder and that table disagree, and when any pack fails the lint. Run the lint by hand with
 
-    purge-engine kb lint kb/packs/<file>.json
+    purge-engine kb lint kb/packs/<file>.json --baselines kb/baselines
 
-(exit code 0 when every file passes, 2 when one fails or cannot be read, one line per problem on stderr). `--baselines`, the
-conflict check against the baselines, is not available yet in this version (deferred until after 1.0).
+(exit code 0 when every file passes, 2 when one fails, conflicts with a baseline or footprint, or cannot be
+read, one line per problem on stderr). Pass `--fp <fp.json>` (repeatable) to also check that no pack rule
+matches another app's harvested footprint. `cargo xtask kb-lint` (also part of `cargo xtask ci`) runs the
+baseline conflict check over every file in `kb/packs`.
 
 ## Format
 
