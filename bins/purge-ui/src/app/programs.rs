@@ -720,50 +720,22 @@ impl PurgeApp {
             }
             "RemovedSelectAll" => {
                 self.model.programs.select_all_removed();
-                if self.focus.is_focused(cid)
-                    && self
-                        .model
-                        .programs
-                        .view
-                        .removed
-                        .as_ref()
-                        .is_some_and(|g| g.can_dismiss_selected)
-                {
-                    self.focus.focus(crate::ui::id("RemovedDismissSelected"));
-                }
             }
             "RemovedClear" => {
                 self.model.programs.clear_removed_selection();
                 if self.focus.is_focused(cid) {
-                    self.focus.focus(crate::ui::id("RemovedSelectAll"));
+                    self.focus_after_removed_bulk();
                 }
             }
             "RemovedDismissSelected" => {
                 self.model.programs.dismiss_selected_removed();
                 if self.focus.is_focused(cid) {
-                    if self.model.programs.view.removed.is_some() {
-                        self.focus.focus(crate::ui::id("RemovedSelectAll"));
-                    } else {
-                        self.focus.focus(super::LIST);
-                    }
+                    self.focus_after_removed_bulk();
                 }
             }
-            "RemovedRow" => {
-                if let Some(Key::Program(p)) = self.key_of(cid)
-                    && let Some(row) = self.model.programs.removed_row_of(&p)
-                {
-                    let mods = self.fake_mods.unwrap_or(cx.mods());
-                    self.model.programs.click_removed(row, mods);
-                }
-            }
-            "RemovedTick" => {
-                if let Some(Key::Program(p)) = self.key_of(cid)
-                    && let Some(row) = self.model.programs.removed_row_of(&p)
-                {
-                    self.model
-                        .programs
-                        .click_removed(row, mdshared_ui::keys::Mods::default());
-                }
+            "RemovedRow" | "RemovedTick" => {
+                let mods = self.fake_mods.unwrap_or(cx.mods());
+                self.toggle_removed_ctl(cid, mods);
             }
             "RetentionReview" => self.open_history_top(),
             "RetentionDismiss" => {
@@ -1049,9 +1021,71 @@ impl PurgeApp {
         true
     }
 
-    /// Keyboard navigation and selection for "Removed outside Purge" rows, matching the Programs
-    /// and Leftovers lists: arrows / Home / End / PageUp / PageDown move focus (with Shift
-    /// extending the selection via `Selection::click`), Space/Enter toggle, Ctrl+A selects all.
+    /// Moves focus to an enabled control after Clear or Dismiss selected: Select all if enabled,
+    /// else the first remaining enabled removed row, else the Programs list.
+    fn focus_after_removed_bulk(&mut self) {
+        if let Some(g) = &self.model.programs.view.removed {
+            if g.dismissable_count > 0 {
+                self.focus.focus(crate::ui::id("RemovedSelectAll"));
+                return;
+            }
+            if let Some(first) = g.rows.iter().find(|r| r.can_dismiss)
+                && let Some(k) = self.view.removed_key_of(&first.program_id)
+            {
+                self.focus.focus(Id("RemovedRow", k));
+                return;
+            }
+        }
+        self.focus.focus(super::LIST);
+    }
+
+    /// Toggles (or Shift-ranges) the removed row owned by `cid` using explicit `mods`.
+    pub(super) fn toggle_removed_ctl(&mut self, cid: Id, mods: mdshared_ui::keys::Mods) {
+        if let Some(Key::Program(p)) = self.key_of(cid)
+            && let Some(row) = self.model.programs.removed_row_of(&p)
+        {
+            self.model.programs.click_removed(row, mods);
+        }
+    }
+
+    /// Syncs `removed_sel` cursor and anchor to the removed row that just received focus.
+    pub(super) fn sync_removed_focus(&mut self, cid: Id) {
+        if cid.0 == "RemovedRow"
+            && let Some(Key::Program(p)) = self.key_of(cid)
+            && let Some(row) = self.model.programs.removed_row_of(&p)
+        {
+            self.model.programs.focus_removed_row(row);
+        }
+    }
+
+    /// True when the "Removed outside Purge" group is currently shown on the Programs page.
+    pub(super) fn removed_group_shown(&self) -> bool {
+        self.model.page == Page::Programs
+            && !self.view.footprint
+            && self.model.programs.page.plain_list()
+            && self.model.programs.view.removed.is_some()
+    }
+
+    /// True when `id` belongs to the "Removed outside Purge" group's focus scope.
+    pub(super) fn is_removed_group_ctl(id: Id) -> bool {
+        matches!(
+            id.0,
+            "RemovedRow"
+                | "RemovedTick"
+                | "RemovedSelectAll"
+                | "RemovedClear"
+                | "RemovedDismissSelected"
+                | "RemovedCheck"
+                | "RemovedDismiss"
+                | "AttnShowAll"
+        )
+    }
+
+    /// Keyboard navigation and selection for "Removed outside Purge" rows: arrows / Home / End /
+    /// PageUp / PageDown navigate via `Rows::nav` and `Selection::nav` (Shift replaces the range
+    /// from the anchor, matching `list_key`), Space and Enter toggle the focused row (unlike the
+    /// Programs list where Enter starts uninstall, and with no type-ahead), and Ctrl+A selects
+    /// the shown removed rows.
     pub(crate) fn removed_row_key(
         &mut self,
         cx: &mut Cx<'_, ()>,
@@ -1059,65 +1093,59 @@ impl PurgeApp {
         name: &KeyName,
         mods: mdshared_ui::keys::Mods,
     ) {
+        use mdshared_ui::rows::{Nav, Rows};
         if mods.ctrl && !mods.alt && matches!(name, KeyName::Char('a' | 'A')) {
-            self.model.programs.select_all_removed();
+            self.model.programs.select_shown_removed();
             cx.request_redraw_all();
             return;
         }
         let plain = !mods.ctrl && !mods.alt && !mods.shift;
         if plain && matches!(name, KeyName::Space | KeyName::Enter | KeyName::Char(' ')) {
-            self.activate(cx, from);
+            self.toggle_removed_ctl(from, mdshared_ui::keys::Mods::default());
+            cx.request_redraw_all();
             return;
         }
         if mods.ctrl || mods.alt {
             return;
         }
-        let same: Vec<Id> = self
-            .ctls
-            .iter()
-            .filter(|c| c.id.0 == "RemovedRow" && matches!(c.role, crate::ui::Role::Item(_)))
-            .map(|c| c.id)
-            .collect();
-        let Some(at) = same.iter().position(|c| *c == from) else {
-            return;
-        };
-        let page = ((self.view.list.area.h / screens::ATTN_H).floor() as usize).max(1);
-        let last = same.len() - 1;
-        let to = match name {
-            KeyName::Up => at.saturating_sub(1),
-            KeyName::Down => (at + 1).min(last),
-            KeyName::Home => 0,
-            KeyName::End => last,
-            KeyName::PageUp => at.saturating_sub(page),
-            KeyName::PageDown => (at + page).min(last),
+        let nav = match name {
+            KeyName::Up => Nav::Up,
+            KeyName::Down => Nav::Down,
+            KeyName::Home => Nav::Home,
+            KeyName::End => Nav::End,
+            KeyName::PageUp => Nav::PageUp,
+            KeyName::PageDown => Nav::PageDown,
             _ => return,
         };
-        let target = same[to];
-        self.focus.focus(target);
-        self.focus.key_used();
-        self.reveal_control(target);
-        if let Some(Key::Program(p)) = self.key_of(target)
-            && let Some(row) = self.model.programs.removed_row_of(&p)
+        let Some(Key::Program(prev)) = self.key_of(from) else {
+            return;
+        };
+        let Some(from_row) = self.model.programs.removed_row_of(&prev) else {
+            return;
+        };
+        let rows = Rows {
+            row_h: screens::ATTN_H,
+            view: self.view.list.area.h,
+            count: self.model.programs.removed_shown_len(),
+            scroll: 0.0,
+        };
+        let Some(to) = self
+            .model
+            .programs
+            .nav_removed(&rows, from_row, nav, mods.shift)
+        else {
+            return;
+        };
+        if let Some(target_id) = self
+            .model
+            .programs
+            .removed_id_at(to)
+            .and_then(|p| self.view.removed_key_of(p))
+            .map(|k| Id("RemovedRow", k))
         {
-            if mods.shift {
-                // Anchor on the previous row if none is set yet, then extend to `row`.
-                if self.model.programs.removed_sel().anchor().is_none()
-                    && let Some(Key::Program(prev)) = self.key_of(from)
-                    && let Some(prev_row) = self.model.programs.removed_row_of(&prev)
-                {
-                    self.model.programs.removed_sel_mut().set_cursor(prev_row);
-                }
-                self.model.programs.click_removed(
-                    row,
-                    mdshared_ui::keys::Mods {
-                        ctrl: true,
-                        shift: true,
-                        ..mdshared_ui::keys::Mods::default()
-                    },
-                );
-            } else {
-                self.model.programs.removed_sel_mut().set_cursor(row);
-            }
+            self.focus.focus(target_id);
+            self.focus.key_used();
+            self.reveal_control(target_id);
         }
         cx.request_redraw_all();
     }

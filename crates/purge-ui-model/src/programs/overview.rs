@@ -272,11 +272,13 @@ pub struct AttentionRow {
 pub struct RemovedBulkView {
     /// How many removed rows are selected.
     pub selected_count: usize,
+    /// How many selected removed rows are currently hidden behind "Show all".
+    pub hidden_selected_count: usize,
     /// How many removed rows can currently be selected and dismissed.
     pub dismissable_count: usize,
     /// Whether every dismissable removed row is selected.
     pub all_selected: bool,
-    /// "Dismiss selected" or "Dismiss selected (N)".
+    /// "Dismiss selected", "Dismiss selected (N)", or "Dismiss selected (N · M hidden)".
     pub dismiss_label: String,
     /// Whether "Dismiss selected" can be pressed (`selected_count > 0`).
     pub can_dismiss: bool,
@@ -378,6 +380,7 @@ pub fn attention(
     }
     let removed_bulk = removed.filter(|g| g.total > 0).map(|g| RemovedBulkView {
         selected_count: g.selected_count,
+        hidden_selected_count: g.hidden_selected_count,
         dismissable_count: g.dismissable_count,
         all_selected: g.all_selected,
         dismiss_label: g.dismiss_selected_label.clone(),
@@ -423,9 +426,10 @@ mod tests {
                 .collect(),
             total: n,
             selected_count: 0,
+            hidden_selected_count: 0,
             dismissable_count: n,
             all_selected: false,
-            dismiss_selected_label: crate::programs::strings::removed::dismiss_selected(0),
+            dismiss_selected_label: crate::programs::strings::removed::dismiss_selected(0, 0),
             can_dismiss_selected: false,
         }
     }

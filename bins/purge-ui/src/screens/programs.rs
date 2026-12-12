@@ -227,21 +227,6 @@ fn page_tips(ui: &mut Ui, m: &Model, v: &mut View, fit: Fit, mut tips: Vec<super
                 on_focus: true,
             }),
     );
-    if let Some(c) = ui
-        .ctls
-        .iter()
-        .rev()
-        .find(|c| c.id == id("RemovedDismissSelected") && c.disabled)
-        && c.rect.w > 0.0
-        && c.rect.h > 0.0
-    {
-        tips.push(super::Tip {
-            id: c.id,
-            at: c.rect,
-            text: purge_ui_model::programs::strings::removed::DISMISS_SELECTED_HINT.to_string(),
-            on_focus: false,
-        });
-    }
     super::choose_tip(ui, v, &tips);
 }
 
@@ -746,7 +731,7 @@ fn program_list(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, fit: Fit) {
     let lead_first = ui.ctls.len();
     let mut y = view.y - off;
     if let Some(a) = &attn {
-        y = attention_group(ui, a, x, y, w);
+        y = attention_group(ui, v, a, x, y, w);
     }
     super::reveal_ringed(ui, lead_first, view, off, &mut v.list.scroll, content);
     ui.scroll_targets(
@@ -939,7 +924,7 @@ fn attention_header_layout(ui: &mut Ui, a: &AttentionView, w: f32) -> (f32, bool
 }
 
 /// The "Needs attention" group; returns the y under it.
-fn attention_group(ui: &mut Ui, a: &AttentionView, x: f32, y: f32, w: f32) -> f32 {
+fn attention_group(ui: &mut Ui, v: &mut View, a: &AttentionView, x: f32, y: f32, w: f32) -> f32 {
     use purge_ui_model::programs::strings::removed as rs;
     let pal = ui.pal;
     let warn = if ui.hc { pal.text } else { pal.warn };
@@ -972,7 +957,7 @@ fn attention_group(ui: &mut Ui, a: &AttentionView, x: f32, y: f32, w: f32) -> f3
             rs::SELECT_ALL,
             Style::Subtle,
             None,
-            bulk.dismissable_count > 0 && !bulk.all_selected,
+            bulk.dismissable_count > 0,
         );
         ui.button(
             id("RemovedClear"),
@@ -995,18 +980,19 @@ fn attention_group(ui: &mut Ui, a: &AttentionView, x: f32, y: f32, w: f32) -> f3
         }
     }
     let mut y = y + head_h;
-    let mut removed_k = 0u32;
     let mut kept_k = 0u32;
     for row in &a.rows {
         let r = Rect::new(x, y, w, ATTN_H - 2.0);
-        let (row_id, tick_id, check_id, dismiss_id, key) = match &row.key {
+        let (row_id, tick_id, name_id, line_id, check_id, dismiss_id, key) = match &row.key {
             AttentionKey::Removed(p) => {
-                removed_k += 1;
+                let k = v.removed_key(p);
                 (
-                    Some(Id("RemovedRow", removed_k)),
-                    Some(Id("RemovedTick", removed_k)),
-                    Id("RemovedCheck", removed_k - 1),
-                    Id("RemovedDismiss", removed_k - 1),
+                    Some(Id("RemovedRow", k)),
+                    Some(Id("RemovedTick", k)),
+                    Id("RemovedName", k),
+                    Id("RemovedLine", k),
+                    Id("RemovedCheck", k),
+                    Id("RemovedDismiss", k),
                     Key::Program(p.clone()),
                 )
             }
@@ -1016,6 +1002,8 @@ fn attention_group(ui: &mut Ui, a: &AttentionView, x: f32, y: f32, w: f32) -> f3
                 (
                     None,
                     None,
+                    Id("RetentionName", k),
+                    Id("RetentionLine", k),
                     Id("RetentionReview", k),
                     Id("RetentionDismiss", k),
                     Key::Bar(name.clone()),
@@ -1023,17 +1011,14 @@ fn attention_group(ui: &mut Ui, a: &AttentionView, x: f32, y: f32, w: f32) -> f3
             }
         };
         if let Some(rid) = row_id {
-            ui.reg(
-                rid,
-                r,
-                Role::Item(row.selected),
-                &format!("{}, {}", row.name, row.line),
-                true,
-            );
-            ui.key(rid, key.clone());
-            if !row.can_dismiss {
+            let label = format!("{}, {}", row.name, row.line);
+            if row.can_dismiss {
+                ui.reg(rid, r, Role::Item(row.selected), &label, true);
+            } else {
+                ui.reg_disabled(rid, r, Role::Item(false), &label);
                 ui.describe(overview::text::DISMISS_WAITS);
             }
+            ui.key(rid, key.clone());
         }
         if row.selected {
             if ui.hc {
@@ -1048,7 +1033,9 @@ fn attention_group(ui: &mut Ui, a: &AttentionView, x: f32, y: f32, w: f32) -> f3
             } else {
                 ui.p.rbox(r, 5.0, attn_fill(ui));
             }
-            if row_id.is_some_and(|rid| ui.hot(rid)) || tick_id.is_some_and(|tid| ui.hot(tid)) {
+            if row.can_dismiss
+                && (row_id.is_some_and(|rid| ui.hot(rid)) || tick_id.is_some_and(|tid| ui.hot(tid)))
+            {
                 ui.p.rbox_a(r, 5.0, pal.text, 0.05);
             }
         }
@@ -1056,18 +1043,34 @@ fn attention_group(ui: &mut Ui, a: &AttentionView, x: f32, y: f32, w: f32) -> f3
             ui.ring(rid, r.inset(1.0), 5.0);
         }
         if let Some(tid) = tick_id {
-            ui.tick(
-                tid,
-                x + (38.0 - TICK) / 2.0,
-                r.cy(),
-                Some(row.selected),
-                row.can_dismiss,
-                &rs::select_row(&row.name),
-            );
-            ui.key(tid, key.clone());
-            if !row.can_dismiss {
+            // One Tab stop per row (`RemovedRow`): the checkbox is clickable and exposed to UIA
+            // under its row without adding a second Tab stop (matching the Programs list).
+            let tick_hit = Rect::new(x, r.y, 38.0, r.h);
+            let tick_label = rs::select_row(&row.name);
+            if row.can_dismiss {
+                ui.reg(
+                    tid,
+                    tick_hit,
+                    Role::Check(Some(row.selected)),
+                    &tick_label,
+                    false,
+                );
+            } else {
+                ui.reg_disabled(tid, tick_hit, Role::Check(Some(false)), &tick_label);
                 ui.describe(overview::text::DISMISS_WAITS);
             }
+            ui.key(tid, key.clone());
+            let tr = Rect::new(x + (38.0 - TICK) / 2.0, r.cy() - TICK / 2.0, TICK, TICK);
+            mdshared_ui::check::draw_tick(
+                ui.p,
+                &pal,
+                tr,
+                Tick {
+                    on: row.selected,
+                    enabled: row.can_dismiss,
+                    focused: false,
+                },
+            );
         }
         // The gone tile: hover fill, muted letter.
         let t = Rect::new(x + 38.0 + 4.0, r.cy() - 14.0, 28.0, 28.0);
@@ -1093,18 +1096,28 @@ fn attention_group(ui: &mut Ui, a: &AttentionView, x: f32, y: f32, w: f32) -> f3
             Face::Ui
         };
         let name = ui.p.elide(name_face, 13.5, &row.name, nw);
-        let nid = match &row.key {
-            AttentionKey::Removed(_) => Id("RemovedName", removed_k - 1),
-            AttentionKey::Retention(_) => Id("RetentionName", kept_k - 1),
-        };
-        ui.text(nid, name_face, 13.5, nx, r.cy() - 8.0, &name, pal.text, nw);
+        ui.text(
+            name_id,
+            name_face,
+            13.5,
+            nx,
+            r.cy() - 8.0,
+            &name,
+            pal.text,
+            nw,
+        );
         ui.say_whole(&row.name);
         let line = ui.p.elide(Face::Ui, 11.5, &row.line, nw);
-        let lid = match &row.key {
-            AttentionKey::Removed(_) => Id("RemovedLine", removed_k - 1),
-            AttentionKey::Retention(_) => Id("RetentionLine", kept_k - 1),
-        };
-        ui.text(lid, Face::Ui, 11.5, nx, r.cy() + 9.0, &line, pal.muted, nw);
+        ui.text(
+            line_id,
+            Face::Ui,
+            11.5,
+            nx,
+            r.cy() + 9.0,
+            &line,
+            pal.muted,
+            nw,
+        );
         ui.say_whole(&row.line);
         if let Some(b) = &row.button {
             let g = match &row.key {

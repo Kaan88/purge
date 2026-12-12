@@ -16679,12 +16679,14 @@ fn removed_review_idle_steps() -> Vec<Step> {
             name: "removed-bulk-seed",
             act: |app, _| {
                 let entries = sample_program_entries();
-                let disappeared: Vec<purge_rpc::methods::ProgramRef> = (0..7)
-                    .map(|k| purge_rpc::methods::ProgramRef {
+                let (notion, _) = fresh_removed_targets(&entries);
+                let mut disappeared = vec![notion];
+                for k in 1..7 {
+                    disappeared.push(purge_rpc::methods::ProgramRef {
                         program_id: format!("HKLM|64|BulkGone{k}").parse().expect("id"),
                         name: format!("Bulk App {k}"),
-                    })
-                    .collect();
+                    });
+                }
                 seed_removed_programs(app, entries, disappeared);
                 app.go(Page::Programs);
                 app.view.list.jump_top();
@@ -16708,16 +16710,120 @@ fn removed_review_idle_steps() -> Vec<Step> {
                     label_of(app, "AttnShowAll") == "Show all 8",
                     format!("Show all label is {:?}", label_of(app, "AttnShowAll")),
                 )?;
-                Ok("7 removed rows seeded with disabled bulk dismiss".into())
+                // One Tab stop per row: RemovedTick is clickable/UIA but not separately focusable.
+                let ticks: Vec<_> = app
+                    .ctls
+                    .iter()
+                    .filter(|c| c.id.0 == "RemovedTick")
+                    .collect();
+                want(
+                    ticks.len() == 5,
+                    format!("expected 5 ticks, got {}", ticks.len()),
+                )?;
+                want(
+                    ticks.iter().all(|c| !c.focusable),
+                    "RemovedTick must not add a second Tab stop",
+                )?;
+                // UIA: multiselectable RemovedList ListBox nesting tick and text under each row.
+                let mut tree = mdshared_ui::a11y::Tree::new(mdshared_ui::a11y::id("PurgeWindow"));
+                app.build_tree(&mut tree, "Purge", 1.0);
+                let list_node = tree
+                    .get_mut(mdshared_ui::a11y::id("RemovedList"))
+                    .ok_or("RemovedList ListBox missing from a11y tree")?;
+                want(
+                    list_node.is_multiselectable(),
+                    "RemovedList ListBox must be multiselectable",
+                )?;
+                let first_row = app
+                    .ctls
+                    .iter()
+                    .find(|c| c.id.0 == "RemovedRow")
+                    .ok_or("no RemovedRow")?;
+                let row_node = tree
+                    .get_mut(mdshared_ui::a11y::id(&first_row.id.author()))
+                    .ok_or("RemovedRow missing from a11y tree")?;
+                let row_children = row_node.children().to_vec();
+                let tick_nid = mdshared_ui::a11y::id(&Id("RemovedTick", first_row.id.1).author());
+                let name_nid = mdshared_ui::a11y::id(&Id("RemovedName", first_row.id.1).author());
+                let line_nid = mdshared_ui::a11y::id(&Id("RemovedLine", first_row.id.1).author());
+                want(
+                    row_children.contains(&tick_nid)
+                        && row_children.contains(&name_nid)
+                        && row_children.contains(&line_nid),
+                    format!("RemovedRow children missing tick/name/line: {row_children:?}"),
+                )?;
+                // Disabled Dismiss selected keeps its UIA description without a dead hover tooltip.
+                let dismiss_node = tree
+                    .get_mut(mdshared_ui::a11y::id("RemovedDismissSelected"))
+                    .ok_or("RemovedDismissSelected missing from a11y tree")?;
+                want(
+                    dismiss_node.description()
+                        == Some(purge_ui_model::programs::strings::removed::DISMISS_SELECTED_HINT),
+                    format!("description was {:?}", dismiss_node.description()),
+                )?;
+                Ok("7 removed rows seeded with nested UIA ListBox and one Tab stop per row".into())
             },
             settle: 500,
             early: false,
         },
         Step {
-            name: "removed-bulk-plain-click-toggle",
+            name: "removed-bulk-click-tick-and-uia",
             act: |app, cx| {
-                app.click(cx, Id("RemovedRow", 1));
-                app.click(cx, Id("RemovedRow", 3));
+                let rows: Vec<Id> = app
+                    .ctls
+                    .iter()
+                    .filter(|c| c.id.0 == "RemovedRow")
+                    .map(|c| c.id)
+                    .collect();
+                let ticks: Vec<Id> = app
+                    .ctls
+                    .iter()
+                    .filter(|c| c.id.0 == "RemovedTick")
+                    .map(|c| c.id)
+                    .collect();
+                // Plain click on rows 0 and 2 toggles both.
+                app.click(cx, rows[0]);
+                app.click(cx, rows[2]);
+                // Shift+click on tick 4 extends range from anchor 2 through 4 -> [0, 2, 3, 4].
+                app.fake_mods = Some(SHIFT);
+                app.click(cx, ticks[4]);
+                app.fake_mods = None;
+                // Plain click on tick 3 untoggles only row 3 -> [0, 2, 4].
+                app.click(cx, ticks[3]);
+                // UIA Click while Shift is held must ignore live mods (plain toggle only: add then remove row 1).
+                let row1_node = mdshared_ui::a11y::id(&rows[1].author());
+                let tick1_node = mdshared_ui::a11y::id(&ticks[1].author());
+                app.fake_mods = Some(SHIFT);
+                app.event(
+                    cx,
+                    Event::Action(accesskit::ActionRequest {
+                        action: accesskit::Action::Click,
+                        target_tree: accesskit::TreeId::ROOT,
+                        target_node: row1_node,
+                        data: None,
+                    }),
+                );
+                app.event(
+                    cx,
+                    Event::Action(accesskit::ActionRequest {
+                        action: accesskit::Action::Click,
+                        target_tree: accesskit::TreeId::ROOT,
+                        target_node: tick1_node,
+                        data: None,
+                    }),
+                );
+                app.fake_mods = None;
+                // UIA Focus on row 2 updates the cursor.
+                let row2_node = mdshared_ui::a11y::id(&rows[2].author());
+                app.event(
+                    cx,
+                    Event::Action(accesskit::ActionRequest {
+                        action: accesskit::Action::Focus,
+                        target_tree: accesskit::TreeId::ROOT,
+                        target_node: row2_node,
+                        data: None,
+                    }),
+                );
             },
             check: |app| {
                 let g = app
@@ -16727,50 +16833,91 @@ fn removed_review_idle_steps() -> Vec<Step> {
                     .removed
                     .as_ref()
                     .ok_or("no removed group")?;
+                let sel: Vec<usize> = app.model.programs.removed_sel().iter().collect();
                 want(
-                    g.selected_count == 2
-                        && g.rows[0].selected
-                        && !g.rows[1].selected
-                        && g.rows[2].selected,
-                    format!("selected_count={}", g.selected_count),
-                )?;
-                want(enabled(app, "RemovedClear"), "Clear enabled")?;
-                want(
-                    enabled(app, "RemovedDismissSelected"),
-                    "Dismiss selected enabled",
+                    sel == vec![0, 2, 4] && g.selected_count == 3,
+                    format!("sel={sel:?} count={}", g.selected_count),
                 )?;
                 want(
-                    label_of(app, "RemovedDismissSelected") == "Dismiss selected (2)",
+                    app.model.programs.removed_sel().cursor() == Some(2),
+                    format!(
+                        "UIA Focus cursor was {:?}",
+                        app.model.programs.removed_sel().cursor()
+                    ),
+                )?;
+                want(
+                    label_of(app, "RemovedDismissSelected") == "Dismiss selected (3)",
                     format!("label is {:?}", label_of(app, "RemovedDismissSelected")),
                 )?;
-                // Verify UIA ListBox is multiselectable with ListBoxOption rows and CheckBoxes.
-                let mut tree = mdshared_ui::a11y::Tree::new(mdshared_ui::a11y::id("PurgeWindow"));
-                app.build_tree(&mut tree, "Purge", 1.0);
-                let list_id = mdshared_ui::a11y::id("RemovedRow");
-                let list_node = tree
-                    .get_mut(list_id)
-                    .ok_or("RemovedRow ListBox missing from a11y tree")?;
-                want(
-                    list_node.is_multiselectable(),
-                    "RemovedRow ListBox must be multiselectable",
-                )?;
-                want(
-                    app.ctls
-                        .iter()
-                        .any(|c| c.id.0 == "RemovedTick" && c.label == "Select Bulk App 0"),
-                    "row checkbox is named",
-                )?;
-                Ok("plain click toggled 2 rows with a11y ListBox parity".into())
+                Ok(
+                    "row/tick click, Shift-tick range, UIA plain toggle and UIA Focus cursor"
+                        .into(),
+                )
             },
             settle: 400,
             early: false,
         },
         Step {
-            name: "removed-bulk-keyboard-and-select-all",
+            name: "removed-bulk-key-down",
             act: |app, cx| {
-                app.focus.focus(Id("RemovedRow", 1));
+                let row0 = app
+                    .ctls
+                    .iter()
+                    .find(|c| c.id.0 == "RemovedRow")
+                    .expect("row 0")
+                    .id;
+                app.focus.focus(row0);
                 app.press_key(cx, KeyName::Down, NONE);
+            },
+            check: |app| {
+                let row1 = app
+                    .ctls
+                    .iter()
+                    .filter(|c| c.id.0 == "RemovedRow")
+                    .nth(1)
+                    .ok_or("row 1")?
+                    .id;
+                want(
+                    app.focus.focused() == Some(row1),
+                    format!("focus after Down was {:?}", app.focus.focused()),
+                )?;
+                want(
+                    app.model.programs.removed_sel().cursor() == Some(1),
+                    "cursor moved to 1",
+                )?;
+                let sel: Vec<usize> = app.model.programs.removed_sel().iter().collect();
+                want(
+                    sel == vec![0, 2, 4],
+                    format!("Down must not change selection: {sel:?}"),
+                )?;
+                Ok("Down moved focus and cursor to row 1 without changing selection".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "removed-bulk-key-space",
+            act: |app, cx| {
                 app.press_key(cx, KeyName::Space, NONE);
+            },
+            check: |app| {
+                let sel: Vec<usize> = app.model.programs.removed_sel().iter().collect();
+                want(
+                    sel == vec![0, 1, 2, 4],
+                    format!("Space should toggle row 1 on: {sel:?}"),
+                )?;
+                want(
+                    label_of(app, "RemovedDismissSelected") == "Dismiss selected (4)",
+                    format!("label is {:?}", label_of(app, "RemovedDismissSelected")),
+                )?;
+                Ok("Space toggled row 1 on".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "removed-bulk-key-ctrl-a",
+            act: |app, cx| {
                 app.press_key(cx, KeyName::Char('a'), CTRL);
             },
             check: |app| {
@@ -16782,25 +16929,63 @@ fn removed_review_idle_steps() -> Vec<Step> {
                     .as_ref()
                     .ok_or("no removed group")?;
                 want(
-                    g.selected_count == 7 && g.all_selected,
-                    format!("Ctrl+A selected {} of 7", g.selected_count),
+                    g.selected_count == 5 && g.hidden_selected_count == 0,
+                    format!(
+                        "Ctrl+A selects shown rows only: selected={} hidden={}",
+                        g.selected_count, g.hidden_selected_count
+                    ),
                 )?;
                 want(
-                    !enabled(app, "RemovedSelectAll"),
-                    "Select all disabled when all 7 are selected",
-                )?;
-                want(
-                    label_of(app, "RemovedDismissSelected") == "Dismiss selected (7)",
+                    label_of(app, "RemovedDismissSelected") == "Dismiss selected (5)",
                     format!("label is {:?}", label_of(app, "RemovedDismissSelected")),
                 )?;
-                Ok("keyboard Down/Space/Ctrl+A selected all 7".into())
+                Ok("Ctrl+A selected the 5 shown rows only".into())
             },
             settle: 400,
             early: false,
         },
         Step {
-            name: "removed-bulk-escape-clears",
+            name: "removed-bulk-select-all-hidden-and-focus",
             act: |app, cx| {
+                app.focus.focus(id("RemovedSelectAll"));
+                app.press_key(cx, KeyName::Space, NONE);
+            },
+            check: |app| {
+                let g = app
+                    .model
+                    .programs
+                    .view
+                    .removed
+                    .as_ref()
+                    .ok_or("no removed group")?;
+                want(
+                    g.selected_count == 7 && g.hidden_selected_count == 2 && g.all_selected,
+                    format!(
+                        "Select all selected {} ({} hidden)",
+                        g.selected_count, g.hidden_selected_count
+                    ),
+                )?;
+                want(
+                    label_of(app, "RemovedDismissSelected")
+                        == "Dismiss selected (7 \u{b7} 2 hidden)",
+                    format!("label is {:?}", label_of(app, "RemovedDismissSelected")),
+                )?;
+                want(
+                    app.focus.focused() == Some(id("RemovedSelectAll")),
+                    format!(
+                        "focus must stay on Select all, got {:?}",
+                        app.focus.focused()
+                    ),
+                )?;
+                Ok("Select all selected all 7 (2 hidden) and kept focus on Select all".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "removed-bulk-escape-when-hidden-preserves-selection",
+            act: |app, cx| {
+                app.click(cx, id("TabComponents"));
                 app.press_key(cx, KeyName::Escape, NONE);
             },
             check: |app| {
@@ -16811,12 +16996,359 @@ fn removed_review_idle_steps() -> Vec<Step> {
                     .removed
                     .as_ref()
                     .ok_or("no removed group")?;
-                want(g.selected_count == 0, "Escape cleared removed selection")?;
+                want(
+                    g.selected_count == 7,
+                    format!(
+                        "Escape while removed group is hidden must keep selection: {}",
+                        g.selected_count
+                    ),
+                )?;
+                Ok("Escape on Components preserved removed selection".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "removed-bulk-escape-from-attn-ctl",
+            act: |app, cx| {
+                app.click(cx, id("TabApps"));
+            },
+            check: |app| {
+                has(app, "AttnShowAll")?;
+                Ok("returned to Apps with Needs attention visible".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "removed-bulk-escape-clears",
+            act: |app, cx| {
+                app.focus.focus(id("AttnShowAll"));
+                app.press_key(cx, KeyName::Escape, NONE);
+            },
+            check: |app| {
+                let g = app
+                    .model
+                    .programs
+                    .view
+                    .removed
+                    .as_ref()
+                    .ok_or("no removed group")?;
+                want(
+                    g.selected_count == 0,
+                    "Escape from AttnShowAll cleared selection",
+                )?;
+                want(
+                    app.model.programs.removed_sel().cursor().is_none()
+                        && app.model.programs.removed_sel().anchor().is_none(),
+                    "Escape/Clear reset cursor and anchor",
+                )?;
                 want(
                     !enabled(app, "RemovedDismissSelected"),
                     "Dismiss selected disabled after Escape",
                 )?;
-                Ok("Escape cleared selection".into())
+                Ok("Escape from AttnShowAll cleared selection and reset cursor/anchor".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "removed-bulk-select-all-before-clear",
+            act: |app, cx| {
+                app.click(cx, id("RemovedSelectAll"));
+            },
+            check: |app| {
+                want(
+                    enabled(app, "RemovedClear"),
+                    "Clear enabled after Select all",
+                )?;
+                Ok("Select all enabled Clear".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
+            name: "removed-bulk-shift-after-clear",
+            act: |app, cx| {
+                let row0 = app
+                    .ctls
+                    .iter()
+                    .find(|c| c.id.0 == "RemovedRow")
+                    .expect("row 0")
+                    .id;
+                // Select all -> Clear -> Shift+click row 0 selects ONLY row 0.
+                app.click(cx, id("RemovedClear"));
+                app.fake_mods = Some(SHIFT);
+                app.click(cx, row0);
+                app.fake_mods = None;
+            },
+            check: |app| {
+                let sel: Vec<usize> = app.model.programs.removed_sel().iter().collect();
+                want(
+                    sel == vec![0],
+                    format!("Select all -> Clear -> Shift+click 0 gave {sel:?}"),
+                )?;
+                Ok("Select all -> Clear -> Shift+click row 0 selected only row 0".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
+            name: "removed-bulk-arrow-anchor-and-shift-shrink",
+            act: |app, cx| {
+                // Starting with row 0 clicked & focused: Down x 3 -> Shift+Down selects 3..=4, then Shift+Up shrinks to [3].
+                app.press_key(cx, KeyName::Down, NONE);
+                app.press_key(cx, KeyName::Down, NONE);
+                app.press_key(cx, KeyName::Down, NONE);
+                app.press_key(cx, KeyName::Down, SHIFT);
+            },
+            check: |app| {
+                let sel: Vec<usize> = app.model.programs.removed_sel().iter().collect();
+                want(
+                    sel == vec![3, 4],
+                    format!("Down x 3 then Shift+Down gave {sel:?}"),
+                )?;
+                Ok("Down x 3 moved anchor; Shift+Down selected [3, 4]".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
+            name: "removed-bulk-shift-up-shrinks",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Up, SHIFT);
+            },
+            check: |app| {
+                let sel: Vec<usize> = app.model.programs.removed_sel().iter().collect();
+                want(
+                    sel == vec![3],
+                    format!("Shift+Up should shrink to [3], got {sel:?}"),
+                )?;
+                Ok("Shift+Up shrunk range to [3]".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
+            name: "removed-bulk-disabled-child-and-mid-check",
+            act: |app, cx| {
+                app.click(cx, id("RemovedClear"));
+                // Make uninstall_busy true so row 0's RemovedCheck ("Review leftovers") is disabled.
+                let r = app.model.programs.page.set_broker_users(
+                    purge_ui_model::programs::BrokerUsers {
+                        uninstall_busy: true,
+                        leftovers_changing: false,
+                    },
+                );
+                app.model.programs.take(r);
+            },
+            check: |app| {
+                let check = app
+                    .ctls
+                    .iter()
+                    .find(|c| c.id.0 == "RemovedCheck")
+                    .ok_or("no RemovedCheck")?;
+                want(
+                    check.disabled,
+                    "RemovedCheck should be disabled while uninstall_busy",
+                )?;
+                Ok("disabled RemovedCheck drawn over row 0".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
+            name: "removed-bulk-disabled-child-swallows-click",
+            act: |app, cx| {
+                let check = app
+                    .ctls
+                    .iter()
+                    .find(|c| c.id.0 == "RemovedCheck")
+                    .expect("RemovedCheck")
+                    .rect;
+                app.click_at(cx, check.cx(), check.cy());
+                // Restore uninstall_busy = false and start a check on row 0 to test mid-check disabled row.
+                let r = app
+                    .model
+                    .programs
+                    .page
+                    .set_broker_users(purge_ui_model::programs::BrokerUsers::default());
+                app.model.programs.take(r);
+                let first_id = app
+                    .model
+                    .programs
+                    .view
+                    .removed
+                    .as_ref()
+                    .expect("removed")
+                    .rows[0]
+                    .program_id
+                    .clone();
+                let r = app.model.programs.page.check_removed(&first_id);
+                // Keep in Starting phase (don't dispatch launch through sample broker).
+                let _ = r;
+                app.model.programs.sync();
+            },
+            check: |app| {
+                want(
+                    app.model.programs.page.removed_selected().is_empty(),
+                    "clicking disabled RemovedCheck must not select row 0",
+                )?;
+                let row0 = app
+                    .ctls
+                    .iter()
+                    .find(|c| c.id.0 == "RemovedRow")
+                    .ok_or("no RemovedRow")?;
+                want(
+                    row0.disabled,
+                    "mid-check row's RemovedRow must register disabled",
+                )?;
+                let dismiss0 = app
+                    .ctls
+                    .iter()
+                    .find(|c| c.id.0 == "RemovedDismiss" && c.id.1 == row0.id.1)
+                    .ok_or("no RemovedDismiss")?;
+                want(
+                    dismiss0.disabled,
+                    "mid-check RemovedDismiss must be disabled",
+                )?;
+                Ok(
+                    "disabled RemovedCheck swallowed click and mid-check row registered disabled"
+                        .into(),
+                )
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
+            name: "removed-bulk-press-release-guard",
+            act: |app, cx| {
+                // Clicking disabled RemovedDismiss on the mid-check row must also swallow the click.
+                let dismiss0 = app
+                    .ctls
+                    .iter()
+                    .find(|c| c.id.0 == "RemovedDismiss" && c.disabled)
+                    .expect("disabled RemovedDismiss")
+                    .rect;
+                app.click_at(cx, dismiss0.cx(), dismiss0.cy());
+                // End the synthetic mid-check cleanly so all 7 rows are dismissable again.
+                let r = app.model.programs.page.on_check_launch(Ok(
+                    purge_ui_model::pipeline::LaunchResult::of(
+                        purge_ui_model::pipeline::LaunchState::Cancelled,
+                        "",
+                    ),
+                ));
+                app.model.programs.take(r);
+                app.model.programs.page.dismiss_notice();
+                app.model.programs.sync();
+            },
+            check: |app| {
+                want(
+                    app.model.programs.page.removed_selected().is_empty(),
+                    "disabled RemovedDismiss swallowed click",
+                )?;
+                let row0 = app
+                    .ctls
+                    .iter()
+                    .find(|c| c.id.0 == "RemovedRow")
+                    .ok_or("no RemovedRow")?;
+                want(!row0.disabled, "row 0 enabled again after cancelled check")?;
+                Ok("disabled RemovedDismiss swallowed click; row 0 re-enabled".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
+            name: "removed-bulk-press-before-row-leaves",
+            act: |app, cx| {
+                use mdshared_ui::host::{App, Button};
+                let rows: Vec<_> = app
+                    .ctls
+                    .iter()
+                    .filter(|c| c.id.0 == "RemovedRow")
+                    .cloned()
+                    .collect();
+                let r0 = rows[0].rect;
+                let pid0 = match &rows[0].key {
+                    Some(crate::ui::Key::Program(p)) => p.clone(),
+                    _ => panic!("row 0 key"),
+                };
+                let row1_id = rows[1].id;
+                // Press on row 0, then dismiss row 0 so row 1 slides up into r0 on the next frame.
+                app.event(
+                    cx,
+                    Event::PointerMove {
+                        x: r0.cx(),
+                        y: r0.cy(),
+                    },
+                );
+                app.event(
+                    cx,
+                    Event::Press {
+                        x: r0.cx(),
+                        y: r0.cy(),
+                        button: Button::Left,
+                        clicks: 1,
+                    },
+                );
+                let r = app.model.programs.page.dismiss_removed(&pid0);
+                app.model.programs.take(r);
+                app.note = format!("{}:{}:{}", r0.cx(), r0.cy(), row1_id.1);
+            },
+            check: |app| {
+                let first = app
+                    .ctls
+                    .iter()
+                    .find(|c| c.id.0 == "RemovedRow")
+                    .ok_or("no RemovedRow")?;
+                let want_key: u32 = app
+                    .note
+                    .rsplit(':')
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("missing key")?;
+                want(
+                    first.id.1 == want_key,
+                    format!("row 1 kept monotonic key {want_key}, got {}", first.id.1),
+                )?;
+                Ok(format!("row 1 slid up keeping monotonic key {want_key}"))
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
+            name: "removed-bulk-press-release-stale-row-refused",
+            act: |app, cx| {
+                use mdshared_ui::host::{App, Button};
+                let mut parts = app.note.split(':');
+                let x: f32 = parts.next().and_then(|s| s.parse().ok()).expect("x");
+                let y: f32 = parts.next().and_then(|s| s.parse().ok()).expect("y");
+                app.event(
+                    cx,
+                    Event::Release {
+                        x,
+                        y,
+                        button: Button::Left,
+                    },
+                );
+            },
+            check: |app| {
+                want(
+                    app.model.programs.page.removed_selected().is_empty(),
+                    "stale release after row 0 left must not select the row that slid under it",
+                )?;
+                let g = app
+                    .model
+                    .programs
+                    .view
+                    .removed
+                    .as_ref()
+                    .ok_or("no removed group")?;
+                want(
+                    g.total == 6,
+                    format!("expected 6 remaining, got {}", g.total),
+                )?;
+                Ok("press->release identity guard blocked stale activation".into())
             },
             settle: 400,
             early: false,
@@ -16829,10 +17361,10 @@ fn removed_review_idle_steps() -> Vec<Step> {
             check: |app| {
                 let count = app.ctls.iter().filter(|c| c.id.0 == "RemovedRow").count();
                 want(
-                    count == 7,
-                    format!("expected 7 RemovedRow controls, got {count}"),
+                    count == 6,
+                    format!("expected 6 RemovedRow controls, got {count}"),
                 )?;
-                Ok("Show all exposed all 7 removed rows".into())
+                Ok("Show all exposed all 6 remaining removed rows".into())
             },
             settle: 400,
             early: false,
@@ -16840,9 +17372,15 @@ fn removed_review_idle_steps() -> Vec<Step> {
         Step {
             name: "removed-bulk-select-subset",
             act: |app, cx| {
-                app.click(cx, Id("RemovedRow", 1));
-                app.click(cx, Id("RemovedRow", 3));
-                app.click(cx, Id("RemovedRow", 7));
+                let rows: Vec<Id> = app
+                    .ctls
+                    .iter()
+                    .filter(|c| c.id.0 == "RemovedRow")
+                    .map(|c| c.id)
+                    .collect();
+                app.click(cx, rows[0]);
+                app.click(cx, rows[2]);
+                app.click(cx, rows[5]);
             },
             check: |app| {
                 let g = app
@@ -16864,15 +17402,16 @@ fn removed_review_idle_steps() -> Vec<Step> {
                     label_of(app, "RemovedDismissSelected") == "Dismiss selected (3)",
                     format!("label is {:?}", label_of(app, "RemovedDismissSelected")),
                 )?;
-                Ok("selected 3 rows across all 7".into())
+                Ok("selected 3 rows across all 6".into())
             },
             settle: 400,
             early: false,
         },
         Step {
-            name: "removed-bulk-dismiss-subset",
+            name: "removed-bulk-dismiss-subset-and-focus",
             act: |app, cx| {
-                app.click(cx, id("RemovedDismissSelected"));
+                app.focus.focus(id("RemovedDismissSelected"));
+                app.press_key(cx, KeyName::Space, NONE);
             },
             check: |app| {
                 let g = app
@@ -16883,25 +17422,70 @@ fn removed_review_idle_steps() -> Vec<Step> {
                     .as_ref()
                     .ok_or("no removed group")?;
                 want(
-                    g.total == 4,
-                    format!("expected 4 remaining, got {}", g.total),
+                    g.total == 3,
+                    format!("expected 3 remaining, got {}", g.total),
                 )?;
                 want(g.selected_count == 0, "selection cleared after dismiss")?;
                 want(
                     !enabled(app, "RemovedDismissSelected"),
                     "Dismiss selected disabled after dismiss",
                 )?;
+                want(
+                    app.focus.focused() == Some(id("RemovedSelectAll")),
+                    format!(
+                        "focus after partial dismiss should move to Select all, got {:?}",
+                        app.focus.focused()
+                    ),
+                )?;
                 let remaining: Vec<&str> = g.rows.iter().map(|r| r.name.as_str()).collect();
                 want(
-                    remaining == ["Bulk App 1", "Bulk App 3", "Bulk App 4", "Bulk App 5"],
+                    remaining == ["Bulk App 2", "Bulk App 4", "Bulk App 5"],
                     format!("remaining rows: {remaining:?}"),
                 )?;
                 Ok(format!(
-                    "dismissed 3 in batch; remaining: {}",
+                    "dismissed 3 in batch; focus on Select all; remaining: {}",
                     remaining.join(", ")
                 ))
             },
-            settle: 500,
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "removed-bulk-dismiss-all-focuses-list",
+            act: |app, cx| {
+                app.click(cx, id("RemovedSelectAll"));
+            },
+            check: |app| {
+                want(
+                    enabled(app, "RemovedDismissSelected"),
+                    "Dismiss selected enabled for final 3",
+                )?;
+                Ok("selected remaining 3".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
+            name: "removed-bulk-dismiss-final-focus",
+            act: |app, cx| {
+                app.focus.focus(id("RemovedDismissSelected"));
+                app.press_key(cx, KeyName::Space, NONE);
+            },
+            check: |app| {
+                want(
+                    app.model.programs.view.removed.is_none(),
+                    "all removed rows dismissed",
+                )?;
+                want(
+                    app.focus.focused() == Some(LIST),
+                    format!(
+                        "focus after emptying removed group should move to LIST, got {:?}",
+                        app.focus.focused()
+                    ),
+                )?;
+                Ok("emptied removed group and moved focus to Programs list".into())
+            },
+            settle: 400,
             early: false,
         },
     ]

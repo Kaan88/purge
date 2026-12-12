@@ -464,11 +464,14 @@ pub struct RemovedGroupView {
     pub total: usize,
     /// How many removed programs are selected (across the whole group).
     pub selected_count: usize,
+    /// How many selected removed programs are currently hidden behind "Show all".
+    pub hidden_selected_count: usize,
     /// How many removed programs can currently be selected and dismissed.
     pub dismissable_count: usize,
     /// Whether every dismissable removed program is selected.
     pub all_selected: bool,
-    /// The bulk dismiss button's label: "Dismiss selected" or "Dismiss selected (N)".
+    /// The bulk dismiss button's label: "Dismiss selected", "Dismiss selected (N)", or
+    /// "Dismiss selected (N · M hidden)".
     pub dismiss_selected_label: String,
     /// Whether "Dismiss selected" can be pressed (`selected_count > 0`).
     pub can_dismiss_selected: bool,
@@ -1848,7 +1851,7 @@ impl ProgramsModel {
         } else {
             None
         };
-        let rows = group
+        let rows: Vec<RemovedRowView> = group
             .first(self.removed_limit())
             .iter()
             .map(|p| {
@@ -1919,15 +1922,18 @@ impl ProgramsModel {
                     && self.removed.can_dismiss(&p.program_id)
             })
             .count();
+        let shown_selected_count = rows.iter().filter(|r| r.selected).count();
+        let hidden_selected_count = selected_count.saturating_sub(shown_selected_count);
         let all_selected = dismissable_count > 0 && selected_count == dismissable_count;
         Some(RemovedGroupView {
             header: group.header(self.engine.live),
             rows,
             total: group.count(),
             selected_count,
+            hidden_selected_count,
             dismissable_count,
             all_selected,
-            dismiss_selected_label: s::dismiss_selected(selected_count),
+            dismiss_selected_label: s::dismiss_selected(selected_count, hidden_selected_count),
             can_dismiss_selected: selected_count > 0,
         })
     }

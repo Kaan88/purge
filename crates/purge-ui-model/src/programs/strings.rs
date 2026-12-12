@@ -302,10 +302,14 @@ pub mod removed {
     /// Clear the selection of removed programs.
     pub const CLEAR_SELECTION: &str = "Clear";
 
-    /// Bulk dismiss button label: "Dismiss selected" when none, "Dismiss selected (N)" when N > 0.
-    pub fn dismiss_selected(n: usize) -> String {
+    /// Bulk dismiss button label: "Dismiss selected" when none, "Dismiss selected (N)" when all
+    /// selected rows are shown, or "Dismiss selected (N · M hidden)" when M selected rows are
+    /// collapsed behind "Show all".
+    pub fn dismiss_selected(n: usize, hidden: usize) -> String {
         if n == 0 {
             "Dismiss selected".into()
+        } else if hidden > 0 {
+            format!("Dismiss selected ({n} \u{b7} {hidden} hidden)")
         } else {
             format!("Dismiss selected ({n})")
         }

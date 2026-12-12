@@ -1575,29 +1575,43 @@ fn removed_select_all_clear_and_batch_dismiss_persists_once_and_leaves_others_un
     let (mut m, _) = page();
     m.on_changes(Some(many_removed_changes(43)));
 
-    // Select all selects every dismissable removed program, even those behind "Show all".
+    // Select all selects every dismissable removed program, even those behind "Show all", and
+    // discloses the hidden count while collapsed.
     m.select_all_removed();
     let g = m.view().removed.expect("the group");
     assert_eq!(g.total, 43);
     assert_eq!(g.selected_count, 43);
+    assert_eq!(g.hidden_selected_count, 38);
     assert!(g.all_selected);
     assert!(g.can_dismiss_selected);
-    assert_eq!(g.dismiss_selected_label, "Dismiss selected (43)");
+    assert_eq!(
+        g.dismiss_selected_label,
+        "Dismiss selected (43 \u{b7} 38 hidden)"
+    );
     assert!(g.rows.iter().all(|r| r.selected));
 
-    // Overview propagates bulk state.
+    // Overview propagates bulk state including the hidden count.
     let attn = super::overview::attention(true, Some(&g), &[], &[], false).expect("attention view");
     let bulk = attn.removed_bulk.expect("removed bulk controls");
     assert_eq!(bulk.selected_count, 43);
+    assert_eq!(bulk.hidden_selected_count, 38);
     assert_eq!(bulk.dismissable_count, 43);
     assert!(bulk.all_selected);
     assert!(bulk.can_dismiss);
-    assert_eq!(bulk.dismiss_label, "Dismiss selected (43)");
+    assert_eq!(bulk.dismiss_label, "Dismiss selected (43 \u{b7} 38 hidden)");
+
+    // Expanding Show all drops the hidden suffix while keeping all 43 selected.
+    m.show_all_removed(true);
+    let g = m.view().removed.expect("the group");
+    assert_eq!(g.hidden_selected_count, 0);
+    assert_eq!(g.dismiss_selected_label, "Dismiss selected (43)");
+    m.show_all_removed(false);
 
     // Clear resets selection and disables Dismiss selected.
     m.clear_removed_selection();
     let g = m.view().removed.expect("the group");
     assert_eq!(g.selected_count, 0);
+    assert_eq!(g.hidden_selected_count, 0);
     assert!(!g.all_selected);
     assert!(!g.can_dismiss_selected);
     assert_eq!(g.dismiss_selected_label, "Dismiss selected");

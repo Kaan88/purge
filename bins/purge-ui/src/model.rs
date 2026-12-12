@@ -519,18 +519,18 @@ impl Programs {
             })
             .unwrap_or_default();
         if !same_removed || self.removed_sel.iter().ne(want_removed.iter().copied()) {
-            let cursor = self
-                .removed_sel
-                .cursor()
-                .filter(|&c| c < self.removed_rows.len());
-            self.removed_sel.clear();
-            for r in want_removed {
-                self.removed_sel.toggle(r);
-            }
-            if let Some(c) = cursor {
-                self.removed_sel.set_cursor(c);
-            } else if self.removed_rows.is_empty() {
+            if self.removed_rows.is_empty() {
                 self.removed_sel.reset();
+            } else {
+                let cursor = self
+                    .removed_sel
+                    .cursor()
+                    .filter(|&c| c < self.removed_rows.len());
+                let anchor = self
+                    .removed_sel
+                    .anchor()
+                    .filter(|&a| a < self.removed_rows.len());
+                self.removed_sel = rebuild_selection(&want_removed, cursor, anchor);
             }
         }
         let v = &self.view;
@@ -700,6 +700,83 @@ impl Programs {
         self.removed_rows.iter().position(|r| r == id)
     }
 
+    /// How many removed-outside-Purge rows are currently shown.
+    pub fn removed_shown_len(&self) -> usize {
+        self.removed_rows.len()
+    }
+
+    /// The program id at shown removed-row index `row`.
+    pub fn removed_id_at(&self, row: usize) -> Option<&ProgramId> {
+        self.removed_rows.get(row)
+    }
+
+    /// Moves both cursor and anchor to `row` while preserving the selected rows (for plain
+    /// keyboard navigation, Tab focus, and UIA Focus).
+    pub fn focus_removed_row(&mut self, row: usize) {
+        if row >= self.removed_rows.len() {
+            return;
+        }
+        self.commit_removed_sel();
+        let keep: Vec<usize> = self.removed_sel.iter().collect();
+        self.removed_sel = rebuild_selection(&keep, Some(row), Some(row));
+    }
+
+    /// Keyboard navigation over the shown removed rows, using `Rows::nav` and `Selection::nav`
+    /// just like the Programs list (`list_key`): plain arrows move cursor and anchor without
+    /// changing ticks; Shift+arrows replace the range from the anchor via `Selection::nav`.
+    pub fn nav_removed(
+        &mut self,
+        rows: &mdshared_ui::rows::Rows,
+        from_row: usize,
+        nav: mdshared_ui::rows::Nav,
+        extend: bool,
+    ) -> Option<usize> {
+        use mdshared_ui::rows::Nav;
+        let count = self.removed_rows.len();
+        if count == 0 || from_row >= count {
+            return None;
+        }
+        if self.removed_sel.cursor() != Some(from_row) {
+            self.focus_removed_row(from_row);
+        }
+        let raw = rows.nav(self.removed_sel.cursor(), nav)?;
+        let dismissable = |idx: usize| {
+            self.view
+                .removed
+                .as_ref()
+                .and_then(|g| g.rows.get(idx))
+                .is_some_and(|r| r.can_dismiss)
+        };
+        let target = if dismissable(raw) {
+            raw
+        } else {
+            let forward = matches!(nav, Nav::Down | Nav::PageDown | Nav::Home);
+            if forward {
+                (raw + 1..count)
+                    .find(|&i| dismissable(i))
+                    .or_else(|| (0..raw).rev().find(|&i| dismissable(i)))
+            } else {
+                (0..raw)
+                    .rev()
+                    .find(|&i| dismissable(i))
+                    .or_else(|| (raw + 1..count).find(|&i| dismissable(i)))
+            }?
+        };
+        if extend {
+            if target == raw {
+                self.with_removed_sel(|s| s.nav(rows, nav, true))
+            } else {
+                self.with_removed_sel(|s| {
+                    s.move_to(target, true);
+                    Some(target)
+                })
+            }
+        } else {
+            self.focus_removed_row(target);
+            Some(target)
+        }
+    }
+
     /// Plain-click multi-select toggle (and Shift+click range add) on a removed row, reusing the
     /// same `Selection::click` rule as the Programs list.
     pub fn click_removed(&mut self, row: usize, mods: Mods) {
@@ -707,23 +784,32 @@ impl Programs {
             return;
         };
         if !mods.shift && !r.can_dismiss {
-            self.removed_sel.set_cursor(row);
             return;
         }
         let mods = Mods { ctrl: true, ..mods };
         self.with_removed_sel(|s| s.click(row, mods));
     }
 
-    /// Selects every dismissable removed program in the group.
+    /// Selects every dismissable removed program in the group (including rows behind "Show all").
     pub fn select_all_removed(&mut self) {
         self.commit_removed_sel();
         self.page.select_all_removed();
         self.sync();
     }
 
-    /// Clears the selection of removed programs.
+    /// Selects every dismissable removed program currently shown (for Ctrl+A inside the list,
+    /// matching the Programs list).
+    pub fn select_shown_removed(&mut self) {
+        let count = self.removed_rows.len();
+        if count > 0 {
+            self.with_removed_sel(|s| s.select_all(count));
+        }
+    }
+
+    /// Clears the selection of removed programs and resets cursor and anchor.
     pub fn clear_removed_selection(&mut self) {
         self.commit_removed_sel();
+        self.removed_sel.reset();
         self.page.clear_removed_selection();
         self.sync();
     }
@@ -912,6 +998,40 @@ impl Programs {
         }
         self.page.on_icon(generation, icon);
     }
+}
+
+/// Rebuilds a [`Selection`] with exact `(runs, cursor, anchor)` without fabricating a cursor
+/// or anchor when either was `None`.
+fn rebuild_selection(want: &[usize], cursor: Option<usize>, anchor: Option<usize>) -> Selection {
+    let mut s = Selection::new();
+    if let Some(a) = anchor {
+        s.click(
+            a,
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        );
+        s.clear();
+    }
+    for &r in want {
+        s.toggle(r);
+    }
+    match cursor {
+        Some(c) => s.set_cursor(c),
+        None if s.cursor().is_some() => {
+            let sentinel = want
+                .iter()
+                .copied()
+                .chain(anchor)
+                .max()
+                .map_or(0, |m| m + 1);
+            s.set_cursor(sentinel);
+            s.remap(|i| (i != sentinel).then_some(i));
+        }
+        None => {}
+    }
+    s
 }
 
 // ---- history (UI-PAGES2) ---------------------------------------------------------------------
@@ -1680,5 +1800,109 @@ pub mod tests {
         );
         assert!(programs.removed_sel().is_empty());
         assert_eq!(programs.view.removed.as_ref().expect("removed").total, 6);
+    }
+
+    #[test]
+    fn removed_selection_cursor_anchor_clear_and_shift_nav_match_programs_list() {
+        use mdshared_ui::rows::{Nav, Rows};
+        use purge_rpc::methods::{InventoryChanges, ProgramRef};
+
+        let make = |n: usize| {
+            let mut programs = numbered_programs(2);
+            let reqs = programs.page.on_first_frame();
+            programs.take(reqs);
+            let disappeared: Vec<ProgramRef> = (0..n)
+                .map(|k| ProgramRef {
+                    program_id: format!("HKLM|64|Gone{k}").parse().expect("id"),
+                    name: format!("Gone {k}"),
+                })
+                .collect();
+            let reqs = programs.page.on_changes(Some(InventoryChanges {
+                disappeared,
+                appeared: vec![],
+            }));
+            programs.take(reqs);
+            programs
+        };
+        let rows_geo = |n: usize| Rows {
+            row_h: 46.0,
+            view: 460.0,
+            count: n,
+            scroll: 0.0,
+        };
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+
+        // Repro 1: Select all -> Clear -> Shift+click row 0 selects ONLY row 0 (no fabricated cursor).
+        let mut p = make(5);
+        p.select_all_removed();
+        assert_eq!(p.removed_sel().cursor(), None);
+        assert_eq!(p.removed_sel().anchor(), None);
+        p.clear_removed_selection();
+        assert_eq!(p.removed_sel().cursor(), None);
+        assert_eq!(p.removed_sel().anchor(), None);
+        p.click_removed(0, shift);
+        assert_eq!(p.removed_sel().iter().collect::<Vec<_>>(), vec![0]);
+
+        // Repro 2: click 4 -> Clear -> focus 0 -> Shift+Down selects 0..=1.
+        let mut p = make(5);
+        p.click_removed(4, Mods::default());
+        p.clear_removed_selection();
+        p.focus_removed_row(0);
+        let to = p.nav_removed(&rows_geo(5), 0, Nav::Down, true);
+        assert_eq!(to, Some(1));
+        assert_eq!(p.removed_sel().iter().collect::<Vec<_>>(), vec![0, 1]);
+
+        // Repro 3: click 0, Down x 3, Shift+Down selects 3..=4 (plain arrows move anchor).
+        let mut p = make(5);
+        p.click_removed(0, Mods::default());
+        let mut cur = 0;
+        for _ in 0..3 {
+            cur = p
+                .nav_removed(&rows_geo(5), cur, Nav::Down, false)
+                .expect("moved");
+        }
+        assert_eq!(cur, 3);
+        assert_eq!(p.removed_sel().iter().collect::<Vec<_>>(), vec![0]);
+        let to = p.nav_removed(&rows_geo(5), cur, Nav::Down, true);
+        assert_eq!(to, Some(4));
+        assert_eq!(p.removed_sel().iter().collect::<Vec<_>>(), vec![3, 4]);
+
+        // Repro 4: Shift+Down then Shift+Up shrinks the range instead of staying additive.
+        let mut p = make(5);
+        p.focus_removed_row(1);
+        let cur = p
+            .nav_removed(&rows_geo(5), 1, Nav::Down, true)
+            .expect("down 1");
+        assert_eq!(cur, 2);
+        assert_eq!(p.removed_sel().iter().collect::<Vec<_>>(), vec![1, 2]);
+        let cur = p
+            .nav_removed(&rows_geo(5), cur, Nav::Down, true)
+            .expect("down 2");
+        assert_eq!(cur, 3);
+        assert_eq!(p.removed_sel().iter().collect::<Vec<_>>(), vec![1, 2, 3]);
+        let cur = p
+            .nav_removed(&rows_geo(5), cur, Nav::Up, true)
+            .expect("up shrinks");
+        assert_eq!(cur, 2);
+        assert_eq!(p.removed_sel().iter().collect::<Vec<_>>(), vec![1, 2]);
+
+        // Ctrl+A (select_shown_removed) selects shown rows only (5 of 7), while Select all selects all 7.
+        let mut p = make(7);
+        p.select_shown_removed();
+        let g = p.view.removed.as_ref().expect("removed");
+        assert_eq!(g.selected_count, 5);
+        assert_eq!(g.hidden_selected_count, 0);
+        assert_eq!(g.dismiss_selected_label, "Dismiss selected (5)");
+        p.select_all_removed();
+        let g = p.view.removed.as_ref().expect("removed");
+        assert_eq!(g.selected_count, 7);
+        assert_eq!(g.hidden_selected_count, 2);
+        assert_eq!(
+            g.dismiss_selected_label,
+            "Dismiss selected (7 \u{b7} 2 hidden)"
+        );
     }
 }

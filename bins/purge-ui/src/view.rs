@@ -498,6 +498,9 @@ pub struct View {
     pub list: ListView,
     /// Program shown by the last frame's details pane.
     pub painted_details: Option<ProgramId>,
+    /// Monotonic 0-based control/UIA keys assigned per removed `ProgramId` so an old control or
+    /// UIA node can never address a different program after a row leaves.
+    removed_keys: HashMap<ProgramId, u32>,
     pub dds: Dropdowns,
     /// "Commands and registry key" in the details pane.
     pub commands_open: bool,
@@ -719,6 +722,7 @@ impl View {
             table,
             list: ListView::new(),
             painted_details: None,
+            removed_keys: HashMap::new(),
             dds: Dropdowns::new(),
             commands_open: true,
             left_scroll: SmoothScroll::new(),
@@ -800,6 +804,21 @@ impl View {
             table_compact: false,
             pane_shown: true,
         }
+    }
+
+    /// Monotonic 0-based key for a removed program, kept stable across refreshes and removals.
+    pub fn removed_key(&mut self, id: &ProgramId) -> u32 {
+        if let Some(&key) = self.removed_keys.get(id) {
+            return key;
+        }
+        let key = self.removed_keys.len() as u32;
+        self.removed_keys.insert(id.clone(), key);
+        key
+    }
+
+    /// Existing monotonic key for a removed program, if one has been assigned.
+    pub fn removed_key_of(&self, id: &ProgramId) -> Option<u32> {
+        self.removed_keys.get(id).copied()
     }
 }
 
