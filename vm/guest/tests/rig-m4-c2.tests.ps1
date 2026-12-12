@@ -144,7 +144,9 @@ Check 'ascii m4-traps.json' (-not ([IO.File]::ReadAllText($trapsJsonPath) -match
         (-not (Test-ForceSafeInstallDir 'C:\Program Files\COMMON~1\Sub')) -and
         (-not (Test-ForceSafeInstallDir 'C:\Program Files\CON')) -and
         (-not (Test-ForceSafeInstallDir 'C:\Program Files\NUL')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\COM0')) -and
         (-not (Test-ForceSafeInstallDir 'C:\Program Files\COM1')) -and
+        (-not (Test-ForceSafeInstallDir 'C:\Program Files\LPT0')) -and
         (-not (Test-ForceSafeInstallDir 'C:\Program Files\LPT1.txt')) -and
         (-not (Test-ForceSafeInstallDir 'C:\Program Files\WindowsPowerShell')) -and
         (-not (Test-ForceSafeInstallDir 'C:\Program Files\dotnet')) -and
@@ -174,9 +176,10 @@ Check 'ascii m4-traps.json' (-not ([IO.File]::ReadAllText($trapsJsonPath) -match
     $resolved = @(Resolve-ForceInstallDirs $fpTmp $null ([pscustomobject]@{ loc = 'C:\Program Files\Notepad++' }))
     Check 'H1: Resolve-ForceInstallDirs keeps only the app own install dir' ($resolved.Count -eq 1 -and $resolved[0] -ceq 'C:\Program Files\Notepad++') ($resolved -join ', ')
 
-    # R3 M1: Test-DirInSnap0 on gzipped snap0 + Resolve-ForceInstallDirs refuses pre-existing dirs from snap0 or PreExistingDirs.
+    # R3 M1 + R4: Test-DirInSnap0 & Read-Snap0DirIndex fail closed on 0-byte, non-gzip garbage, header-less text,
+    # missing #roots, truncated/corrupt records, and dirs outside recursive #roots (all failed open on 322be33c).
     $snap0Gz = Join-Path $Work 'snap-test-0.tsv.gz'
-    $snapText = "#purge-snap 1`t2026-12-12T00:00:00Z`tINBOUND-WIN11-T`tEnterpriseSEval`t26100.1742`nD`tC:\\Program Files\\PreExistingApp`t10`t1`t0`n"
+    $snapText = "#purge-snap 1`t2026-12-12T00:00:00Z`tINBOUND-WIN11-T`tEnterpriseSEval`t26100.1742`n#roots`tHKLM\\SOFTWARE`tC:\\Program Files`tC:\\Users@1`nD`tC:\\Program Files\\PreExistingApp`t10`t1`t0`n"
     $fs = [IO.File]::Create($snap0Gz)
     try {
         $gz = New-Object System.IO.Compression.GZipStream($fs, [System.IO.Compression.CompressionMode]::Compress)
@@ -185,19 +188,64 @@ Check 'ascii m4-traps.json' (-not ([IO.File]::ReadAllText($trapsJsonPath) -match
             $gz.Write($b, 0, $b.Length)
         } finally { $gz.Dispose() }
     } finally { $fs.Dispose() }
-    Check 'R3 M1: Test-DirInSnap0 detects pre-existing dir in .tsv.gz, allows new dir, fails closed on missing snap0' (
+
+    $snap0Zero = Join-Path $Work 'snap-zero.tsv.gz'
+    [IO.File]::WriteAllBytes($snap0Zero, [byte[]]@())
+    $snap0Garbage = Join-Path $Work 'snap-garbage.tsv.gz'
+    [IO.File]::WriteAllBytes($snap0Garbage, [byte[]]@(0xFF, 0xFE, 0x00, 0x80, 0x99, 0xAB, 0xCD))
+    $snap0NoHeader = Join-Path $Work 'snap-no-header.tsv'
+    [IO.File]::WriteAllText($snap0NoHeader, "D`tC:\\Program Files\\PreExistingApp`t10`t1`t0`n", (New-Object Text.UTF8Encoding($false)))
+    $snap0NoRoots = Join-Path $Work 'snap-no-roots.tsv'
+    [IO.File]::WriteAllText($snap0NoRoots, "#purge-snap 1`t2026-12-12T00:00:00Z`tINBOUND-WIN11-T`tEnterpriseSEval`t26100.1742`nD`tC:\\Program Files\\PreExistingApp`t10`t1`t0`n", (New-Object Text.UTF8Encoding($false)))
+    $snap0BadRec = Join-Path $Work 'snap-bad-rec.tsv'
+    [IO.File]::WriteAllText($snap0BadRec, "#purge-snap 1`t2026-12-12T00:00:00Z`tINBOUND-WIN11-T`tEnterpriseSEval`t26100.1742`n#roots`tC:\\Program Files`nD`ttruncated-row`n", (New-Object Text.UTF8Encoding($false)))
+
+    Check 'R4: Test-DirInSnap0 positive case allows new dir under captured recursive root and catches pre-existing dir' (
         (Test-DirInSnap0 $snap0Gz 'C:\Program Files\PreExistingApp') -and
-        (-not (Test-DirInSnap0 $snap0Gz 'C:\Program Files\Notepad++')) -and
+        (-not (Test-DirInSnap0 $snap0Gz 'C:\Program Files\Notepad++'))
+    )
+    Check 'R4: Test-DirInSnap0 fails closed on 0-byte, non-gzip garbage, header-less text, missing #roots, corrupt record, and missing file (fails on 322be33c)' (
+        (Test-DirInSnap0 $snap0Zero 'C:\Program Files\Notepad++') -and
+        (Test-DirInSnap0 $snap0Garbage 'C:\Program Files\Notepad++') -and
+        (Test-DirInSnap0 $snap0NoHeader 'C:\Program Files\Notepad++') -and
+        (Test-DirInSnap0 $snap0NoRoots 'C:\Program Files\Notepad++') -and
+        (Test-DirInSnap0 $snap0BadRec 'C:\Program Files\Notepad++') -and
         (Test-DirInSnap0 (Join-Path $Work 'no-such-snap0.tsv.gz') 'C:\Program Files\Notepad++')
+    )
+    Check 'R4: Test-DirInSnap0 fails closed when dir lies outside #roots (D:\Apps) or under depth-1 (@1) root (fails on 322be33c)' (
+        (Test-DirInSnap0 $snap0Gz 'D:\Apps\MyApp') -and
+        (Test-DirInSnap0 $snap0Gz (Join-Path $env:LOCALAPPDATA 'Programs\SomeApp'))
     )
     $fpPre = Join-Path $Work 'fp-pre.json'
     [IO.File]::WriteAllText($fpPre, '{"roots":[{"kind":"InstallRoot","path":"C:\\Program Files\\PreExistingApp"}]}')
+    $fpOutside = Join-Path $Work 'fp-outside.json'
+    [IO.File]::WriteAllText($fpOutside, '{"roots":[{"kind":"InstallRoot","path":"D:\\Apps\\OutsideApp"}]}')
     $resPreSnap = @(Resolve-ForceInstallDirs -FpPath $fpPre -App $null -Main ([pscustomobject]@{ loc = 'C:\Program Files\PreExistingApp' }) -Snap0Path $snap0Gz)
     $resNewSnap = @(Resolve-ForceInstallDirs -FpPath $fpTmp -App $null -Main ([pscustomobject]@{ loc = 'C:\Program Files\Notepad++' }) -Snap0Path $snap0Gz)
+    $resOutside = @(Resolve-ForceInstallDirs -FpPath $fpOutside -App $null -Main ([pscustomobject]@{ loc = 'D:\Apps\OutsideApp' }) -Snap0Path $snap0Gz)
+    $resBadSnap = @(Resolve-ForceInstallDirs -FpPath $fpTmp -App $null -Main ([pscustomobject]@{ loc = 'C:\Program Files\Notepad++' }) -Snap0Path $snap0Zero)
     $resPreList = @(Resolve-ForceInstallDirs -FpPath $fpTmp -App $null -Main ([pscustomobject]@{ loc = 'C:\Program Files\Notepad++' }) -PreExistingDirs @('C:\Program Files\Notepad++'))
-    Check 'R3 M1: Resolve-ForceInstallDirs refuses dirs present in snap0 or PreExistingDirs while allowing newly-created dirs' (
-        $resPreSnap.Count -eq 0 -and $resNewSnap.Count -eq 1 -and $resNewSnap[0] -ceq 'C:\Program Files\Notepad++' -and $resPreList.Count -eq 0
+    Check 'R3 M1 + R4: Resolve-ForceInstallDirs refuses pre-existing, outside-#roots, and corrupt-snap0 dirs while allowing newly-created dirs under #roots' (
+        $resPreSnap.Count -eq 0 -and $resNewSnap.Count -eq 1 -and $resNewSnap[0] -ceq 'C:\Program Files\Notepad++' -and
+        $resOutside.Count -eq 0 -and $resBadSnap.Count -eq 0 -and $resPreList.Count -eq 0
     )
+    # Verify single-pass streaming: Resolve-ForceInstallDirs invokes Read-Snap0DirIndex once for multiple candidates.
+    $fpMulti = Join-Path $Work 'fp-multi.json'
+    [IO.File]::WriteAllText($fpMulti, '{"roots":[{"kind":"InstallRoot","path":"C:\\Program Files\\Notepad++"},{"kind":"InstallRoot","path":"C:\\Program Files\\Notepad++\\plugins"}]}')
+    $snapReads = 0
+    $origRead = (Get-Item Function:\Read-Snap0DirIndex).ScriptBlock
+    try {
+        function Read-Snap0DirIndex([string]$Snap0Path, [string[]]$CandidateDirs = @()) {
+            $script:r4SnapReads++
+            & $origRead $Snap0Path $CandidateDirs
+        }
+        $script:r4SnapReads = 0
+        $resMulti = @(Resolve-ForceInstallDirs -FpPath $fpMulti -App $null -Main ([pscustomobject]@{ loc = 'C:\Program Files\Notepad++' }) -Snap0Path $snap0Gz)
+        $snapReads = $script:r4SnapReads
+    } finally {
+        Set-Item Function:\Read-Snap0DirIndex -Value $origRead
+    }
+    Check 'R4: Resolve-ForceInstallDirs reads snap0 only ONCE across multiple candidate dirs' ($snapReads -eq 1 -and $resMulti.Count -eq 2) "reads=$snapReads count=$($resMulti.Count)"
     Check 'R3 M1: run-app.ps1 passes snap0 to Get-ForceInstallDirs' ($raText.Contains('snap-$Run-0.tsv.gz') -and $raText.Contains('Get-ForceInstallDirs $FpFile $e.app $main $snap0File'))
 
     # R3 Low 2: rig.ps1 refuses -Flow force -NoUninstaller without a rig-exec engine (in Invoke-Campaign and Invoke-Run).

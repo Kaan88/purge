@@ -2140,10 +2140,10 @@ function Test-ForceSafeInstallDir([string]$Path) {
     $rawNoTrail = $raw.TrimEnd('\')
     if ($rawNoTrail -notmatch '^[A-Za-z]:\\.+') { return $false }
     # Reject empty segments (double backslash), '.', '..', leading/trailing spaces, trailing dots,
-    # unresolved 8.3 short names ('~<digit>'), and DOS device names (CON, PRN, AUX, NUL, COM1..9, LPT1..9).
+    # unresolved 8.3 short names ('~<digit>'), and DOS device names (CON, PRN, AUX, NUL, COM0..9, LPT0..9).
     $dosDevices = @('CON', 'PRN', 'AUX', 'NUL', 'CLOCK$', 'CONIN$', 'CONOUT$',
-                    'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
-                    'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9')
+                    'COM0', 'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
+                    'LPT0', 'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9')
     $rawSegs = @($rawNoTrail.Split('\'))
     if ($rawSegs.Count -lt 3) { return $false }
     for ($i = 1; $i -lt $rawSegs.Count; $i++) {
@@ -2256,34 +2256,127 @@ function Test-ForceSafeInstallDir([string]$Path) {
     $false
 }
 
-# Pure / streaming check (review R3 M1): returns $true if $DirPath already existed as a 'D' record in snap0 (.tsv or .tsv.gz).
-# Fails closed ($true = treat as pre-existing) if $Snap0Path is non-empty and unreadable.
-function Test-DirInSnap0([string]$Snap0Path, [string]$DirPath) {
-    if ([string]::IsNullOrWhiteSpace($Snap0Path) -or [string]::IsNullOrWhiteSpace($DirPath)) { return $false }
-    if (-not (Test-Path -LiteralPath $Snap0Path -PathType Leaf)) { return $true }
-    $want = 'D' + "`t" + $DirPath.TrimEnd('\').Replace('\', '\\') + "`t"
+# Pure helper matching vm/rigtool/src/escape.rs unescape().
+function ConvertFrom-SnapField([string]$S) {
+    if ([string]::IsNullOrEmpty($S) -or -not $S.Contains('\')) { return $S }
+    $sb = New-Object System.Text.StringBuilder($S.Length)
+    for ($i = 0; $i -lt $S.Length; $i++) {
+        $ch = $S[$i]
+        if ($ch -eq '\' -and ($i + 1) -lt $S.Length) {
+            $nx = $S[++$i]
+            switch ($nx) {
+                '\' { [void]$sb.Append('\') }
+                't' { [void]$sb.Append("`t") }
+                'n' { [void]$sb.Append("`n") }
+                'r' { [void]$sb.Append("`r") }
+                '0' { [void]$sb.Append([char]0) }
+                default { [void]$sb.Append('\'); [void]$sb.Append($nx) }
+            }
+        } else {
+            [void]$sb.Append($ch)
+        }
+    }
+    $sb.ToString()
+}
+
+# Pure: true iff $DirPath lies at or below one of the snapshot's recursive (non-@1) filesystem roots.
+function Test-DirCoveredBySnap0Roots([string[]]$RecursiveRoots, [string]$DirPath) {
+    if (-not $RecursiveRoots -or [string]::IsNullOrWhiteSpace($DirPath)) { return $false }
+    $norm = $DirPath.TrimEnd('\')
+    foreach ($r in @($RecursiveRoots)) {
+        if ([string]::IsNullOrWhiteSpace("$r")) { continue }
+        $rn = "$r".TrimEnd('\')
+        if (($norm -ieq $rn) -or $norm.StartsWith($rn + '\', [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    $false
+}
+
+# Single-pass fail-closed reader for snap0 (.tsv or .tsv.gz; review R4):
+# Validates non-empty file, '#purge-snap ' header on line 1, '#roots' line with >= 1 recursive FS root,
+# valid UTF-8 / gzip stream, and record structure to EOF. Collects D-records matching $CandidateDirs (or all D-records
+# when $CandidateDirs is empty) in ONE pass so Resolve-ForceInstallDirs never re-streams snap0 per candidate.
+function Read-Snap0DirIndex([string]$Snap0Path, [string[]]$CandidateDirs = @()) {
+    $fail = [pscustomobject]@{ ok = $false; recursive_roots = @(); dirs = (New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)) }
+    if ([string]::IsNullOrWhiteSpace($Snap0Path) -or -not (Test-Path -LiteralPath $Snap0Path -PathType Leaf)) { return $fail }
+    try { if ((Get-Item -LiteralPath $Snap0Path).Length -le 0) { return $fail } } catch { return $fail }
+
+    $wantSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($cd in @($CandidateDirs)) {
+        if (-not [string]::IsNullOrWhiteSpace("$cd")) { [void]$wantSet.Add("$cd".TrimEnd('\')) }
+    }
+    $recRoots = New-Object 'System.Collections.Generic.List[string]'
+    $dirs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $sawRoots = $false
     $fs = $null; $gz = $null; $sr = $null
     try {
         $fs = [IO.File]::OpenRead($Snap0Path)
         $b0 = $fs.ReadByte(); $b1 = $fs.ReadByte()
+        if ($b0 -lt 0 -or $b1 -lt 0) { return $fail }
         $fs.Position = 0
+        $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
         if ($b0 -eq 0x1F -and $b1 -eq 0x8B) {
             $gz = New-Object System.IO.Compression.GZipStream($fs, [System.IO.Compression.CompressionMode]::Decompress)
-            $sr = New-Object System.IO.StreamReader($gz, [System.Text.Encoding]::UTF8)
+            $sr = New-Object System.IO.StreamReader($gz, $strictUtf8)
         } else {
-            $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
+            $sr = New-Object System.IO.StreamReader($fs, $strictUtf8)
         }
+        $first = $sr.ReadLine()
+        if ($null -eq $first) { return $fail }
+        $first = $first.TrimEnd("`r")
+        if (-not $first.StartsWith('#purge-snap ', [StringComparison]::Ordinal)) { return $fail }
         while ($null -ne ($line = $sr.ReadLine())) {
-            if ($line.StartsWith($want, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+            $line = $line.TrimEnd("`r")
+            if ($line.Length -eq 0) { continue }
+            if ($line.StartsWith('#')) {
+                if ($line.StartsWith("#roots`t", [StringComparison]::Ordinal)) {
+                    $sawRoots = $true
+                    $parts = $line.Split("`t")
+                    for ($i = 1; $i -lt $parts.Count; $i++) {
+                        $u = ConvertFrom-SnapField $parts[$i]
+                        # Skip depth-1 (@1) roots and registry roots; only recursive FS roots cover arbitrary subdirs.
+                        if (-not $u -or $u.EndsWith('@1')) { continue }
+                        if ($u -match '^[A-Za-z]:($|\\)') {
+                            [void]$recRoots.Add($u.TrimEnd('\'))
+                        }
+                    }
+                }
+                continue
+            }
+            $parts = $line.Split("`t")
+            switch -CaseSensitive ($parts[0]) {
+                'D' {
+                    if ($parts.Count -lt 5) { return $fail }
+                    $dp = (ConvertFrom-SnapField $parts[1]).TrimEnd('\')
+                    if ($wantSet.Count -eq 0 -or $wantSet.Contains($dp)) { [void]$dirs.Add($dp) }
+                }
+                'F' { if ($parts.Count -lt 6) { return $fail } }
+                'K' { if ($parts.Count -lt 5) { return $fail } }
+                'V' { if ($parts.Count -lt 6) { return $fail } }
+                default { return $fail }
+            }
         }
-        return $false
+        if (-not $sawRoots -or $recRoots.Count -eq 0) { return $fail }
+        return [pscustomobject]@{ ok = $true; recursive_roots = @($recRoots | Select-Object -Unique); dirs = $dirs }
     } catch {
-        return $true
+        return $fail
     } finally {
         if ($sr) { $sr.Dispose() }
         if ($gz) { $gz.Dispose() }
         if ($fs) { $fs.Dispose() }
     }
+}
+
+# Pure / fail-closed check (reviews R3 M1, R4): returns $true (treat as pre-existing -> refuse deletion) if
+# snap0 is missing, 0-byte, corrupt, lacks '#purge-snap ' header or '#roots', $DirPath lies outside snap0's
+# recursive roots, or $DirPath appears as a 'D' record in snap0.
+function Test-DirInSnap0([string]$Snap0Path, [string]$DirPath) {
+    if ([string]::IsNullOrWhiteSpace($Snap0Path)) { return $false }
+    if ([string]::IsNullOrWhiteSpace($DirPath)) { return $true }
+    $norm = $DirPath.TrimEnd('\')
+    $idx = Read-Snap0DirIndex $Snap0Path @($norm)
+    if (-not $idx.ok) { return $true }
+    if (-not (Test-DirCoveredBySnap0Roots $idx.recursive_roots $norm)) { return $true }
+    $idx.dirs.Contains($norm)
 }
 
 # Captures existing directories (depth 1..3) under allowed app-install parents BEFORE install (for m4-app-crash.ps1, R3 M1).
@@ -2313,10 +2406,11 @@ function Get-PreInstallDirSet {
     @($set | Select-Object -Unique)
 }
 
-# Resolves ONLY the app's own validated install directory(ies) for -Flow force / crash force setup (reviews H1, R3 M1).
+# Resolves ONLY the app's own validated install directory(ies) for -Flow force / crash force setup (reviews H1, R3 M1, R4).
 # If an anchor directory is known from $Main.loc or $App.launch, fp.json InstallRoot entries are restricted to
 # paths equal to, inside, or a safe ancestor of that anchor (never unrelated roots).
-# When $Snap0Path or $PreExistingDirs is supplied, any directory that already existed before install is refused.
+# When $Snap0Path or $PreExistingDirs is supplied, any directory that already existed before install (or lies outside
+# snap0's recursive #roots, or if snap0 is corrupt) is refused. Reads snap0 at most ONCE per call.
 function Resolve-ForceInstallDirs {
     param(
         [string]$FpPath,
@@ -2328,12 +2422,6 @@ function Resolve-ForceInstallDirs {
     $preSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($pd in @($PreExistingDirs)) {
         if ($pd) { [void]$preSet.Add("$pd".TrimEnd('\')) }
-    }
-    $existedBefore = {
-        param([string]$Norm)
-        if ($preSet.Count -gt 0 -and $preSet.Contains($Norm)) { return $true }
-        if ($Snap0Path -and (Test-DirInSnap0 $Snap0Path $Norm)) { return $true }
-        $false
     }
     $anchor = ''
     if ($Main -and "$($Main.loc)".Trim() -and (Test-ForceSafeInstallDir "$($Main.loc)")) {
@@ -2354,23 +2442,33 @@ function Resolve-ForceInstallDirs {
             $Norm.StartsWith($anchor + '\', [StringComparison]::OrdinalIgnoreCase) -or
             $anchor.StartsWith($Norm + '\', [StringComparison]::OrdinalIgnoreCase)
     }
-    $dirs = New-Object System.Collections.ArrayList
-    $add = {
+    $cands = New-Object System.Collections.ArrayList
+    $addCand = {
         param([string]$Cand)
         if (-not (Test-ForceSafeInstallDir $Cand)) { return }
         $norm = [IO.Path]::GetFullPath($Cand.Trim().Trim('"').TrimEnd('\')).TrimEnd('\')
-        if (& $existedBefore $norm) { return }
+        if ($preSet.Count -gt 0 -and $preSet.Contains($norm)) { return }
         if (-not (& $matchesAnchor $norm)) { return }
-        if (@($dirs | Where-Object { $_ -ieq $norm }).Count -eq 0) { [void]$dirs.Add($norm) }
+        if (@($cands | Where-Object { $_ -ieq $norm }).Count -eq 0) { [void]$cands.Add($norm) }
     }
     if ($FpPath -and (Test-Path -LiteralPath $FpPath -PathType Leaf)) {
         try {
             $fp = [IO.File]::ReadAllText($FpPath) | ConvertFrom-Json
             foreach ($r in @($fp.roots)) {
-                if ($r -and "$($r.kind)" -eq 'InstallRoot' -and "$($r.path)") { & $add "$($r.path)" }
+                if ($r -and "$($r.kind)" -eq 'InstallRoot' -and "$($r.path)") { & $addCand "$($r.path)" }
             }
         } catch { }
     }
-    if ($dirs.Count -eq 0 -and $anchor) { & $add $anchor }
-    @($dirs)
+    if ($cands.Count -eq 0 -and $anchor) { & $addCand $anchor }
+    if (-not $cands.Count) { return @() }
+    if ($Snap0Path) {
+        # Single streaming pass over snap0 for all candidates (review R4); fails closed on bad snap0 or root outside #roots.
+        $snapIdx = Read-Snap0DirIndex $Snap0Path @($cands)
+        if (-not $snapIdx.ok) { return @() }
+        $kept = @($cands | Where-Object {
+            (Test-DirCoveredBySnap0Roots $snapIdx.recursive_roots $_) -and (-not $snapIdx.dirs.Contains($_))
+        })
+        return @($kept)
+    }
+    @($cands)
 }
