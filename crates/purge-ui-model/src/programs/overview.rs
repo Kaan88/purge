@@ -263,6 +263,25 @@ pub struct AttentionRow {
     pub button: Option<AttentionButton>,
     /// Whether Dismiss can be pressed.
     pub can_dismiss: bool,
+    /// Whether this row is selected (removed-outside-Purge rows only).
+    pub selected: bool,
+}
+
+/// Bulk selection state for the removed-outside-Purge rows inside "Needs attention".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedBulkView {
+    /// How many removed rows are selected.
+    pub selected_count: usize,
+    /// How many selected removed rows are currently hidden behind "Show all".
+    pub hidden_selected_count: usize,
+    /// How many removed rows can currently be selected and dismissed.
+    pub dismissable_count: usize,
+    /// Whether every dismissable removed row is selected.
+    pub all_selected: bool,
+    /// "Dismiss selected", "Dismiss selected (N)", or "Dismiss selected (N · M hidden)".
+    pub dismiss_label: String,
+    /// Whether "Dismiss selected" can be pressed (`selected_count > 0`).
+    pub can_dismiss: bool,
 }
 
 /// The "Needs attention" group, first inside the list.
@@ -275,6 +294,8 @@ pub struct AttentionView {
     /// "Show all 7" while some are not shown, "Show fewer" once all are and more than
     /// [`MAX_ATTENTION`] are.
     pub more: Option<String>,
+    /// Bulk selection controls when at least one removed-outside-Purge row is present.
+    pub removed_bulk: Option<RemovedBulkView>,
 }
 
 /// How many rows the group shows before "Show all".
@@ -320,6 +341,7 @@ pub fn attention(
                 stop: r.button_text == super::strings::removed::STOP,
             }),
             can_dismiss: r.can_dismiss,
+            selected: r.selected,
         });
     }
     for p in retention.iter().filter(|p| !dismissed.contains(&p.name)) {
@@ -335,6 +357,7 @@ pub fn attention(
                 stop: false,
             }),
             can_dismiss: true,
+            selected: false,
         });
     }
     if rows.is_empty() {
@@ -355,10 +378,19 @@ pub fn attention(
     if !show_all {
         rows.truncate(MAX_ATTENTION);
     }
+    let removed_bulk = removed.filter(|g| g.total > 0).map(|g| RemovedBulkView {
+        selected_count: g.selected_count,
+        hidden_selected_count: g.hidden_selected_count,
+        dismissable_count: g.dismissable_count,
+        all_selected: g.all_selected,
+        dismiss_label: g.dismiss_selected_label.clone(),
+        can_dismiss: g.can_dismiss_selected,
+    });
     Some(AttentionView {
         label: text::attention_label(total),
         rows,
         more,
+        removed_bulk,
     })
 }
 
@@ -382,6 +414,7 @@ mod tests {
             can_check: true,
             check_hint: None,
             can_dismiss: true,
+            selected: false,
         }
     }
 
@@ -392,6 +425,12 @@ mod tests {
                 .map(|k| removed_row(&format!("P{k}"), &format!("Program {k}"), k == 0))
                 .collect(),
             total: n,
+            selected_count: 0,
+            hidden_selected_count: 0,
+            dismissable_count: n,
+            all_selected: false,
+            dismiss_selected_label: crate::programs::strings::removed::dismiss_selected(0, 0),
+            can_dismiss_selected: false,
         }
     }
 
