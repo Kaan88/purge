@@ -508,6 +508,83 @@ fn inventory_forget_keeps_a_program_purge_dealt_with_out_of_the_changes() {
 }
 
 #[test]
+fn inventory_changes_pairs_an_msi_update_and_still_reports_a_real_removal() {
+    let local = scratch("updates-local");
+    let store = scratch("updates-store");
+    let old_prod = "{11111111-2222-3333-4444-555555555555}";
+    let new_prod = "{66666666-7777-8888-9999-AAAAAAAAAAAA}";
+    let upg = "{BBBBBBBB-CCCC-DDDD-EEEE-FFFFFFFFFFFF}";
+    let packed_upg = purge_win::msi::pack_guid(upg).unwrap();
+
+    // Session 1: programs.list stores publisher + upgrade_code in inventory.json.
+    let mut fx1 = machine();
+    let old_key = format!(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{old_prod}");
+    fx1.set_value(
+        &old_key,
+        "DisplayName",
+        RegData::from_sz("Acme Runtime 1.0.0"),
+    );
+    fx1.set_value(&old_key, "Publisher", RegData::from_sz("Acme Corp"));
+    fx1.set_value(&old_key, "WindowsInstaller", RegData::from_dword(1));
+    fx1.set_value(
+        &format!(r"HKLM\SOFTWARE\Classes\Installer\UpgradeCodes\{packed_upg}"),
+        &purge_win::msi::pack_guid(old_prod).unwrap(),
+        RegData::from_sz(""),
+    );
+    let gone_key = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\RemovedApp";
+    fx1.set_value(gone_key, "DisplayName", RegData::from_sz("Removed App"));
+    fx1.set_value(gone_key, "Publisher", RegData::from_sz("Other Co"));
+
+    let _ = run_requests(
+        &fx1,
+        Some(&local),
+        &store,
+        &[json!({"jsonrpc": "2.0", "id": 1, "method": "programs.list"})],
+    );
+    let stored: Value =
+        serde_json::from_str(&std::fs::read_to_string(local.join("inventory.json")).unwrap())
+            .unwrap();
+    let stored_old = stored["programs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["program_id"] == format!("HKLM|64|{old_prod}"))
+        .expect("old MSI stored");
+    assert_eq!(stored_old["publisher"], "Acme Corp");
+    assert_eq!(stored_old["upgrade_code"], upg);
+
+    // Session 2: old_prod updated to new_prod (same UpgradeCode), while RemovedApp was removed.
+    let mut fx2 = machine();
+    let new_key = format!(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{new_prod}");
+    fx2.set_value(
+        &new_key,
+        "DisplayName",
+        RegData::from_sz("Acme Runtime 2.0.0"),
+    );
+    fx2.set_value(&new_key, "Publisher", RegData::from_sz("Acme Corp"));
+    fx2.set_value(&new_key, "WindowsInstaller", RegData::from_dword(1));
+    fx2.set_value(
+        &format!(r"HKLM\SOFTWARE\Classes\Installer\UpgradeCodes\{packed_upg}"),
+        &purge_win::msi::pack_guid(new_prod).unwrap(),
+        RegData::from_sz(""),
+    );
+
+    let (lines, _) = run_requests(
+        &fx2,
+        Some(&local),
+        &store,
+        &[json!({"jsonrpc": "2.0", "id": 1, "method": "inventory.changes"})],
+    );
+    let disappeared: Vec<&str> = response(&lines, 1)["result"]["disappeared"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["program_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(disappeared, ["HKLM|64|RemovedApp"]);
+}
+
+#[test]
 fn history_index_reads_sessions_and_the_cap_per_volume() {
     let fx = machine();
     let store = scratch("history-store");

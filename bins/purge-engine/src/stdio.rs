@@ -137,31 +137,43 @@ impl StoredList {
 
 const NIL_GUID: &str = "{00000000-0000-0000-0000-000000000000}";
 
-/// Returns the trimmed, upper-case `{GUID}` when `code` is a valid non-nil braced GUID.
-fn valid_upgrade_guid(code: Option<&str>) -> Option<String> {
-    let s = code?.trim();
-    let bytes = s.as_bytes();
-    if bytes.len() != 38 || bytes[0] != b'{' || bytes[37] != b'}' {
+/// Normalizes a braced `{8-4-4-4-12}` or unbraced `8-4-4-4-12` GUID to upper-case braced form.
+fn canonical_guid(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let inner = match s.as_bytes() {
+        [b'{', .., b'}'] => &s[1..s.len() - 1],
+        _ => s,
+    };
+    let bytes = inner.as_bytes();
+    if bytes.len() != 36 {
         return None;
     }
-    let hex_ranges = [(1..9), (10..14), (15..19), (20..24), (25..37)];
-    let dash_pos = [9, 14, 19, 24];
+    let dash_pos = [8, 13, 18, 23];
     if !dash_pos.iter().all(|&i| bytes[i] == b'-') {
         return None;
     }
+    let hex_ranges = [(0..8), (9..13), (14..18), (19..23), (24..36)];
     if !hex_ranges
         .iter()
         .all(|r| bytes[r.clone()].iter().all(u8::is_ascii_hexdigit))
     {
         return None;
     }
-    let upper = s.to_ascii_uppercase();
-    (upper != NIL_GUID).then_some(upper)
+    Some(format!("{{{}}}", inner.to_ascii_uppercase()))
+}
+
+/// Returns the canonical upper-case braced `{GUID}` when `code` is a valid non-nil GUID.
+fn valid_upgrade_guid(code: Option<&str>) -> Option<String> {
+    let guid = canonical_guid(code?)?;
+    (guid != NIL_GUID).then_some(guid)
 }
 
 fn normalized_raw_upgrade_code(code: Option<&str>) -> Option<String> {
     let trimmed = code?.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_ascii_uppercase())
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(canonical_guid(trimmed).unwrap_or_else(|| trimmed.to_ascii_uppercase()))
 }
 
 fn normalized_publisher(publisher: Option<&str>) -> Option<String> {
@@ -181,9 +193,13 @@ fn same_scope(a: &ProgramId, b: &ProgramId) -> bool {
 }
 
 /// If `raw` is a 3+ part version token (e.g. `10.0.404`, `14.51.36247`, `21.0.13+9`, `v2.4.0`),
-/// returns its major number (e.g. `"10"`, `"14"`, `"21"`, `"2"`) so side-by-side major lines
-/// (like `.NET 8.0.x` vs `10.0.x`) never collide, while 2-part tokens (like `Python 3.12` vs
-/// `3.13` or `USB 3.0` vs `2.0`) are left intact.
+/// returns its major number (e.g. `"10"`, `"14"`, `"21"`, `"2"`).
+///
+/// Keeping the major number prevents cross-major pairing (e.g. `.NET 8.0.x` vs `10.0.x`) while
+/// still allowing same-major minor bumps (e.g. Visual C++ `14.51.x` -> `14.52.x`) to pair on
+/// legacy stored lists. Same-major 3-part side-by-side lines (e.g. `Python 3.12.1` vs `3.13.0`)
+/// rely on their distinct MSI/Burn upgrade codes to block pairing in pass 2; 2-part tokens (e.g.
+/// `Python 3.12` vs `3.13` or `USB 3.0` vs `2.0`) are left intact.
 fn version_token_major(raw: &str) -> Option<&str> {
     let s = raw.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':'));
     let s = match s.as_bytes() {
@@ -1806,5 +1822,111 @@ mod tests {
         let list = stored_entries(vec![old], &[]);
         let (changes, _) = compare(Some(&list), &[new]);
         assert!(gone(&changes).is_empty());
+    }
+
+    #[test]
+    fn braced_and_unbraced_upgrade_codes_are_treated_as_equal() {
+        let old = full_program(
+            "old-msi",
+            "Acme Widget 1.0.0",
+            Some("Acme"),
+            Some("{11111111-2222-3333-4444-555555555555}"),
+        );
+        let new = full_program(
+            "new-msi",
+            "Acme Widget Renamed 2.0.0",
+            Some("Acme"),
+            Some("11111111-2222-3333-4444-555555555555"),
+        );
+        let list = stored_entries(vec![old], &[]);
+        let (changes, _) = compare(Some(&list), &[new]);
+        assert!(gone(&changes).is_empty());
+    }
+
+    #[test]
+    fn python_3_part_same_major_tradeoff_is_pinned() {
+        let pub_py = Some("Python Software Foundation");
+        // Without upgrade codes, major-only normalization pairs 3.12.1 -> 3.13.0 (documented trade-off
+        // so VC++ 14.51 -> 14.52 legacy rows still pair).
+        let old_no_code = vec![full_program(
+            "py-312-1",
+            "Python 3.12.1 (64-bit)",
+            pub_py,
+            None,
+        )];
+        let new_no_code = vec![full_program(
+            "py-313-0",
+            "Python 3.13.0 (64-bit)",
+            pub_py,
+            None,
+        )];
+        let list = stored_entries(old_no_code, &[]);
+        let (changes, _) = compare(Some(&list), &new_no_code);
+        assert!(gone(&changes).is_empty());
+    }
+
+    #[test]
+    fn nil_and_malformed_upgrade_codes_are_rejected_in_pass_1() {
+        let old = vec![
+            full_program("nil-old", "Alpha 1.0.0", Some("Acme"), Some(NIL_GUID)),
+            full_program(
+                "bad-old",
+                "Gamma 1.0.0",
+                Some("Acme"),
+                Some("not-a-valid-guid"),
+            ),
+        ];
+        let new = vec![
+            full_program("nil-new", "Beta 1.0.0", Some("Acme"), Some(NIL_GUID)),
+            full_program(
+                "bad-new",
+                "Delta 1.0.0",
+                Some("Acme"),
+                Some("not-a-valid-guid"),
+            ),
+        ];
+        let list = stored_entries(old, &[]);
+        let (changes, _) = compare(Some(&list), &new);
+        assert_eq!(
+            gone(&changes),
+            [id("bad-old").to_string(), id("nil-old").to_string()]
+        );
+    }
+
+    #[test]
+    fn handled_entry_does_not_steal_successor_from_unhandled_entry() {
+        let code = Some("{11111111-2222-3333-4444-555555555555}");
+        let old_handled = full_program("aaa-handled", "Acme 1.0.0", Some("Acme"), code);
+        let old_unhandled = full_program("zzz-unhandled", "Acme 1.0.1", Some("Acme"), code);
+        let new = full_program("new-acme", "Acme 1.0.2", Some("Acme"), code);
+
+        let list = stored_entries(vec![old_handled, old_unhandled], &["aaa-handled"]);
+        let (changes, _) = compare(Some(&list), &[new]);
+        assert!(gone(&changes).is_empty());
+    }
+
+    #[test]
+    fn stored_list_deserializes_with_v1_1_0_program_ref_shape() {
+        #[derive(Deserialize)]
+        struct V110StoredList {
+            schema: String,
+            programs: Vec<ProgramRef>,
+        }
+
+        let list = stored_entries(
+            vec![full_program(
+                "msi-app",
+                "Acme 1.0.0",
+                Some("Acme"),
+                Some("{11111111-2222-3333-4444-555555555555}"),
+            )],
+            &[],
+        );
+        let json = serde_json::to_string(&list).unwrap();
+        let v110: V110StoredList = serde_json::from_str(&json).unwrap();
+        assert_eq!(v110.schema, STORED_LIST_SCHEMA);
+        assert_eq!(v110.programs.len(), 1);
+        assert_eq!(v110.programs[0].program_id, id("msi-app"));
+        assert_eq!(v110.programs[0].name, "Acme 1.0.0");
     }
 }

@@ -217,8 +217,17 @@ pub fn enumerate(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    let machine_upgrade_codes =
-        read_upgrade_code_map(reg, r"HKLM\SOFTWARE\Classes\Installer\UpgradeCodes");
+    let mut machine_upgrade_codes = HashMap::new();
+    read_upgrade_code_map_into(
+        reg,
+        r"HKLM\SOFTWARE\Classes\Installer\UpgradeCodes",
+        &mut machine_upgrade_codes,
+    );
+    read_upgrade_code_map_into(
+        reg,
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UpgradeCodes",
+        &mut machine_upgrade_codes,
+    );
     let mut user_upgrade_codes: HashMap<String, HashMap<String, String>> = HashMap::new();
 
     for root in &roots {
@@ -242,14 +251,20 @@ pub fn enumerate(
                 .as_deref()
                 .is_some_and(|me| me.eq_ignore_ascii_case(sid)),
         };
-        let upgrade_codes = match &root.sid {
-            None => &machine_upgrade_codes,
-            Some(sid) => user_upgrade_codes.entry(sid.clone()).or_insert_with(|| {
-                read_upgrade_code_map(
-                    reg,
-                    &format!(r"HKU\{sid}\Software\Microsoft\Installer\UpgradeCodes"),
-                )
-            }),
+        let (primary_codes, fallback_codes) = match &root.sid {
+            None => (Some(&machine_upgrade_codes), None),
+            Some(sid) => {
+                let user_map = user_upgrade_codes.entry(sid.clone()).or_insert_with(|| {
+                    let mut map = HashMap::new();
+                    read_upgrade_code_map_into(
+                        reg,
+                        &format!(r"HKU\{sid}\Software\Microsoft\Installer\UpgradeCodes"),
+                        &mut map,
+                    );
+                    map
+                });
+                (Some(&*user_map), Some(&machine_upgrade_codes))
+            }
         };
         for name in names {
             let id = match root.program_id(&name) {
@@ -271,7 +286,8 @@ pub fn enumerate(
                 id,
                 expand.then_some(&env),
                 opts,
-                Some(upgrade_codes),
+                primary_codes,
+                fallback_codes,
             );
             scan.entries.push(entry);
             scan.warnings.extend(warnings);
@@ -280,12 +296,15 @@ pub fn enumerate(
     scan
 }
 
-/// Maps packed MSI ProductCode (32 upper-case hex chars) -> unpacked `{UPGRADE_GUID}` from a
-/// Windows Installer `UpgradeCodes` key.
-fn read_upgrade_code_map(reg: &dyn RegistrySource, base: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
+/// Inserts packed MSI ProductCode (32 upper-case hex chars) -> unpacked `{UPGRADE_GUID}` entries
+/// from a Windows Installer `UpgradeCodes` key into `map` without overwriting existing entries.
+fn read_upgrade_code_map_into(
+    reg: &dyn RegistrySource,
+    base: &str,
+    map: &mut HashMap<String, String>,
+) {
     let Ok(subkeys) = reg.subkeys(base) else {
-        return map;
+        return;
     };
     for packed_upgrade in subkeys {
         let Some(upgrade_guid) = purge_win::msi::unpack_guid(&packed_upgrade) else {
@@ -302,11 +321,13 @@ fn read_upgrade_code_map(reg: &dyn RegistrySource, base: &str) -> HashMap<String
             }
         }
     }
-    map
 }
 
 /// Reads one Uninstall key into an entry. `id` names the key; paths in it are expanded with the options'
 /// environment when the key is `HKLM` or the interactive user's.
+///
+/// Unlike [`enumerate`], this single-key helper does not resolve Windows Installer `UpgradeCodes`
+/// registry mappings; `upgrade_code` is populated only from values on the Uninstall key itself.
 pub fn read_entry(
     reg: &dyn RegistrySource,
     fs: &dyn FileSystemSource,
@@ -325,7 +346,7 @@ pub fn read_entry(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    read_entry_with(reg, fs, id, expand.then_some(&env), opts, None)
+    read_entry_with(reg, fs, id, expand.then_some(&env), opts, None, None)
 }
 
 /// The values of one key, looked up by name case-insensitively.
@@ -382,7 +403,8 @@ fn read_entry_with(
     id: ProgramId,
     env: Option<&EnvMap>,
     opts: &ArpOptions,
-    upgrade_codes: Option<&HashMap<String, String>>,
+    primary_upgrade_codes: Option<&HashMap<String, String>>,
+    fallback_upgrade_codes: Option<&HashMap<String, String>>,
 ) -> (InventoryEntry, Vec<InventoryWarning>) {
     let key_path = id.key_path();
     let mut warnings = Vec::new();
@@ -438,10 +460,12 @@ fn read_entry_with(
     let upgrade_code = match detection.kind {
         purge_model::InstallerKind::Burn => values.first_string("BundleUpgradeCode"),
         _ => values.first_string("UpgradeCode").or_else(|| {
-            let map = upgrade_codes?;
             let product_code = detection.product_code.as_deref()?;
             let packed = purge_win::msi::pack_guid(product_code)?;
-            map.get(&packed).cloned()
+            primary_upgrade_codes
+                .and_then(|m| m.get(&packed))
+                .or_else(|| fallback_upgrade_codes.and_then(|m| m.get(&packed)))
+                .cloned()
         }),
     };
 
@@ -855,6 +879,52 @@ mod tests {
             .unwrap();
         assert_eq!(u.installer_kind, InstallerKind::Msi);
         assert_eq!(u.upgrade_code.as_deref(), Some(upg_u));
+    }
+
+    #[test]
+    fn msi_upgrade_code_reads_current_version_and_user_managed_fallback() {
+        let mut f = Fixture::new();
+
+        // Machine MSI registered only under CurrentVersion\Installer\UpgradeCodes (e.g. Python).
+        let prod_cv = "{11111111-AAAA-BBBB-CCCC-222222222222}";
+        let upg_cv = "{33333333-DDDD-EEEE-FFFF-444444444444}";
+        let key_cv = format!(r"{HKLM64}\{prod_cv}");
+        f.set_value(&key_cv, "DisplayName", RegData::from_sz("Machine CV MSI"));
+        f.set_value(&key_cv, "WindowsInstaller", RegData::from_dword(1));
+        f.set_value(
+            &format!(
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UpgradeCodes\{}",
+                purge_win::msi::pack_guid(upg_cv).unwrap()
+            ),
+            &purge_win::msi::pack_guid(prod_cv).unwrap(),
+            RegData::from_sz(""),
+        );
+
+        // Per-user-managed MSI: Uninstall key in HKU, UpgradeCode registered in HKLM.
+        let prod_um = "{55555555-1111-2222-3333-666666666666}";
+        let upg_um = "{77777777-4444-5555-6666-888888888888}";
+        let key_um = format!(r"{}\{prod_um}", hku(SID));
+        f.set_value(&key_um, "DisplayName", RegData::from_sz("User Managed MSI"));
+        f.set_value(&key_um, "WindowsInstaller", RegData::from_dword(1));
+        f.set_value(
+            &format!(
+                r"HKLM\SOFTWARE\Classes\Installer\UpgradeCodes\{}",
+                purge_win::msi::pack_guid(upg_um).unwrap()
+            ),
+            &purge_win::msi::pack_guid(prod_um).unwrap(),
+            RegData::from_sz(""),
+        );
+
+        let scan = enumerate(&f, &f, &opts());
+        let cv = by_id(&scan, &format!("HKLM|64|{prod_cv}"));
+        assert_eq!(cv.upgrade_code.as_deref(), Some(upg_cv));
+
+        let um = scan
+            .entries
+            .iter()
+            .find(|e| e.display_name == "User Managed MSI")
+            .unwrap();
+        assert_eq!(um.upgrade_code.as_deref(), Some(upg_um));
     }
 
     #[test]
