@@ -1550,6 +1550,21 @@ enum ListRow {
     Weak { hidden: usize },
 }
 
+/// Hover and press state for a Leftovers row or group header paired with its checkbox, so the
+/// row fill stays steady while the pointer moves over the checkbox (same pattern as
+/// `screens::programs` removed rows). The pressed fill shows only while the pointer remains over
+/// the exact control that was pressed (a release on the other half activates neither).
+fn row_fill_state(
+    hover: Option<Id>,
+    pressed: Option<Id>,
+    row: Id,
+    tick: Option<Id>,
+) -> (bool, bool) {
+    let hot = hover == Some(row) || tick.is_some_and(|t| hover == Some(t));
+    let down = hot && pressed == hover;
+    (hot, down)
+}
+
 /// The groups and their items, scrolled as one list (mockup `groups`).
 fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     let pal = ui.pal;
@@ -1672,6 +1687,9 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                 };
                 // The disclosure: the chevron and the name (a separate target from the box).
                 let hid = Id("Group", group as u32 + 1);
+                let tid = head
+                    .tick_visible
+                    .then_some(Id("GroupTick", group as u32 + 1));
                 let tick_x = rr.x + 8.0 + COL + CELL_GAP;
                 let name_x = tick_x + COL + CELL_GAP;
                 let meter_x = rr.right() - 8.0 - SIZE_W - CELL_GAP - METER_W;
@@ -1686,8 +1704,9 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                 ui.key(hid, key.clone());
                 ui.describe(&format!("{}, {}", head.name, head.count_text));
                 if visible {
-                    if ui.hot(hid) {
-                        draw_row_fill(ui.p, &pal, hit, true, ui.down(hid), false);
+                    let (hot, down) = row_fill_state(ui.hover, ui.pressed, hid, tid);
+                    if hot {
+                        draw_row_fill(ui.p, &pal, hit, true, down, false);
                     }
                     if ui.ringed(hid) {
                         mdshared_ui::focus::draw_ring(ui.p, &pal, hit.inset(1.0), 4.0);
@@ -1751,8 +1770,7 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                         pal.muted,
                     );
                 }
-                if head.tick_visible {
-                    let tid = Id("GroupTick", group as u32 + 1);
+                if let Some(tid) = tid {
                     let label = format!("Tick all eligible items in {}", head.name);
                     ui.tick(
                         tid,
@@ -1772,6 +1790,7 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                 let model_item = &l.items()[index];
                 let n = index as u32 + 1;
                 let rid = Id("Item", n);
+                let tid = Id("ItemTick", n);
                 let is_sel = selected == Some(model_item.candidate_id);
                 ui.reg(
                     rid,
@@ -1799,7 +1818,8 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                             );
                         }
                     } else {
-                        draw_row_fill(ui.p, &pal, fill, ui.hot(rid), ui.down(rid), false);
+                        let (hot, down) = row_fill_state(ui.hover, ui.pressed, rid, Some(tid));
+                        draw_row_fill(ui.p, &pal, fill, hot, down, false);
                     }
                     if ui.ringed(rid) {
                         mdshared_ui::focus::draw_ring(ui.p, &pal, fill.inset(2.0), 4.0);
@@ -1807,7 +1827,6 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                 }
                 let cy = rr.y + ROW_H / 2.0;
                 let tick_x = rr.x + 8.0 + COL + CELL_GAP;
-                let tid = Id("ItemTick", n);
                 let enabled = model_item.selectable();
                 ui.tick(
                     tid,
@@ -2327,4 +2346,92 @@ fn evidence_body(
         y += super::assist::ask_item(ui, m, v, Rect::new(x, y, w, 0.0), view);
     }
     y + off - top0 + 14.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::row_fill_state;
+    use crate::ui::Id;
+
+    #[test]
+    fn row_fill_stays_hot_and_pressed_over_item_tick() {
+        let row = Id("Item", 3);
+        let tick = Id("ItemTick", 3);
+        let other = Id("ItemTick", 4);
+        assert_eq!(
+            row_fill_state(Some(row), None, row, Some(tick)),
+            (true, false)
+        );
+        assert_eq!(
+            row_fill_state(Some(tick), None, row, Some(tick)),
+            (true, false)
+        );
+        assert_eq!(
+            row_fill_state(Some(tick), Some(tick), row, Some(tick)),
+            (true, true)
+        );
+        assert_eq!(
+            row_fill_state(Some(row), Some(row), row, Some(tick)),
+            (true, true)
+        );
+        // Dragging between row and tick keeps hover fill without showing a misleading pressed
+        // fill (releasing over the other control activates neither).
+        assert_eq!(
+            row_fill_state(Some(tick), Some(row), row, Some(tick)),
+            (true, false)
+        );
+        assert_eq!(
+            row_fill_state(Some(row), Some(tick), row, Some(tick)),
+            (true, false)
+        );
+        assert_eq!(
+            row_fill_state(Some(other), Some(row), row, Some(tick)),
+            (false, false)
+        );
+        assert_eq!(
+            row_fill_state(Some(other), Some(other), row, Some(tick)),
+            (false, false)
+        );
+        assert_eq!(row_fill_state(None, None, row, Some(tick)), (false, false));
+    }
+
+    #[test]
+    fn group_header_fill_stays_hot_over_group_tick_and_handles_no_tick() {
+        let group = Id("Group", 1);
+        let tick = Id("GroupTick", 1);
+        assert_eq!(
+            row_fill_state(Some(group), None, group, Some(tick)),
+            (true, false)
+        );
+        assert_eq!(
+            row_fill_state(Some(tick), None, group, Some(tick)),
+            (true, false)
+        );
+        assert_eq!(
+            row_fill_state(Some(tick), Some(tick), group, Some(tick)),
+            (true, true)
+        );
+        assert_eq!(
+            row_fill_state(Some(group), Some(group), group, Some(tick)),
+            (true, true)
+        );
+        // Cross-press between header and its checkbox stays hot without pressed fill.
+        assert_eq!(
+            row_fill_state(Some(tick), Some(group), group, Some(tick)),
+            (true, false)
+        );
+        assert_eq!(
+            row_fill_state(Some(group), Some(tick), group, Some(tick)),
+            (true, false)
+        );
+        // Tidy-up group has no checkbox.
+        assert_eq!(
+            row_fill_state(Some(group), None, group, None),
+            (true, false)
+        );
+        assert_eq!(
+            row_fill_state(Some(tick), Some(tick), group, None),
+            (false, false)
+        );
+    }
 }

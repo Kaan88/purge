@@ -259,6 +259,8 @@ pub struct PurgeApp {
     pub review_bounds_check: Option<Result<(), String>>,
     /// Painted focus geometry for the scripted delete-checkbox checks.
     pub delete_outline_check: Option<Result<String, String>>,
+    /// Painted hover fill check while hovering a Leftovers item or group checkbox.
+    pub leftovers_hover_check: Option<Result<String, String>>,
     /// For the walk: the last frame's reading of the open title-row search (every text whole,
     /// the card inside the window, the contrast frame), from `script_steps::search_frame`.
     pub search_frame_check: Option<Result<String, String>>,
@@ -708,6 +710,7 @@ impl PurgeApp {
             history_contrast_check: None,
             review_bounds_check: None,
             delete_outline_check: None,
+            leftovers_hover_check: None,
             search_frame_check: None,
             details_wrap_check: None,
             assistant_layout_check: None,
@@ -5231,6 +5234,7 @@ impl App for PurgeApp {
         }
         if self.script.is_some() {
             self.delete_outline_check = crate::script_steps::delete_outline_frame(self, p);
+            self.leftovers_hover_check = crate::script_steps::leftovers_hover_frame(self, p);
         }
         if self.script.is_some() && self.view.prefs_save_failed {
             self.script_prefs_frame = Some(crate::script_steps::prefs_notice_frame(self, p));

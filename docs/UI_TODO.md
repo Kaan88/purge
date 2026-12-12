@@ -98,7 +98,7 @@ Open items for History
 | #27 | Resolved. Both delete choices and the Leftovers delete-after option use one checkbox target and focus outline covering the visible label. The walk clicks the warning text in both choices. | `3e1351c2`, `b75c747d` |
 | K2 | Resolved. The broker returns the fingerprint's program ID for a session scan. The model keeps it through paging and a rescan. | `3e1351c2` |
 | #18 | Resolved. The original location appears first on its own labelled line in both consent renderers. The full quarantine location, type, size and irreversible warning follow. | `3aae47b6`, `1532a01f` |
-| 0.2.2 #2 | Already resolved in production. The broker's `NewScanner` row mark covers trace-only candidates and the model excludes marked rows from group ticks before explanation loads. The sample now emits the same mark. | `c73a5551`, `c3c41ca4`, `3e1351c2` |
+| 0.2.2 #2 | Superseded (`DECISIONS.md` 2026-12-12). Originally resolved in production with the broker's `NewScanner` mark covering trace-only candidates and excluding marked rows from group ticks before explanation loaded; the sample still emits `NewScanner` and review-start preselection still excludes them, while explicit group tick-all now includes them per user request. | `c73a5551`, `c3c41ca4`, `3e1351c2` |
 | History export log | Skipped. The medium engine can read the index. Session journals use an administrator-only ACL and contain the events this export needs. Export requires a broker read surface for recorded events, a scope preview and a user-selected JSONL destination. | Deferred |
 
 **Step 8 · Fable follow-up**
@@ -398,15 +398,16 @@ The real Claude and Codex executables each answered one short question through P
 
 ## From 0.2.2 (2026-12-03)
 
-1. **Enable the group "tick all" box in Leftovers.** User: "enable all checkbox". In groups with no
-   Safe items, such as "Privacy traces · 8", the box in the group header is greyed out and can't be
-   clicked. Today a group box ticks Safe items only (design 9.4, `group_can_tick` in
-   `crates/purge-ui-model/src/leftovers/mod.rs`, tooltip `GROUP_TICK_TIP`). Wanted: the box ticks
-   every selectable row of the group, and a second click unticks them. It should still never tick
-   Other-users, report-only, Tidy-up or kept rows (Package 16 test). This reverses 9.4, so record a
-   DECISIONS row when it's done.
-2. **Trace-only rows keep their own tick.** Verified in step 8. The broker puts `NewScanner` on
-   trace-only rows and the group box excludes them before inspection. See the batch outcome above.
+1. **Enable the group "tick all" box in Leftovers.** **Done (`DECISIONS.md` 2026-12-12).** User:
+   "enable all checkbox". Step 4 first enabled the box across bands but Step 4 fix round 1 (b)
+   excluded user-data rows and never-preselected suggestions; the 2026-12-12 user-requested
+   reversal removed that exclusion so every group box ticks and clears all selectable non-Tidy-up
+   rows (still excluding Protected, refused, kept, report-only, Other-users and Tidy-up rows, and
+   preserving review-start preselection and broker security dialogs).
+2. **Trace-only rows keep their own tick.** **Superseded (`DECISIONS.md` 2026-12-12).** Verified
+   in step 8 (`NewScanner` marks trace-only rows so they stay unticked at review start), but the
+   2026-12-12 reversal removed their exclusion from explicit group tick-all. See the batch outcome
+   above.
 
 ## From the post-1.0 audit, PR #26 reviews (2026-12-11)
 
