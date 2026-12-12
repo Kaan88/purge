@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use purge_model::{InstallScope, InstallerKind, ProgramId, View};
 use purge_rpc::methods::{InventoryChanges, ProgramDetails, ProgramPatch, UninstallerState};
 
-use super::date::Clock;
+use super::date::{CivilDate, Clock};
 use super::entries::{ProgramEntry, ProgramIcon};
 use super::forecast::{ForecastLineKind, ForecastVerdict, LeftoverForecast};
 use super::row::{BAR_MAX, ProgramRow, initial_of, join};
@@ -549,6 +549,38 @@ impl PageLayout {
     }
 }
 
+/// Identity snapshot of a program when it was marked "Removal finishes after restart": if a
+/// refreshed inventory entry's display name, version, or install date/timestamp changes, the
+/// program was reinstalled and the stale pending-reboot mark clears.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingRebootStamp {
+    display_name: String,
+    version: Option<String>,
+    installed: Option<CivilDate>,
+    install_time: Option<u64>,
+}
+
+impl PendingRebootStamp {
+    fn of(row: &ProgramRow) -> Self {
+        let entry = &row.entry().entry;
+        Self {
+            display_name: row.name().to_owned(),
+            version: entry.version.clone(),
+            installed: row.installed(),
+            install_time: entry.install_time_evidence.iter().map(|e| e.time.0).min(),
+        }
+    }
+
+    fn matches(&self, row: &ProgramRow) -> bool {
+        let entry = &row.entry().entry;
+        let install_time = entry.install_time_evidence.iter().map(|e| e.time.0).min();
+        row.name() == self.display_name
+            && entry.version == self.version
+            && row.installed() == self.installed
+            && install_time == self.install_time
+    }
+}
+
 /// The Programs page's model.
 pub struct ProgramsModel {
     clock: Clock,
@@ -588,8 +620,9 @@ pub struct ProgramsModel {
     notice_serial_shown: u64,
     uninstalled_here: HashSet<ProgramId>,
     // Programs whose uninstaller finished and scheduled removal for the next restart: marked
-    // "Removal finishes after restart" and not offered for Uninstall again until they disappear.
-    pending_reboot: HashSet<ProgramId>,
+    // "Removal finishes after restart" and not offered for Uninstall again until they disappear
+    // or are reinstalled (identity stamp changes).
+    pending_reboot: HashMap<ProgramId, PendingRebootStamp>,
     // What the broker said of programs whose uninstaller cannot run (M4 F1): the medium engine
     // knows only whether a command is registered, not whether its file is there.
     uninstaller_states: HashMap<ProgramId, UninstallerState>,
@@ -655,7 +688,7 @@ impl ProgramsModel {
             check_was_running: false,
             notice_serial_shown: 0,
             uninstalled_here: HashSet::new(),
-            pending_reboot: HashSet::new(),
+            pending_reboot: HashMap::new(),
             uninstaller_states: HashMap::new(),
             removed_all: false,
             removed_selected: HashSet::new(),
@@ -1080,19 +1113,21 @@ impl ProgramsModel {
 
     /// Marks a program whose uninstaller finished and scheduled removal for the next restart:
     /// shown as "Removal finishes after restart", unticked, and not offered for Uninstall again
-    /// until it leaves the installed list.
+    /// until it leaves the installed list or is reinstalled with a different identity.
     pub fn mark_pending_reboot(&mut self, program_id: &ProgramId) {
-        self.pending_reboot.insert(program_id.clone());
+        let Some(&i) = self.by_id.get(program_id) else {
+            return;
+        };
+        let stamp = PendingRebootStamp::of(&self.all[i]);
+        self.pending_reboot.insert(program_id.clone(), stamp);
         self.ticked.remove(program_id);
         self.selected.retain(|id| id != program_id);
-        if let Some(&i) = self.by_id.get(program_id) {
-            self.all[i].set_pending_reboot(true);
-        }
+        self.all[i].set_pending_reboot(true);
     }
 
     /// True while `program_id` is marked as finishing removal after a restart.
     pub fn is_pending_reboot(&self, program_id: &ProgramId) -> bool {
-        self.pending_reboot.contains(program_id)
+        self.pending_reboot.contains_key(program_id)
     }
 
     /// How many ticked programs are eligible to uninstall (excludes programs whose removal
@@ -1100,7 +1135,7 @@ impl ProgramsModel {
     pub fn uninstallable_ticked(&self) -> usize {
         self.ticked
             .iter()
-            .filter(|id| !self.pending_reboot.contains(*id))
+            .filter(|id| !self.pending_reboot.contains_key(*id))
             .count()
     }
 
@@ -1288,11 +1323,11 @@ impl ProgramsModel {
                     if self
                         .ticked
                         .iter()
-                        .any(|id| self.pending_reboot.contains(id))
+                        .any(|id| self.pending_reboot.contains_key(id))
                         || self
                             .current
                             .as_ref()
-                            .is_some_and(|id| self.pending_reboot.contains(id))
+                            .is_some_and(|id| self.pending_reboot.contains_key(id))
                     {
                         return self.info_now(strings::REMOVAL_FINISHES_AFTER_RESTART);
                     }
@@ -1305,7 +1340,7 @@ impl ProgramsModel {
                 if self
                     .current
                     .as_ref()
-                    .is_some_and(|id| self.pending_reboot.contains(id))
+                    .is_some_and(|id| self.pending_reboot.contains_key(id))
                 {
                     return self.info_now(strings::REMOVAL_FINISHES_AFTER_RESTART);
                 }
@@ -1372,7 +1407,7 @@ impl ProgramsModel {
     /// an engine the rows carry no command, so only the broker's word counts then.
     pub fn no_uninstaller(&self, program_id: &ProgramId) -> Option<&'static str> {
         let row = self.row(program_id)?;
-        if self.pending_reboot.contains(program_id) {
+        if self.pending_reboot.contains_key(program_id) {
             return Some(strings::REMOVAL_FINISHES_AFTER_RESTART);
         }
         if let Some(state) = self.uninstaller_states.get(program_id) {
@@ -1569,7 +1604,7 @@ impl ProgramsModel {
             .chain(self.all.iter().map(|r| r.id()))
             .filter(|id| {
                 self.ticked.contains(*id)
-                    && !self.pending_reboot.contains(*id)
+                    && !self.pending_reboot.contains_key(*id)
                     && seen.insert((*id).clone())
             })
             .filter_map(|id| self.row(id))
@@ -1580,7 +1615,7 @@ impl ProgramsModel {
             && let Some(row) = self
                 .current
                 .as_ref()
-                .filter(|id| !self.pending_reboot.contains(*id))
+                .filter(|id| !self.pending_reboot.contains_key(*id))
                 .and_then(|c| self.row(c))
         {
             targets.push(UninstallTarget::new(row.id().clone(), row.name()));
@@ -1594,7 +1629,7 @@ impl ProgramsModel {
         let row = self
             .current
             .as_ref()
-            .filter(|id| !self.pending_reboot.contains(*id))
+            .filter(|id| !self.pending_reboot.contains_key(*id))
             .and_then(|c| self.row(c))?;
         Some(UninstallTarget::new(row.id().clone(), row.name()))
     }
@@ -2061,10 +2096,16 @@ impl ProgramsModel {
             self.current = None;
         }
         let by_id = &self.by_id;
+        let all = &self.all;
         self.ticked.retain(|id| by_id.contains_key(id));
-        self.pending_reboot.retain(|id| by_id.contains_key(id));
+        self.pending_reboot.retain(|id, stamp| {
+            by_id
+                .get(id)
+                .and_then(|&i| all.get(i))
+                .is_some_and(|row| stamp.matches(row))
+        });
         for row in &mut self.all {
-            if self.pending_reboot.contains(row.id()) {
+            if self.pending_reboot.contains_key(row.id()) {
                 row.set_pending_reboot(true);
             }
         }

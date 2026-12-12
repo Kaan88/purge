@@ -174,9 +174,12 @@ struct State {
     watched: bool,
     /// M5-UI: the evidence lines of the leftovers the watch found, by candidate id.
     traced: HashMap<String, Vec<String>>,
-    /// Post-exit ARP grace wait state for `uninstall.stop_wait` in the sample walk.
-    in_grace: Arc<AtomicBool>,
-    stop_grace: Arc<AtomicBool>,
+    /// Post-exit ARP grace wait state for `uninstall.stop_wait` in the sample walk (generation-
+    /// tagged under `state`'s lock: `(generation, active_run, in_grace, stop_requested_for)`).
+    grace_gen: u64,
+    grace_active: Option<u64>,
+    in_grace: bool,
+    stop_grace_for: Option<u64>,
 }
 
 /// M5-UI: the sample whose watch had gaps (Windows dropped events), a machine-wide NSIS install.
@@ -367,8 +370,10 @@ impl SampleBroker {
                 ran: false,
                 watched: false,
                 traced: HashMap::new(),
-                in_grace: Arc::new(AtomicBool::new(false)),
-                stop_grace: Arc::new(AtomicBool::new(false)),
+                grace_gen: 0,
+                grace_active: None,
+                in_grace: false,
+                stop_grace_for: None,
             })),
             session: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
@@ -470,14 +475,16 @@ impl SampleBroker {
                 (true, phases(steps), decode(v).map(Answer::Run))
             }
             PipeCall::UninstallStopWait(_) => {
-                let (in_grace, stop_grace) = {
-                    let s = self.lock();
-                    (Arc::clone(&s.in_grace), Arc::clone(&s.stop_grace))
+                let mut s = self.lock();
+                let stopped = if let Some(generation) = s.grace_active
+                    && s.in_grace
+                {
+                    s.stop_grace_for = Some(generation);
+                    true
+                } else {
+                    false
                 };
-                let stopped = in_grace.load(Ordering::SeqCst);
-                if stopped {
-                    stop_grace.store(true, Ordering::SeqCst);
-                }
+                drop(s);
                 (
                     false,
                     vec![],
@@ -1392,12 +1399,33 @@ impl Broker for SampleBroker {
                 if gone(&state, &sink) {
                     return;
                 }
-                let (in_grace, stop_grace) = {
-                    let s = state.lock().unwrap_or_else(|e| e.into_inner());
-                    (Arc::clone(&s.in_grace), Arc::clone(&s.stop_grace))
+                struct SampleGraceGuard {
+                    state: Arc<Mutex<State>>,
+                    generation: u64,
+                }
+                impl Drop for SampleGraceGuard {
+                    fn drop(&mut self) {
+                        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if s.grace_active == Some(self.generation) {
+                            s.grace_active = None;
+                            s.in_grace = false;
+                            s.stop_grace_for = None;
+                        }
+                    }
+                }
+                let generation = {
+                    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                    s.grace_gen = s.grace_gen.wrapping_add(1).max(1);
+                    let generation = s.grace_gen;
+                    s.grace_active = Some(generation);
+                    s.in_grace = true;
+                    s.stop_grace_for = None;
+                    generation
                 };
-                stop_grace.store(false, Ordering::SeqCst);
-                in_grace.store(true, Ordering::SeqCst);
+                let guard = SampleGraceGuard {
+                    state: Arc::clone(&state),
+                    generation,
+                };
                 let display = if program_name.is_empty() {
                     "the program"
                 } else {
@@ -1416,12 +1444,18 @@ impl Broker for SampleBroker {
                 }
                 let deadline = std::time::Instant::now() + Duration::from_secs(15);
                 while std::time::Instant::now() < deadline {
-                    if stop_grace.load(Ordering::SeqCst) || gone(&state, &sink) {
+                    let stop = {
+                        let s = state.lock().unwrap_or_else(|e| e.into_inner());
+                        s.grace_active == Some(generation)
+                            && s.in_grace
+                            && s.stop_grace_for == Some(generation)
+                    };
+                    if stop || gone(&state, &sink) {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                in_grace.store(false, Ordering::SeqCst);
+                drop(guard);
                 if gone(&state, &sink) {
                     return;
                 }

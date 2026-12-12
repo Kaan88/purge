@@ -250,13 +250,12 @@ fn stamp(m: &Model, v: &mut View, pv: &UninstallPageView, now: std::time::Instan
             .map(|r| r.state)
             .unwrap_or(StepState::Pending)
     };
-    // The elapsed time counts from the uninstaller's start, not from the security prompt, and
-    // stops once the uninstaller finishes and enters the post-exit ARP wait (which has its own
-    // countdown timer).
-    let running = state(UninstallStep::Run) == StepState::Active
-        && !pv.awaiting_prompt
-        && pv.arp_wait_secs.is_none();
-    match (running, s.run_since) {
+    // The elapsed time counts from the uninstaller's start, not from the security prompt. It
+    // keeps running unseen while the post-exit ARP wait shows its own countdown, so a run that
+    // becomes active again after leaving that wait continues its elapsed time (the stepper and
+    // the accessibility descriptions read `run_since` only while no ARP wait shows).
+    let started = state(UninstallStep::Run) == StepState::Active && !pv.awaiting_prompt;
+    match (started, s.run_since) {
         (true, None) => s.run_since = Some(now),
         (true, Some(_)) => {}
         (false, Some(_)) => s.run_since = None,
@@ -712,15 +711,15 @@ fn arp_wait_notice(
             .wait_since
             .map_or(0, |since| since.elapsed().as_secs());
         let left = grace_secs.saturating_sub(elapsed);
+        let tail = pv.stop_wait_note.unwrap_or(strings::WAIT_ARP_HINT);
         (
             format!(
-                "{} ({:02}:{:02} left). {}",
+                "{} ({:02}:{:02} left). {tail}",
                 strings::WAIT_ARP_BANNER,
                 left / 60,
-                left % 60,
-                strings::WAIT_ARP_HINT
+                left % 60
             ),
-            format!("{}. {}", strings::WAIT_ARP_BANNER, strings::WAIT_ARP_HINT),
+            format!("{}. {tail}", strings::WAIT_ARP_BANNER),
         )
     };
     let th =

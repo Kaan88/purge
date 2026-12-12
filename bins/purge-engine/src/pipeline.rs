@@ -81,7 +81,7 @@ use purge_index::sysobj::{ProgramRef, SysObjectIndex};
 use purge_inventory::arp::Inventory;
 use purge_inventory::quiet::{QuietCommand, quiet_command};
 use purge_inventory::runner::{
-    ProcessHost, RunError, RunHooks, RunOptions, RunReport, RunRequest, WaitEvent,
+    GraceRunGuard, ProcessHost, RunError, RunHooks, RunOptions, RunReport, RunRequest, WaitEvent,
 };
 use purge_inventory::verify_gone::{self, VerifyTarget};
 use purge_model::{
@@ -1661,11 +1661,13 @@ pub struct UninstallHooks<'a> {
     /// True when running the quiet uninstall command; false for an interactive uninstaller.
     pub quiet: bool,
     /// Called on post-exit ARP wait transitions with the user-facing progress line and
-    /// `grace_wait_secs` (`Some(n)` when waiting starts, `Some(0)` when it ends). When `None`, the
-    /// formatted line is sent through the plain [`Progress`] callback.
+    /// `grace_wait_secs` (`Some(n)` when waiting starts, `Some(0)` when it ends or resumes). When
+    /// `None`, the formatted line is sent through the plain [`Progress`] callback.
     pub on_wait_line: Option<WaitLine<'a>>,
-    /// Returns `true` to end the post-exit ARP grace wait early (`WaitEnd::ArpStayed`).
-    pub stop_grace: Option<&'a dyn Fn() -> bool>,
+    /// Generation-tagged RAII guard for this run's post-exit ARP grace wait. Updated on every
+    /// [`WaitEvent`] transition (`ArpGraceStarted` enters grace; `ArpGraceResumed`, `ArpGraceLeft`,
+    /// `ArpRemoved`, and `ArpGraceEnded` leave grace and discard pending stops).
+    pub grace: Option<&'a GraceRunGuard<'a>>,
 }
 
 /// Formats a grace duration in plain English (e.g. `180 s` -> `"3 minutes"`, `10 s` -> `"10 seconds"`).
@@ -1685,9 +1687,10 @@ fn format_grace_duration(grace: std::time::Duration) -> String {
     }
 }
 
-/// Turns a runner [`WaitEvent`] into the progress line and optional `grace_wait_secs` marker
-/// (`Some(n)` when entering the post-exit ARP wait, `Some(0)` when leaving it).
-pub fn format_wait_event(display_name: &str, event: WaitEvent) -> (String, Option<u64>) {
+/// Turns a runner [`WaitEvent`] into an optional progress line and `grace_wait_secs` marker
+/// (`Some(n)` when entering the post-exit ARP wait, `Some(0)` when leaving or resuming). Returns
+/// `None` for internal state-only transitions ([`WaitEvent::ArpGraceLeft`]).
+pub fn format_wait_event(display_name: &str, event: WaitEvent) -> Option<(String, Option<u64>)> {
     let name = if display_name.trim().is_empty() {
         "the program"
     } else {
@@ -1696,21 +1699,26 @@ pub fn format_wait_event(display_name: &str, event: WaitEvent) -> (String, Optio
     match event {
         WaitEvent::ArpGraceStarted { grace } => {
             let limit = format_grace_duration(grace);
-            (
+            Some((
                 format!(
                     "The uninstaller has finished. Waiting up to {limit} for Windows to remove \
                      {name} from the installed programs list."
                 ),
                 Some(grace.as_secs().max(1)),
-            )
+            ))
         }
-        WaitEvent::ArpRemoved { waited } => (
+        WaitEvent::ArpGraceResumed => Some((
+            "The uninstaller is active again; continuing to wait.".to_owned(),
+            Some(0),
+        )),
+        WaitEvent::ArpGraceLeft => None,
+        WaitEvent::ArpRemoved { waited } => Some((
             format!(
                 "{name} was removed from the installed programs list after {} s.",
                 waited.as_secs()
             ),
             Some(0),
-        ),
+        )),
         WaitEvent::ArpGraceEnded {
             waited,
             grace,
@@ -1729,7 +1737,7 @@ pub fn format_wait_event(display_name: &str, event: WaitEvent) -> (String, Optio
                 let limit = format_grace_duration(grace);
                 format!("The entry is still there after {limit}; Purge checks what is left anyway.")
             };
-            (text, Some(0))
+            Some((text, Some(0)))
         }
     }
 }
@@ -1894,17 +1902,29 @@ fn uninstall_in(
     };
     let report = {
         let display_name = entry.display_name.clone();
+        let grace = hooks.grace;
+        let check_stop = || grace.is_some_and(GraceRunGuard::should_stop);
         let mut on_wait = |event: WaitEvent| {
-            let (line, grace_secs) = format_wait_event(&display_name, event);
-            if let Some(cb) = hooks.on_wait_line.as_deref_mut() {
-                cb(&line, grace_secs);
-            } else {
-                progress(&line);
+            if let Some(guard) = grace {
+                match event {
+                    WaitEvent::ArpGraceStarted { .. } => guard.enter_grace(),
+                    WaitEvent::ArpGraceResumed
+                    | WaitEvent::ArpGraceLeft
+                    | WaitEvent::ArpRemoved { .. }
+                    | WaitEvent::ArpGraceEnded { .. } => guard.leave_grace(),
+                }
+            }
+            if let Some((line, grace_secs)) = format_wait_event(&display_name, event) {
+                if let Some(cb) = hooks.on_wait_line.as_deref_mut() {
+                    cb(&line, grace_secs);
+                } else {
+                    progress(&line);
+                }
             }
         };
         let mut runner_hooks = RunHooks {
             on_wait: Some(&mut on_wait),
-            stop_grace: hooks.stop_grace,
+            stop_grace: grace.map(|_| &check_stop as &dyn Fn() -> bool),
         };
         purge_inventory::runner::run_uninstall_with(
             host,

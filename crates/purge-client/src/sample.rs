@@ -15,13 +15,17 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use purge_model::BaselineTrust;
 use purge_model::{InstallerKind, InventoryDoc, InventoryEntry, ProgramId, RunOutcome};
+use purge_rpc::frame::RequestId;
 use purge_rpc::methods::{
     ElevationType, InventoryChanges, KbList, KbPackInfo, MediumHello, ProgramDetails, ProgramPatch,
-    ProgramRef, ProgramRow, ProgramSize, Route, RouteInfo, RunUserResult, StdioCall,
+    ProgramRef, ProgramRow, ProgramSize, Progress, Route, RouteInfo, RunUserResult, StdioCall,
+    StopWaitResult,
 };
 use purge_rpc::{BaselineBuild, BaselineStatus, EngineHello};
 
@@ -39,12 +43,92 @@ pub const NOT_LIVE: &str =
 /// The sample user's SID.
 const SAMPLE_SID: &str = "S-1-5-21-1000000001-2000000002-3000000003-1001";
 
+#[derive(Debug, Default)]
+struct SampleGraceInner {
+    generation: u64,
+    active_run: Option<u64>,
+    in_grace: bool,
+    stop_requested_for: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+struct SampleGrace(Mutex<SampleGraceInner>);
+
+struct SampleGraceGuard {
+    grace: Arc<SampleGrace>,
+    generation: u64,
+}
+
+impl SampleGrace {
+    fn begin_run(self: &Arc<Self>) -> SampleGraceGuard {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.generation = g.generation.wrapping_add(1).max(1);
+        let generation = g.generation;
+        g.active_run = Some(generation);
+        g.in_grace = false;
+        g.stop_requested_for = None;
+        SampleGraceGuard {
+            grace: Arc::clone(self),
+            generation,
+        }
+    }
+
+    fn request_stop(&self) -> bool {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(generation) = g.active_run
+            && g.in_grace
+        {
+            g.stop_requested_for = Some(generation);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl SampleGraceGuard {
+    fn enter_grace(&self) {
+        let mut g = self.grace.0.lock().unwrap_or_else(|e| e.into_inner());
+        if g.active_run == Some(self.generation) {
+            g.in_grace = true;
+            g.stop_requested_for = None;
+        }
+    }
+
+    fn leave_grace(&self) {
+        let mut g = self.grace.0.lock().unwrap_or_else(|e| e.into_inner());
+        if g.active_run == Some(self.generation) {
+            g.in_grace = false;
+            g.stop_requested_for = None;
+        }
+    }
+
+    fn should_stop(&self) -> bool {
+        let g = self.grace.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.active_run == Some(self.generation)
+            && g.in_grace
+            && g.stop_requested_for == Some(self.generation)
+    }
+}
+
+impl Drop for SampleGraceGuard {
+    fn drop(&mut self) {
+        let mut g = self.grace.0.lock().unwrap_or_else(|e| e.into_inner());
+        if g.active_run == Some(self.generation) {
+            g.active_run = None;
+            g.in_grace = false;
+            g.stop_requested_for = None;
+        }
+    }
+}
+
 /// The sample engine.
 pub struct SampleEngine {
     sink: Sink,
     entries: Vec<InventoryEntry>,
     sizes: HashMap<String, u64>,
     bench_rows: usize,
+    grace: Arc<SampleGrace>,
 }
 
 impl fmt::Debug for SampleEngine {
@@ -69,6 +153,7 @@ impl SampleEngine {
             entries,
             sizes,
             bench_rows: 0,
+            grace: Arc::new(SampleGrace::default()),
         }
     }
 
@@ -242,6 +327,87 @@ impl SampleEngine {
                             data: error.data,
                         }))
                     }
+                    None if MEDIUM_ARP_WAIT.swap(false, Ordering::Relaxed) => {
+                        let sink = self.sink.clone();
+                        let grace = Arc::clone(&self.grace);
+                        let program_id = p.program_id.clone();
+                        let quiet = p.quiet;
+                        let spawned = std::thread::Builder::new()
+                            .name("purge-sample-medium-wait".into())
+                            .spawn(move || {
+                                let guard = grace.begin_run();
+                                sink.send(ClientEvent::Progress {
+                                    call,
+                                    progress: Progress {
+                                        request: RequestId(1),
+                                        program_id: Some(program_id.clone()),
+                                        phase: if quiet {
+                                            "uninstall: running the quiet uninstaller and waiting for it"
+                                        } else {
+                                            "uninstall: running the uninstaller and waiting for it"
+                                        }
+                                        .into(),
+                                        done: 1,
+                                        total: None,
+                                        grace_wait_secs: None,
+                                    },
+                                });
+                                std::thread::sleep(Duration::from_millis(50));
+                                guard.enter_grace();
+                                sink.send(ClientEvent::Progress {
+                                    call,
+                                    progress: Progress {
+                                        request: RequestId(1),
+                                        program_id: Some(program_id.clone()),
+                                        phase: format!(
+                                            "The uninstaller has finished. Waiting up to 3 minutes \
+                                             for Windows to remove {MEDIUM_SAMPLE} from the \
+                                             installed programs list."
+                                        ),
+                                        done: 2,
+                                        total: None,
+                                        grace_wait_secs: Some(180),
+                                    },
+                                });
+                                let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                                while std::time::Instant::now() < deadline {
+                                    if guard.should_stop() {
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(20));
+                                }
+                                let stopped_early = guard.should_stop();
+                                guard.leave_grace();
+                                sink.send(ClientEvent::Progress {
+                                    call,
+                                    progress: Progress {
+                                        request: RequestId(1),
+                                        program_id: Some(program_id),
+                                        phase: if stopped_early {
+                                            "Stopped waiting after 1 s; Purge checks what is left anyway."
+                                        } else {
+                                            "The entry is still there after 3 minutes; Purge checks what is left anyway."
+                                        }
+                                        .into(),
+                                        done: 3,
+                                        total: None,
+                                        grace_wait_secs: Some(0),
+                                    },
+                                });
+                                sink.send(ClientEvent::Reply {
+                                    call,
+                                    result: Ok(Answer::RunUser(RunUserResult {
+                                        exit_code: Some(0),
+                                        outcome: RunOutcome::Success,
+                                        pending_reboot: false,
+                                    })),
+                                });
+                            });
+                        return match spawned {
+                            Ok(_) => None,
+                            Err(e) => Some(Err(ClientError::NotAvailable(e.to_string()))),
+                        };
+                    }
                     None => Ok(Answer::RunUser(RunUserResult {
                         exit_code: Some(0),
                         outcome: RunOutcome::Success,
@@ -250,9 +416,8 @@ impl SampleEngine {
                 }
             }
             StdioCall::UninstallStopWait(_) => {
-                Ok(Answer::StopWait(purge_rpc::methods::StopWaitResult {
-                    stopped: false,
-                }))
+                let stopped = self.grace.request_stop();
+                Ok(Answer::StopWait(StopWaitResult { stopped }))
             }
             StdioCall::UninstallRoute(_) | StdioCall::UninstallRunUser(_) => {
                 Err(ClientError::NotAvailable(NOT_LIVE.into()))
@@ -270,6 +435,15 @@ static LEVEL_REFUSAL: std::sync::Mutex<Option<LevelRefusal>> = std::sync::Mutex:
 /// Sets what the sample's medium-route `uninstall.run_user` answers (UI-LEVEL, the walk).
 pub fn set_sample_level_refusal(refusal: Option<LevelRefusal>) {
     *LEVEL_REFUSAL.lock().unwrap_or_else(|e| e.into_inner()) = refusal;
+}
+
+/// For tests and the hidden walk: makes the next medium-route `uninstall.run_user` enter a
+/// post-exit ARP grace wait until `uninstall.stop_wait` arrives.
+static MEDIUM_ARP_WAIT: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables the sample medium-route post-exit ARP grace wait for the next run.
+pub fn set_sample_medium_arp_wait(wait: bool) {
+    MEDIUM_ARP_WAIT.store(wait, Ordering::Relaxed);
 }
 
 fn sample_level_refusal() -> Option<LevelRefusal> {
@@ -674,5 +848,68 @@ mod tests {
         assert!(
             matches!(rx.recv().unwrap(), ClientEvent::Reply { call: c, result: Ok(Answer::Done) } if c == call)
         );
+    }
+
+    #[test]
+    fn m4_sample_engine_honours_stop_wait_during_medium_grace() {
+        let (e, rx) = engine(0);
+        // Idle stop_wait answers stopped: false.
+        let idle_call = e.request(StdioCall::UninstallStopWait(NoParams {}));
+        assert_eq!(
+            reply(&rx, idle_call),
+            Ok(Answer::StopWait(StopWaitResult { stopped: false }))
+        );
+
+        let medium_id = ProgramId::user(SAMPLE_SID, purge_model::View::K64, MEDIUM_SAMPLE).unwrap();
+        set_sample_medium_arp_wait(true);
+        let run_call = e.request(StdioCall::UninstallRunUser(RunUserParams {
+            program_id: medium_id,
+            quiet: false,
+        }));
+
+        // Wait for grace_wait_secs == Some(180).
+        let mut saw_grace = false;
+        for _ in 0..8 {
+            match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                ClientEvent::Progress { call, progress }
+                    if call == run_call && progress.grace_wait_secs == Some(180) =>
+                {
+                    saw_grace = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_grace, "expected medium sample grace wait");
+
+        // Send stop_wait while in grace -> stopped: true, run finishes promptly.
+        let stop_call = e.request(StdioCall::UninstallStopWait(NoParams {}));
+        let mut stop_reply = None;
+        let mut run_reply = None;
+        for _ in 0..8 {
+            match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                ClientEvent::Reply { call, result } if call == stop_call => {
+                    stop_reply = Some(result);
+                }
+                ClientEvent::Reply { call, result } if call == run_call => {
+                    run_reply = Some(result);
+                }
+                _ => {}
+            }
+            if stop_reply.is_some() && run_reply.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            stop_reply.unwrap(),
+            Ok(Answer::StopWait(StopWaitResult { stopped: true }))
+        );
+        assert!(matches!(
+            run_reply.unwrap(),
+            Ok(Answer::RunUser(RunUserResult {
+                outcome: RunOutcome::Success,
+                ..
+            }))
+        ));
     }
 }

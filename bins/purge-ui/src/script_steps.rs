@@ -17780,6 +17780,7 @@ fn arp_wait_steps() -> Vec<Step> {
         Step {
             name: "arp-wait-programs-marks-pending-reboot",
             act: |app, _| {
+                app.model.flow.leftovers.skip_review();
                 app.go(Page::Programs);
                 if let Ok(pid) = app.note.parse::<purge_model::ProgramId>() {
                     let r = app.model.programs.page.inspect(&pid);
@@ -17822,6 +17823,116 @@ fn arp_wait_steps() -> Vec<Step> {
             },
             settle: 600,
             early: false,
+        },
+        Step {
+            name: "arp-wait-medium-select",
+            act: |app, cx| {
+                app.go(Page::Programs);
+                app.view.list.jump_top();
+                let pick = app
+                    .model
+                    .programs
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, at)| {
+                        let p = &app.model.programs.all[**at];
+                        !p.removed && purge_client::sample::sample_medium(&p.id)
+                    })
+                    .map(|(row, at)| (row, app.model.programs.all[*at].id.to_string()));
+                if let Some((row, id_str)) = pick {
+                    app.note = id_str;
+                    click_row(app, cx, row);
+                }
+            },
+            check: |app| {
+                want(
+                    app.note.ends_with(purge_client::sample::MEDIUM_SAMPLE),
+                    format!("expected medium sample, got {:?}", app.note),
+                )?;
+                has(app, "DUninstallButton")?;
+                want(
+                    enabled(app, "DUninstallButton"),
+                    "DUninstallButton enabled for medium sample",
+                )?;
+                Ok(format!("selected medium sample {}", app.note))
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "arp-wait-medium-confirm",
+            act: |app, cx| {
+                purge_client::sample::set_sample_medium_arp_wait(true);
+                app.click(cx, id("DUninstallButton"));
+            },
+            check: |app| {
+                want(
+                    app.model.flow.confirm.is_some(),
+                    "medium confirmation dialog opened",
+                )?;
+                has(app, "ConfirmUninstallButton")?;
+                Ok("medium confirm open".into())
+            },
+            settle: 1800,
+            early: false,
+        },
+        Step {
+            name: "arp-wait-medium-waiting-state",
+            act: |app, cx| {
+                app.click(cx, id("ConfirmUninstallButton"));
+            },
+            check: |app| {
+                want(app.model.page == Page::Pipeline, "on Uninstall page")?;
+                let c = app.model.flow.page.controller();
+                want(
+                    c.arp_wait_secs() == Some(180),
+                    format!(
+                        "expected medium arp_wait_secs=Some(180), got {:?}",
+                        c.arp_wait_secs()
+                    ),
+                )?;
+                let step3 = label_of_id(app, Id("Step", 3));
+                want(
+                    step3 == "Uninstaller finished, in progress",
+                    format!("Step_3 read {step3:?}"),
+                )?;
+                has(app, "StopWaitingButton")?;
+                want(
+                    enabled(app, "StopWaitingButton"),
+                    "StopWaitingButton enabled on medium route",
+                )?;
+                Ok("medium-route waiting state and Stop waiting button visible".into())
+            },
+            settle: 6000,
+            early: true,
+        },
+        Step {
+            name: "arp-wait-medium-stop",
+            act: |app, cx| {
+                app.click(cx, id("StopWaitingButton"));
+            },
+            check: |app| {
+                let c = app.model.flow.page.controller();
+                want(
+                    c.arp_wait_secs().is_none(),
+                    format!(
+                        "medium grace wait should have ended, got {:?}",
+                        c.arp_wait_secs()
+                    ),
+                )?;
+                want(
+                    app.ctl(id("StopWaitingButton")).is_none(),
+                    "StopWaitingButton gone once medium wait ended",
+                )?;
+                want(
+                    c.log().iter().any(|l| l.text == pstrings::LOG_STOP_WAITING),
+                    format!("confirmed stop not logged: {:?}", c.log()),
+                )?;
+                Ok("medium-route Stop waiting confirmed and ended grace wait early".into())
+            },
+            settle: 6000,
+            early: true,
         },
     ]
 }

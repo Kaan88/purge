@@ -14,8 +14,8 @@ use purge_rpc::error::{ErrorData, ErrorObject};
 use purge_rpc::methods::FolderPath;
 use purge_rpc::methods::{
     ObservedResult, PrepareResult, Prepared, Progress, RestorePoint, Route, RouteInfo, RunResult,
-    RunUserResult, RunningProcess, ScanResult, UninstallSessionId, UninstallerState, WatchResult,
-    WatchState,
+    RunUserResult, RunningProcess, ScanResult, StopWaitResult, UninstallSessionId,
+    UninstallerState, WatchResult, WatchState,
 };
 
 use super::strings;
@@ -522,8 +522,12 @@ pub struct UninstallController {
     /// Post-exit ARP grace wait: `Some(grace_secs)` after the uninstaller process tree exited while
     /// the ARP entry stayed, until the wait ends or the run completes.
     arp_wait_secs: Option<u64>,
-    /// True once the user clicked "Stop waiting" during the current ARP grace wait.
+    /// True once the user clicked "Stop waiting" during the current ARP grace wait (re-enabled if
+    /// `uninstall.stop_wait` fails or answers `stopped: false`).
     stop_wait_sent: bool,
+    /// Short plain line shown in the waiting banner when `uninstall.stop_wait` could not stop the
+    /// wait and the wait continues.
+    stop_wait_note: Option<&'static str>,
     /// M5: the watch of the run on screen.
     watch: WatchStatus,
     /// The run's log, oldest first ([`UninstallController::log`]).
@@ -571,6 +575,7 @@ impl UninstallController {
             prompt_open: false,
             arp_wait_secs: None,
             stop_wait_sent: false,
+            stop_wait_note: None,
             watch: WatchStatus::Unknown,
             log: Vec::new(),
         }
@@ -726,6 +731,12 @@ impl UninstallController {
     /// True once the user clicked "Stop waiting" during the post-exit ARP grace wait.
     pub fn is_stopping_wait(&self) -> bool {
         self.arp_wait_secs().is_some() && self.stop_wait_sent
+    }
+
+    /// Plain status note when `uninstall.stop_wait` could not stop the wait and the wait
+    /// continues; `None` outside the grace wait or when no stop failed.
+    pub fn stop_wait_note(&self) -> Option<&'static str> {
+        self.arp_wait_secs().and(self.stop_wait_note)
     }
 
     /// True while the confirm dialog is open.
@@ -894,7 +905,8 @@ impl UninstallController {
 
     /// "Stop waiting": asks the broker or engine to end the post-exit ARP grace wait early so the
     /// run continues to Checked gone right away (ArpStayed path; never cancels or kills the
-    /// uninstaller).
+    /// uninstaller). Confirmation is logged only once the server answers `stopped: true`
+    /// ([`Self::on_stop_wait`]).
     pub fn stop_waiting(&mut self) -> Vec<PipelineRequest> {
         if self.arp_wait_secs().is_none() || self.stop_wait_sent {
             return vec![];
@@ -905,12 +917,37 @@ impl UninstallController {
             _ => return vec![],
         };
         self.stop_wait_sent = true;
-        self.log_line(
-            LogSource::Purge,
-            strings::LOG_STOP_WAITING.to_owned(),
-            false,
-        );
+        self.stop_wait_note = None;
         vec![PipelineRequest::StopWait { route }]
+    }
+
+    /// The answer of `uninstall.stop_wait`. Logs "Stopped waiting" only when confirmed
+    /// (`stopped: true`); on `stopped: false` or an error (send failure, Busy, older server
+    /// without the method), re-enables the button and explains that the wait continues.
+    pub fn on_stop_wait(&mut self, result: Result<StopWaitResult, CallError>) {
+        if self.arp_wait_secs().is_none() {
+            return;
+        }
+        match result {
+            Ok(StopWaitResult { stopped: true }) => {
+                self.stop_wait_sent = true;
+                self.stop_wait_note = None;
+                self.log_line(
+                    LogSource::Purge,
+                    strings::LOG_STOP_WAITING.to_owned(),
+                    false,
+                );
+            }
+            Ok(StopWaitResult { stopped: false }) | Err(_) => {
+                self.stop_wait_sent = false;
+                self.stop_wait_note = Some(strings::STOP_WAIT_CONTINUED);
+                self.log_line(
+                    LogSource::Purge,
+                    strings::STOP_WAIT_CONTINUED.to_owned(),
+                    false,
+                );
+            }
+        }
     }
 
     /// Starts again from the broker: a dead link is closed and a fresh one is launched (UAC again).
@@ -1097,9 +1134,11 @@ impl UninstallController {
                     if secs > 0 {
                         self.arp_wait_secs = Some(secs);
                         self.stop_wait_sent = false;
+                        self.stop_wait_note = None;
                     } else {
                         self.arp_wait_secs = None;
                         self.stop_wait_sent = false;
+                        self.stop_wait_note = None;
                     }
                 }
                 UninstallStep::Run
@@ -1204,6 +1243,7 @@ impl UninstallController {
         self.waiting = None;
         self.arp_wait_secs = None;
         self.stop_wait_sent = false;
+        self.stop_wait_note = None;
         let mut out = vec![];
         let result = match result {
             Ok(r) => r,
@@ -1313,6 +1353,7 @@ impl UninstallController {
         self.waiting = None;
         self.arp_wait_secs = None;
         self.stop_wait_sent = false;
+        self.stop_wait_note = None;
         let result = match result {
             Ok(r) => r,
             Err(error) => {
@@ -1588,6 +1629,7 @@ impl UninstallController {
         self.current_step = UninstallStep::Run;
         self.arp_wait_secs = None;
         self.stop_wait_sent = false;
+        self.stop_wait_note = None;
         // M5: until the broker says otherwise, the run is watched when the switch is on.
         self.watch = match self.start.watch {
             Some(true) => WatchStatus::Watching,
@@ -1900,6 +1942,7 @@ impl UninstallController {
         self.waiting = None;
         self.arp_wait_secs = None;
         self.stop_wait_sent = false;
+        self.stop_wait_note = None;
     }
 
     fn fail_running_step(&mut self) {
@@ -1918,6 +1961,7 @@ impl UninstallController {
         self.waiting = None;
         self.arp_wait_secs = None;
         self.stop_wait_sent = false;
+        self.stop_wait_note = None;
         self.active_step = None;
         self.notices.clear();
         self.command = None;

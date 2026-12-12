@@ -54,7 +54,7 @@ use purge_engine::pipeline::{
 use purge_exec::storage::{StorageError, StorageRoots};
 use purge_identity::kbdata::Kb;
 use purge_inventory::quiet::QuietCommand;
-use purge_inventory::runner::{LiveHost, RunOptions};
+use purge_inventory::runner::{GraceControl, GraceRunGuard, LiveHost, RunOptions};
 use purge_inventory::verify_gone::{self, VerifyTarget};
 use purge_model::{
     Candidate, FileTime, Fingerprint, ProgramId, RunOutcome, Target, TraceDoc, TraceReason,
@@ -99,8 +99,8 @@ pub struct RunRequest<'a> {
     pub progress: &'a mut dyn FnMut(&str),
     /// Called on post-exit ARP grace wait transitions with the progress line and `grace_wait_secs`.
     pub on_wait_line: Option<pipeline::WaitLine<'a>>,
-    /// Set by `uninstall.stop_wait` to end the post-exit ARP grace wait early.
-    pub stop_grace: Option<&'a AtomicBool>,
+    /// Generation-tagged RAII guard for this run's post-exit ARP grace wait (`uninstall.stop_wait`).
+    pub grace: Option<&'a GraceRunGuard<'a>>,
 }
 
 /// The machine behind the handler. The binary's [`LiveMachine`] reads the real registry, file system and
@@ -300,8 +300,6 @@ impl Machine for LiveMachine {
             host: LiveHost::new(),
             watch: request.watch,
         };
-        let stop_flag = request.stop_grace;
-        let check_stop = move || stop_flag.is_some_and(|flag| flag.load(Ordering::SeqCst));
         let mut on_wait_line = request.on_wait_line;
         let mut forward_wait = |line: &str, grace_secs: Option<u64>| {
             if let Some(cb) = on_wait_line.as_deref_mut() {
@@ -311,7 +309,7 @@ impl Machine for LiveMachine {
         let mut hooks = UninstallHooks {
             quiet: request.quiet,
             on_wait_line: Some(&mut forward_wait),
-            stop_grace: stop_flag.map(|_| &check_stop as &dyn Fn() -> bool),
+            grace: request.grace,
         };
         pipeline::uninstall_with_hooks(
             self.sources(),
@@ -591,8 +589,7 @@ impl<H> FlowHandler for H where
 pub struct Flow {
     machine: Arc<dyn Machine>,
     tracer: Option<Arc<dyn Tracer>>,
-    in_grace: AtomicBool,
-    stop_grace: AtomicBool,
+    grace: GraceControl,
 }
 
 impl Flow {
@@ -601,8 +598,7 @@ impl Flow {
         Flow {
             machine,
             tracer: None,
-            in_grace: AtomicBool::new(false),
-            stop_grace: AtomicBool::new(false),
+            grace: GraceControl::default(),
         }
     }
 
@@ -612,8 +608,7 @@ impl Flow {
         Self {
             machine: Arc::new(LiveMachine::new(store.clone())),
             tracer: Some(Arc::new(LiveTracer(store))),
-            in_grace: AtomicBool::new(false),
-            stop_grace: AtomicBool::new(false),
+            grace: GraceControl::default(),
         }
     }
 
@@ -622,8 +617,7 @@ impl Flow {
         Self {
             machine,
             tracer: Some(tracer),
-            in_grace: AtomicBool::new(false),
-            stop_grace: AtomicBool::new(false),
+            grace: GraceControl::default(),
         }
     }
 
@@ -935,14 +929,10 @@ struct RunProgress<'a, H: FlowHandler> {
     program: ProgramId,
     done: u64,
     failed: bool,
-    in_grace: &'a AtomicBool,
 }
 
 impl<H: FlowHandler> RunProgress<'_, H> {
     fn send(&mut self, line: &str, grace_wait_secs: Option<u64>) {
-        if let Some(secs) = grace_wait_secs {
-            self.in_grace.store(secs > 0, Ordering::SeqCst);
-        }
         if self.failed {
             return;
         }
@@ -965,10 +955,7 @@ impl<H: FlowHandler> RunProgress<'_, H> {
 /// `uninstall.stop_wait`: ends an active post-exit ARP grace wait early so the run checks what is
 /// left right away (never cancels or kills the uninstaller).
 fn stop_wait(flow: &Flow) -> Result<Value, ErrorObject> {
-    let stopped = flow.in_grace.load(Ordering::SeqCst);
-    if stopped {
-        flow.stop_grace.store(true, Ordering::SeqCst);
-    }
+    let stopped = flow.grace.request_stop();
     serde_json::to_value(StopWaitResult { stopped })
         .map_err(|e| ErrorObject::runtime(e.to_string()))
 }
@@ -1047,14 +1034,12 @@ fn run<H: FlowHandler>(
             .fingerprint
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        flow.in_grace.store(false, Ordering::SeqCst);
-        flow.stop_grace.store(false, Ordering::SeqCst);
+        let grace_guard = flow.grace.begin_run();
         let progress = RefCell::new(RunProgress {
             ctx,
             program: program.clone(),
             done: 0,
             failed: false,
-            in_grace: &flow.in_grace,
         });
         let mut plain_progress = |line: &str| progress.borrow_mut().send(line, None);
         let mut wait_progress = |line: &str, grace_wait_secs: Option<u64>| {
@@ -1085,10 +1070,9 @@ fn run<H: FlowHandler>(
             quiet: params.quiet,
             progress: &mut plain_progress,
             on_wait_line: Some(&mut wait_progress),
-            stop_grace: Some(&flow.stop_grace),
+            grace: Some(&grace_guard),
         });
-        flow.in_grace.store(false, Ordering::SeqCst);
-        flow.stop_grace.store(false, Ordering::SeqCst);
+        drop(grace_guard);
         let capture = if result.is_err() && watching {
             Err(TraceReason::Failed)
         } else {

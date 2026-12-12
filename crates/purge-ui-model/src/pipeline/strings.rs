@@ -83,7 +83,10 @@ pub const WAIT_ARP_BANNER: &str =
 pub const WAIT_ARP_HINT: &str = "You can stop waiting to check for leftovers now.";
 /// Post-exit ARP grace wait: text shown after "Stop waiting" is clicked.
 pub const WAIT_ARP_STOPPING: &str = "Stopping the wait and checking what is left\u{2026}";
-/// Run log line when the user clicks "Stop waiting".
+/// Post-exit ARP grace wait: plain line shown when `uninstall.stop_wait` could not stop the wait
+/// (send failure, older server error, or `stopped: false`).
+pub const STOP_WAIT_CONTINUED: &str = "Could not stop waiting; the wait continues.";
+/// Run log line when the server confirms "Stop waiting".
 pub const LOG_STOP_WAITING: &str =
     "Stopped waiting for Windows to update the installed programs list.";
 /// Find step running.

@@ -146,6 +146,7 @@ pub(crate) struct ScriptedRun {
     pub(crate) exit_code: Option<u32>,
     pub(crate) verify: VerifyGone,
     pub(crate) wait_for_stop_grace: bool,
+    pub(crate) panic_in_grace: bool,
     pub(crate) pending_reboot: bool,
 }
 
@@ -156,6 +157,7 @@ impl Default for ScriptedRun {
             exit_code: Some(0),
             verify: VerifyGone::new(true, true, true),
             wait_for_stop_grace: false,
+            panic_in_grace: false,
             pending_reboot: false,
         }
     }
@@ -239,6 +241,9 @@ impl Machine for FixtureMachine {
         (request.progress)("uninstall: scripted");
         let script = *self.scripted.lock().unwrap();
         if script.wait_for_stop_grace {
+            if let Some(grace) = request.grace {
+                grace.enter_grace();
+            }
             if let Some(cb) = request.on_wait_line.as_deref_mut() {
                 cb(
                     "The uninstaller has finished. Waiting up to 3 minutes for Windows to remove \
@@ -246,15 +251,18 @@ impl Machine for FixtureMachine {
                     Some(180),
                 );
             }
+            if script.panic_in_grace {
+                panic!("simulated panic while in grace");
+            }
             let deadline = std::time::Instant::now() + SECS;
             while std::time::Instant::now() < deadline {
-                if request
-                    .stop_grace
-                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
-                {
+                if request.grace.is_some_and(|g| g.should_stop()) {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if let Some(grace) = request.grace {
+                grace.leave_grace();
             }
             if let Some(cb) = request.on_wait_line.as_deref_mut() {
                 cb(
@@ -2743,6 +2751,7 @@ fn stop_wait_ends_broker_arp_grace_early_and_reports_pending_reboot() {
         exit_code: Some(0),
         verify: VerifyGone::new(false, true, true),
         wait_for_stop_grace: true,
+        panic_in_grace: false,
         pending_reboot: true,
     });
     // Start uninstall.run (id 4).
@@ -2802,6 +2811,40 @@ fn stop_wait_ends_broker_arp_grace_early_and_reports_pending_reboot() {
         "{run_reply}"
     );
     assert_eq!(run_reply["result"]["pending_reboot"], true, "{run_reply}");
+
+    c.close();
+    b.exit(SECS);
+}
+
+/// H3: a panic inside `run_uninstall` while in grace unwinds the RAII `GraceRunGuard`, so
+/// subsequent `uninstall.stop_wait` calls answer `stopped: false` (never stuck `true`).
+#[test]
+fn h3_panic_during_grace_clears_in_grace_via_raii() {
+    let mut b = Broker::start(FixtureMachine::new(app_fixture()));
+    let c = b.client();
+
+    let prep = prepared(&c, 2, &[broker_id()]);
+    let session = prep["result"]["programs"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    b.machine.script(ScriptedRun {
+        outcome: RunOutcome::Success,
+        exit_code: Some(0),
+        verify: VerifyGone::new(false, true, true),
+        wait_for_stop_grace: true,
+        panic_in_grace: true,
+        pending_reboot: false,
+    });
+    let reply = run_approved(&b, &c, 3, &session, false);
+    assert_eq!(kind(&reply), "runtime", "{reply}");
+
+    // RAII guard dropped on unwind -> stop_wait sees in_grace == false (failed on 2e7f11fc).
+    let after_panic = ask(&c, 4, "uninstall.stop_wait", json!({}));
+    assert_eq!(
+        after_panic["result"]["stopped"], false,
+        "in_grace must be cleared on panic: {after_panic}"
+    );
 
     c.close();
     b.exit(SECS);

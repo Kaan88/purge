@@ -1528,6 +1528,7 @@ fn arp_grace_wait_updates_controller_state_and_stop_waiting_requests_stop_once()
     assert!(!c.is_stopping_wait());
 
     // Clicking "Stop waiting" sends StopWait for Broker route once; repeated clicks are ignored.
+    // Nothing is logged as "Stopped waiting" until the server confirms (M1).
     let stop = c.stop_waiting();
     assert_eq!(
         stop,
@@ -1537,6 +1538,50 @@ fn arp_grace_wait_updates_controller_state_and_stop_waiting_requests_stop_once()
     );
     assert!(c.is_stopping_wait());
     assert!(c.stop_waiting().is_empty());
+    assert!(
+        !c.log().iter().any(|l| l.text == strings::LOG_STOP_WAITING),
+        "must not log Stopped waiting before confirmation: {:?}",
+        c.log()
+    );
+
+    // Server error / stopped:false re-enables the button and explains that the wait continues (M1).
+    c.on_stop_wait(Err(CallError::Rpc(ErrorObject::method_not_found())));
+    assert!(!c.is_stopping_wait(), "button re-enabled after error");
+    assert_eq!(c.stop_wait_note(), Some(strings::STOP_WAIT_CONTINUED));
+
+    // Retry and receive stopped: false -> re-enabled again.
+    let retry_stop = c.stop_waiting();
+    assert_eq!(
+        retry_stop,
+        vec![PipelineRequest::StopWait {
+            route: Route::Broker
+        }]
+    );
+    assert!(c.is_stopping_wait());
+    assert_eq!(c.stop_wait_note(), None);
+    c.on_stop_wait(Ok(purge_rpc::methods::StopWaitResult { stopped: false }));
+    assert!(
+        !c.is_stopping_wait(),
+        "button re-enabled after stopped:false"
+    );
+    assert_eq!(c.stop_wait_note(), Some(strings::STOP_WAIT_CONTINUED));
+
+    // Retry and receive stopped: true -> confirmed and logged!
+    let final_stop = c.stop_waiting();
+    assert_eq!(
+        final_stop,
+        vec![PipelineRequest::StopWait {
+            route: Route::Broker
+        }]
+    );
+    c.on_stop_wait(Ok(purge_rpc::methods::StopWaitResult { stopped: true }));
+    assert!(c.is_stopping_wait());
+    assert_eq!(c.stop_wait_note(), None);
+    assert!(
+        c.log().iter().any(|l| l.text == strings::LOG_STOP_WAITING),
+        "confirmed stop should be logged: {:?}",
+        c.log()
+    );
 
     // End of grace wait clears the waiting state.
     c.on_progress(&Progress {

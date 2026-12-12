@@ -24,9 +24,8 @@
 //! the job and its creation belong to `purge-inventory`'s [`ProcessHost`].
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-use purge_inventory::runner::{ProcessHost, RunOptions};
+use purge_inventory::runner::{GraceRunGuard, ProcessHost, RunOptions};
 use purge_model::{InventoryEntry, ProgramId};
 use purge_rpc::error::{ErrorData, ErrorObject, IdKind, LevelRefusal};
 use purge_rpc::frame::{FrameError, RequestId};
@@ -247,7 +246,7 @@ pub fn handle_run_user(
         .entry(&params.program_id)
         .ok_or_else(|| gone_program(&params.program_id))?;
     handle_run_user_entry_with(
-        request, params, entry, sources, host, level, options, None, None, notify,
+        request, params, entry, sources, host, level, options, None, notify,
     )
 }
 
@@ -265,12 +264,12 @@ pub fn handle_run_user_entry(
     notify: &mut dyn Notify,
 ) -> Result<RunUserResult, ErrorObject> {
     handle_run_user_entry_with(
-        request, params, entry, sources, host, level, options, None, None, notify,
+        request, params, entry, sources, host, level, options, None, notify,
     )
 }
 
-/// [`handle_run_user_entry`] with shared grace-wait state so `uninstall.stop_wait` on the reader
-/// thread can end a post-exit ARP grace wait early.
+/// [`handle_run_user_entry`] with a generation-tagged [`GraceRunGuard`] so `uninstall.stop_wait`
+/// on the reader thread can end a post-exit ARP grace wait early.
 #[allow(clippy::too_many_arguments)]
 pub fn handle_run_user_entry_with(
     request: RequestId,
@@ -280,8 +279,7 @@ pub fn handle_run_user_entry_with(
     host: &mut dyn ProcessHost,
     level: &Level,
     options: &RunOptions,
-    in_grace: Option<&AtomicBool>,
-    stop_grace: Option<&AtomicBool>,
+    grace: Option<&GraceRunGuard<'_>>,
     notify: &mut dyn Notify,
 ) -> Result<RunUserResult, ErrorObject> {
     let env = sources.sys.env().unwrap_or_default();
@@ -319,15 +317,9 @@ pub fn handle_run_user_entry_with(
         notify: &'a mut dyn Notify,
         done: u64,
         error: Option<FrameError>,
-        in_grace: Option<&'a AtomicBool>,
     }
     impl Sink<'_> {
         fn send(&mut self, line: &str, grace_wait_secs: Option<u64>) {
-            if let Some(flag) = self.in_grace
-                && let Some(secs) = grace_wait_secs
-            {
-                flag.store(secs > 0, Ordering::SeqCst);
-            }
             self.done += 1;
             if self.error.is_none() {
                 let notification = ServerNotification::UninstallProgress(Progress {
@@ -345,31 +337,22 @@ pub fn handle_run_user_entry_with(
         }
     }
 
-    if let Some(flag) = in_grace {
-        flag.store(false, Ordering::SeqCst);
-    }
-    if let Some(flag) = stop_grace {
-        flag.store(false, Ordering::SeqCst);
-    }
-
     let sink = RefCell::new(Sink {
         request,
         program_id: params.program_id.clone(),
         notify,
         done: 0,
         error: None,
-        in_grace,
     });
     let result = {
         let mut progress = |line: &str| sink.borrow_mut().send(line, None);
         let mut on_wait = |line: &str, grace_secs: Option<u64>| {
             sink.borrow_mut().send(line, grace_secs);
         };
-        let check_stop = || stop_grace.is_some_and(|flag| flag.load(Ordering::SeqCst));
         let mut hooks = UninstallHooks {
             quiet: params.quiet,
             on_wait_line: Some(&mut on_wait),
-            stop_grace: stop_grace.map(|_| &check_stop as &dyn Fn() -> bool),
+            grace,
         };
         pipeline::uninstall_with_hooks(
             sources,
@@ -382,9 +365,6 @@ pub fn handle_run_user_entry_with(
             &mut progress,
         )
     };
-    if let Some(flag) = in_grace {
-        flag.store(false, Ordering::SeqCst);
-    }
     if let Some(error) = sink.into_inner().error {
         return Err(ErrorObject::runtime(format!(
             "cannot send uninstall.progress: {error}"

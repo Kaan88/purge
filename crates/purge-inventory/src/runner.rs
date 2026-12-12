@@ -40,15 +40,17 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use purge_model::{
-    FileTime, InstallerKind, InventoryEntry, ProcessSeen, RunDoc, RunOutcome, RunSchema, WritableBy,
+    FileTime, InventoryEntry, ProcessSeen, RunDoc, RunOutcome, RunSchema, WritableBy,
 };
 use purge_source::filesystem::FileSystemSource;
 use purge_source::registry::RegistrySource;
 use purge_source::system::SystemSource;
-use purge_source::types::{ExistsState, REG_MULTI_SZ, SourceError};
+use purge_source::types::{ExistsState, REG_MULTI_SZ, RegData, SourceError};
+use purge_win::env::{EnvMap, expand_with};
 use purge_win::process::{self as winproc, JobProcess, SpawnOptions};
 use serde::{Deserialize, Serialize};
 
@@ -173,12 +175,21 @@ pub enum WaitEnd {
 /// Progress of the post-exit ARP wait in [`run_uninstall_with`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitEvent {
-    /// The uninstaller process tree and Windows Installer are idle, while the ARP key is still
-    /// present. The runner will wait up to `grace` for Windows to remove it.
+    /// The uninstaller process tree and Windows Installer have been idle for `quiet_polls`
+    /// consecutive polls while the ARP key is still present. The runner will wait up to `grace`
+    /// for Windows to remove it.
     ArpGraceStarted {
         /// Maximum wait before giving up and proceeding to verify-gone.
         grace: Duration,
     },
+    /// The process tree or Windows Installer became active again while in the post-exit grace
+    /// wait, so the runner left grace and resumed waiting for the uninstaller. Callers must clear
+    /// `in_grace` and discard any pending stop request.
+    ArpGraceResumed,
+    /// The wait loop left the post-exit ARP grace wait right before `wait()` returned (before
+    /// post-wait verify-gone and reboot-pending detection). Callers must clear `in_grace` here so
+    /// late `uninstall.stop_wait` requests cannot race with post-wait checks.
+    ArpGraceLeft,
     /// The ARP key disappeared during the post-exit grace wait.
     ArpRemoved {
         /// Time spent waiting after the process tree and MSI went idle.
@@ -193,11 +204,124 @@ pub enum WaitEvent {
         grace: Duration,
         /// True when the caller stopped the grace wait early.
         stopped_early: bool,
-        /// True when the run created reboot-pending removal work (new `RunOnce`/`RunOnceEx` or
-        /// app-related `PendingFileRenameOperations` entries, or MSI `InProgress`) or exited with a
-        /// reboot-required code while the ARP key remained.
+        /// True when the run created app-scoped reboot-pending removal work (new `RunOnce`/
+        /// `RunOnceEx`, app-matched `PendingFileRenameOperations`, or product-matched MSI
+        /// `InProgress`) or exited with a reboot-required code while the ARP key remained.
         pending_reboot: bool,
     },
+}
+
+#[derive(Debug, Default)]
+struct GraceInner {
+    generation: u64,
+    active_run: Option<u64>,
+    in_grace: bool,
+    stop_requested_for: Option<u64>,
+}
+
+/// Generation-tagged coordination between an uninstall run and `uninstall.stop_wait`.
+///
+/// Every run acquires a [`GraceRunGuard`] with a fresh generation. Stop requests outside an
+/// active grace wait or for an older generation return `false` and leave no flag behind; leaving
+/// grace or dropping the guard (including on unwind) clears `in_grace` and discards any pending
+/// stop request.
+#[derive(Debug, Default)]
+pub struct GraceControl {
+    inner: Mutex<GraceInner>,
+}
+
+impl GraceControl {
+    /// Starts a new uninstall run generation and returns an RAII guard that clears grace state on
+    /// drop (including on panic).
+    pub fn begin_run(&self) -> GraceRunGuard<'_> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.generation = g.generation.wrapping_add(1).max(1);
+        let generation = g.generation;
+        g.active_run = Some(generation);
+        g.in_grace = false;
+        g.stop_requested_for = None;
+        GraceRunGuard {
+            control: self,
+            generation,
+        }
+    }
+
+    /// Requests ending the current post-exit ARP grace wait early (`uninstall.stop_wait`).
+    /// Returns `true` only while a run is actively in grace; otherwise returns `false` and leaves
+    /// no flag behind.
+    pub fn request_stop(&self) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(generation) = g.active_run
+            && g.in_grace
+        {
+            g.stop_requested_for = Some(generation);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Requests ending the grace wait only if `generation` is the active run and currently in
+    /// grace. Returns `false` and leaves no flag behind otherwise.
+    pub fn request_stop_for(&self, generation: u64) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.active_run == Some(generation) && g.in_grace {
+            g.stop_requested_for = Some(generation);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// RAII handle for one uninstall run's grace state in [`GraceControl`].
+pub struct GraceRunGuard<'a> {
+    control: &'a GraceControl,
+    generation: u64,
+}
+
+impl GraceRunGuard<'_> {
+    /// This run's generation tag.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Enters the post-exit ARP grace wait for this run, clearing any stale stop request.
+    pub fn enter_grace(&self) {
+        let mut g = self.control.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.active_run == Some(self.generation) {
+            g.in_grace = true;
+            g.stop_requested_for = None;
+        }
+    }
+
+    /// Leaves the post-exit ARP grace wait for this run and discards any pending stop request.
+    pub fn leave_grace(&self) {
+        let mut g = self.control.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.active_run == Some(self.generation) {
+            g.in_grace = false;
+            g.stop_requested_for = None;
+        }
+    }
+
+    /// True only while this run is in grace and received a stop request for this generation.
+    pub fn should_stop(&self) -> bool {
+        let g = self.control.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.active_run == Some(self.generation)
+            && g.in_grace
+            && g.stop_requested_for == Some(self.generation)
+    }
+}
+
+impl Drop for GraceRunGuard<'_> {
+    fn drop(&mut self) {
+        let mut g = self.control.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.active_run == Some(self.generation) {
+            g.active_run = None;
+            g.in_grace = false;
+            g.stop_requested_for = None;
+        }
+    }
 }
 
 /// Optional callbacks for observing and ending the post-exit ARP grace wait early in
@@ -363,6 +487,7 @@ fn wait(
     let quiet_needed = opts.quiet_polls.max(1);
     let mut quiet_count = 0u32;
     let mut idle_since: Option<FileTime> = None;
+    let mut idle_polls = 0u32;
     let mut grace_started: Option<(FileTime, Duration)> = None;
     loop {
         let now = host.now();
@@ -419,6 +544,7 @@ fn wait(
 
         if idle && arp != ExistsState::Absent {
             let since = *idle_since.get_or_insert(now);
+            idle_polls += 1;
             // The root's code is only read once everything is idle: an exit code of a root whose
             // children still run says nothing about how the removal ends.
             let failed = matches!(
@@ -430,13 +556,22 @@ fn wait(
             } else {
                 opts.arp_grace
             };
-            if grace_started.is_none() && !grace.is_zero() {
+            if grace_started.is_none()
+                && idle_polls >= quiet_needed
+                && !grace.is_zero()
+                && elapsed(since, now) < grace
+            {
                 grace_started = Some((since, grace));
                 if let Some(cb) = hooks.on_wait.as_deref_mut() {
                     cb(WaitEvent::ArpGraceStarted { grace });
                 }
             }
             if elapsed(since, now) >= grace {
+                if grace_started.is_some()
+                    && let Some(cb) = hooks.on_wait.as_deref_mut()
+                {
+                    cb(WaitEvent::ArpGraceLeft);
+                }
                 return Waited {
                     end: WaitEnd::ArpStayed,
                     t_end: now,
@@ -444,22 +579,34 @@ fn wait(
                     stopped_early: false,
                 };
             }
-            if hooks.stop_grace.is_some_and(|stop| stop()) {
+            if grace_started.is_some() && hooks.stop_grace.is_some_and(|stop| stop()) {
+                if let Some(cb) = hooks.on_wait.as_deref_mut() {
+                    cb(WaitEvent::ArpGraceLeft);
+                }
                 return Waited {
                     end: WaitEnd::ArpStayed,
                     t_end: now,
-                    grace_started: grace_started.or(Some((since, grace))),
+                    grace_started,
                     stopped_early: true,
                 };
             }
         } else {
             idle_since = None;
-            if !idle {
+            idle_polls = 0;
+            if !idle && grace_started.is_some() {
                 grace_started = None;
+                if let Some(cb) = hooks.on_wait.as_deref_mut() {
+                    cb(WaitEvent::ArpGraceResumed);
+                }
             }
         }
 
         if elapsed(t_start, now) >= opts.timeout {
+            if grace_started.is_some()
+                && let Some(cb) = hooks.on_wait.as_deref_mut()
+            {
+                cb(WaitEvent::ArpGraceLeft);
+            }
             return Waited {
                 end: WaitEnd::TimedOut,
                 t_end: now,
@@ -492,7 +639,7 @@ const HKLM_RUN_ONCE_EX_KEYS: [&str; 2] = [
     r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnceEx",
 ];
 
-type RegValueMap = BTreeMap<String, (u32, Vec<u8>)>;
+type RegValueMap = BTreeMap<String, RegData>;
 type RunOnceExSnapshot = (RegValueMap, BTreeMap<String, Option<RegValueMap>>);
 type PfroPairs = Vec<(String, String)>;
 
@@ -547,7 +694,7 @@ fn read_reg_values(reg: &dyn RegistrySource, key: &str) -> Option<RegValueMap> {
             let mut map = BTreeMap::new();
             for v in values {
                 if !v.data.data_unknown {
-                    map.insert(v.name.to_ascii_lowercase(), (v.data.ty, v.data.bytes));
+                    map.insert(v.name.to_ascii_lowercase(), v.data);
                 }
             }
             Some(map)
@@ -574,15 +721,21 @@ fn read_run_once_ex(reg: &dyn RegistrySource, root: &str) -> Option<RunOnceExSna
     Some((vals, subs))
 }
 
-fn collect_user_sids(
-    reg: &dyn RegistrySource,
-    sys: &dyn SystemSource,
-    entry: &InventoryEntry,
-) -> Vec<String> {
+fn is_service_sid(sid: &str) -> bool {
+    matches!(
+        sid.to_ascii_uppercase().as_str(),
+        "S-1-5-18" | "S-1-5-19" | "S-1-5-20"
+    )
+}
+
+/// Only the target entry's hive SID and the current interactive user's SID (never other loaded
+/// users or well-known service SIDs).
+fn collect_target_user_sids(sys: &dyn SystemSource, entry: &InventoryEntry) -> Vec<String> {
     let mut sids = Vec::new();
     let mut push = |sid: &str| {
         let trimmed = sid.trim();
         if !trimmed.is_empty()
+            && !is_service_sid(trimmed)
             && !sids
                 .iter()
                 .any(|s: &String| s.eq_ignore_ascii_case(trimmed))
@@ -590,79 +743,137 @@ fn collect_user_sids(
             sids.push(trimmed.to_owned());
         }
     };
-    if let Ok(loaded) = reg.loaded_user_sids() {
-        for sid in loaded {
-            push(&sid);
-        }
+    if let Some(sid) = entry.hive_sid.as_deref() {
+        push(sid);
     }
     if let Ok(sid) = sys.user_sid() {
         push(&sid);
     }
-    if let Some(sid) = entry.hive_sid.as_deref() {
-        push(sid);
-    }
     sids
 }
 
-fn has_added_or_changed_value(before: &RegValueMap, after: &RegValueMap) -> bool {
-    after
-        .iter()
-        .any(|(name, data)| before.get(name) != Some(data))
+fn same_reg_data(a: &RegData, b: &RegData) -> bool {
+    a.ty == b.ty && a.bytes == b.bytes
 }
 
-/// Strips NT / Win32 prefixes (`\??\`, `\\?\`, leading `!`) from a `PendingFileRenameOperations`
-/// path before matching against app paths.
-fn clean_pfro_path(raw: &str) -> String {
+/// Strips NT / Win32 prefixes (`\??\`, `\\?\`, leading `!`) and normalises separators without
+/// changing case, ready for `FileSystemSource::long_path`.
+fn strip_pfro_prefix(raw: &str) -> String {
     let s = raw.trim();
     let s = s.strip_prefix('!').unwrap_or(s);
     let s = s
         .strip_prefix(r"\??\")
         .or_else(|| s.strip_prefix(r"\\?\"))
         .unwrap_or(s);
-    fold_path(s)
+    s.replace('/', "\\").trim_end_matches('\\').to_owned()
 }
 
-fn is_generic_segment(seg: &str) -> bool {
+/// Expands 8.3 short names using `fs.long_path`, walking up ancestors when the leaf no longer
+/// exists so a shortened parent folder (like `C:\PROGRA~2\QIMAGE~1`) still resolves.
+fn resolve_long_path(raw: &str, fs: &dyn FileSystemSource) -> String {
+    let cleaned = strip_pfro_prefix(raw);
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    if let Ok(long) = fs.long_path(&cleaned) {
+        return fold_path(&long);
+    }
+    let mut cur = cleaned.as_str();
+    while let Some((parent, _)) = cur.rsplit_once('\\') {
+        if parent.len() <= 2 {
+            break;
+        }
+        if let Ok(long_parent) = fs.long_path(parent) {
+            let tail = &cleaned[parent.len()..];
+            return fold_path(&format!("{}{tail}", long_parent.trim_end_matches('\\')));
+        }
+        cur = parent;
+    }
+    fold_path(&cleaned)
+}
+
+fn is_generic_subfolder(seg: &str) -> bool {
     matches!(
         seg,
-        "" | "c:"
-            | "d:"
-            | "e:"
-            | "bin"
-            | "app"
-            | "apps"
-            | "lib"
-            | "data"
-            | "temp"
+        "bin" | "app" | "apps" | "lib" | "data" | "uninstall" | "uninstaller" | "setup" | "install"
+    )
+}
+
+fn is_broad_or_generic_dir(folded: &str) -> bool {
+    if folded.len() <= 3 {
+        return true;
+    }
+    let Some(leaf) = folded.rsplit('\\').next() else {
+        return true;
+    };
+    if is_generic_subfolder(leaf) {
+        return true;
+    }
+    matches!(
+        leaf,
+        "" | "temp"
             | "tmp"
             | "users"
             | "public"
             | "windows"
             | "system32"
             | "syswow64"
+            | "winsxs"
             | "program files"
             | "program files (x86)"
             | "progra~1"
             | "progra~2"
             | "common files"
             | "programdata"
+            | "progra~3"
             | "appdata"
             | "local"
             | "roaming"
-            | "uninstall"
-            | "uninstaller"
-            | "setup"
-            | "install"
+            | "locallow"
+            | "microsoft"
+            | "windows defender"
     )
 }
 
-/// Path and name clues for matching new `PendingFileRenameOperations` entries to the uninstalled
-/// program (while ignoring unrelated OS/updater churn in `PendingFileRenameOperations`).
+fn env_get<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    env.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.as_str())
+        .filter(|v| !v.trim().is_empty())
+}
+
+fn contains_boundary_token(haystack_low: &str, needle_low: &str) -> bool {
+    if needle_low.is_empty() {
+        return false;
+    }
+    let bytes = haystack_low.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut from = 0usize;
+    while let Some(pos) = haystack_low[from..].find(needle_low) {
+        let start = from + pos;
+        let end = start + needle_low.len();
+        let left_ok = start == 0 || !is_word(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_word(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+/// App-scoped path and identity clues for matching `PendingFileRenameOperations`, `RunOnce`/
+/// `RunOnceEx`, and MSI `InProgress` entries created during this run.
 struct AppRebootClues {
     dirs: Vec<String>,
     files: Vec<String>,
-    segments: Vec<String>,
-    windows_dir: String,
+    excluded_dirs: Vec<String>,
+    arp_key_path: String,
+    arp_key_subpath: Option<String>,
+    arp_uninstall_tail: String,
+    arp_key_name: Option<String>,
+    product_code: Option<(String, String)>,
+    msi_packages: Vec<String>,
 }
 
 impl AppRebootClues {
@@ -671,104 +882,339 @@ impl AppRebootClues {
         roots: &[String],
         main_exes: &[String],
         command: &QuietCommand,
-        env: &BTreeMap<String, String>,
+        fs: &dyn FileSystemSource,
+        user_env: &BTreeMap<String, String>,
+        machine_env: &BTreeMap<String, String>,
     ) -> Self {
-        let windows_dir = env
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("SYSTEMROOT") || k.eq_ignore_ascii_case("WINDIR"))
-            .map(|(_, v)| fold_path(v))
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| r"c:\windows".to_owned());
+        let mut excluded_dirs = Vec::new();
+        let mut push_excluded = |raw: &str| {
+            for candidate in [fold_path(raw), resolve_long_path(raw, fs)] {
+                if candidate.len() > 3 && !excluded_dirs.iter().any(|e| e == &candidate) {
+                    excluded_dirs.push(candidate);
+                }
+            }
+        };
+
+        let windows_dir = env_get(machine_env, "SYSTEMROOT")
+            .or_else(|| env_get(user_env, "SYSTEMROOT"))
+            .or_else(|| env_get(machine_env, "WINDIR"))
+            .or_else(|| env_get(user_env, "WINDIR"))
+            .unwrap_or(r"C:\Windows");
+        push_excluded(windows_dir);
+        push_excluded(&format!(r"{}\WinSxS", windows_dir.trim_end_matches('\\')));
+        push_excluded(&format!(r"{}\Temp", windows_dir.trim_end_matches('\\')));
+
+        let program_data = env_get(machine_env, "PROGRAMDATA")
+            .or_else(|| env_get(user_env, "PROGRAMDATA"))
+            .unwrap_or(r"C:\ProgramData");
+        push_excluded(&format!(
+            r"{}\Microsoft",
+            program_data.trim_end_matches('\\')
+        ));
+        push_excluded(&format!(
+            r"{}\Microsoft\Windows Defender",
+            program_data.trim_end_matches('\\')
+        ));
+
+        let pf = env_get(machine_env, "PROGRAMFILES")
+            .or_else(|| env_get(user_env, "PROGRAMFILES"))
+            .unwrap_or(r"C:\Program Files");
+        push_excluded(&format!(r"{}\Windows Defender", pf.trim_end_matches('\\')));
+        let pf86 = env_get(machine_env, "PROGRAMFILES(X86)")
+            .or_else(|| env_get(user_env, "PROGRAMFILES(X86)"))
+            .unwrap_or(r"C:\Program Files (x86)");
+        push_excluded(&format!(
+            r"{}\Windows Defender",
+            pf86.trim_end_matches('\\')
+        ));
+
+        for env in [user_env, machine_env] {
+            for var in ["TEMP", "TMP"] {
+                if let Some(dir) = env_get(env, var) {
+                    push_excluded(dir);
+                }
+            }
+            if let Some(profile) = env_get(env, "USERPROFILE") {
+                push_excluded(&format!(
+                    r"{}\AppData\Local\Temp",
+                    profile.trim_end_matches('\\')
+                ));
+            }
+            if let Some(local) = env_get(env, "LOCALAPPDATA") {
+                push_excluded(&format!(r"{}\Temp", local.trim_end_matches('\\')));
+            }
+        }
+
+        let arp_key_path = entry.key_path.to_ascii_lowercase();
+        let arp_key_subpath = arp_key_path
+            .split_once('\\')
+            .map(|(_, rest)| rest.to_owned())
+            .filter(|s| !s.is_empty());
+        let key_name = entry.program_id.key_name().trim().to_ascii_lowercase();
+        let arp_uninstall_tail = format!(r"uninstall\{key_name}");
+        let arp_key_name = (key_name.len() >= 4
+            && !is_broad_or_generic_dir(&format!(r"c:\x\{key_name}")))
+        .then_some(key_name);
+
+        let product_code = entry
+            .product_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(|c| {
+                let low = c.to_ascii_lowercase();
+                let bare = low
+                    .strip_prefix('{')
+                    .and_then(|s| s.strip_suffix('}'))
+                    .unwrap_or(&low)
+                    .to_owned();
+                let braced = format!("{{{bare}}}");
+                (braced, bare)
+            });
+
+        let mut msi_packages = Vec::new();
+        if let Some(pkg) = entry
+            .msi
+            .as_ref()
+            .and_then(|m| m.local_package.as_deref())
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            for p in [fold_path(pkg), resolve_long_path(pkg, fs)] {
+                if !p.is_empty() && !msi_packages.iter().any(|existing| existing == &p) {
+                    msi_packages.push(p);
+                }
+            }
+        }
+
         let mut clues = Self {
             dirs: Vec::new(),
             files: Vec::new(),
-            segments: Vec::new(),
-            windows_dir,
+            excluded_dirs,
+            arp_key_path,
+            arp_key_subpath,
+            arp_uninstall_tail,
+            arp_key_name,
+            product_code,
+            msi_packages,
         };
 
+        let no_known_roots = roots.is_empty()
+            && entry
+                .install_location
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty);
+
         for root in roots {
-            clues.push_dir(root);
+            clues.push_dir(root, fs);
         }
         if let Some(loc) = entry.install_location.as_deref() {
-            clues.push_dir(loc);
+            clues.push_dir(loc, fs);
         }
         for exe in main_exes {
-            clues.push_file(exe);
+            clues.push_file(exe, fs, false);
         }
         if Path::new(&command.exe).is_absolute() {
-            clues.push_file(&command.exe);
+            clues.push_file(&command.exe, fs, no_known_roots);
         }
-        // Also extract absolute paths from command args (e.g. Wise's `C:\PROGRA~2\Qimage-U\INSTALL.LOG`).
         for token in split_arg_paths(&command.args) {
-            clues.push_file(&token);
-        }
-        if entry.display_name.trim().len() >= 4 {
-            clues.push_segment(&entry.display_name);
-        }
-        if entry.program_id.key_name().trim().len() >= 4 {
-            clues.push_segment(entry.program_id.key_name());
+            clues.push_file(&token, fs, no_known_roots);
         }
 
         clues
     }
 
-    fn in_windows(&self, p: &str) -> bool {
-        is_under(p, &self.windows_dir)
-    }
-
-    fn push_segment(&mut self, seg: &str) {
-        let folded = seg.trim().to_lowercase();
-        if folded.len() >= 3
-            && !is_generic_segment(&folded)
-            && !self.segments.iter().any(|s| s == &folded)
-        {
-            self.segments.push(folded);
+    fn is_excluded(&self, folded: &str) -> bool {
+        if folded.is_empty() {
+            return true;
         }
+        if self.excluded_dirs.iter().any(|ex| is_under(folded, ex)) {
+            return true;
+        }
+        // Catch WinSxS or Windows Defender even if environment variables differed from the fixture.
+        folded
+            .split('\\')
+            .any(|seg| matches!(seg, "winsxs" | "windows defender"))
     }
 
-    fn push_dir(&mut self, dir: &str) {
-        let folded = fold_path(dir);
-        if folded.len() <= 3 || self.in_windows(&folded) {
+    fn push_dir_raw(&mut self, folded: String) {
+        if self.is_excluded(&folded) || is_broad_or_generic_dir(&folded) {
             return;
-        }
-        if let Some(leaf) = folded.rsplit('\\').next() {
-            if is_generic_segment(leaf) {
-                return;
-            }
-            self.push_segment(leaf);
         }
         if !self.dirs.iter().any(|d| d == &folded) {
             self.dirs.push(folded);
         }
     }
 
-    fn push_file(&mut self, file: &str) {
-        let folded = fold_path(file);
-        if folded.is_empty() || self.in_windows(&folded) {
+    fn push_dir(&mut self, dir: &str, fs: &dyn FileSystemSource) {
+        let raw = fold_path(dir);
+        let long = resolve_long_path(dir, fs);
+        if self.is_excluded(&raw) || self.is_excluded(&long) {
             return;
         }
-        if !self.files.iter().any(|f| f == &folded) {
-            self.files.push(folded.clone());
+        self.push_dir_raw(raw);
+        self.push_dir_raw(long);
+    }
+
+    fn push_file(&mut self, file: &str, fs: &dyn FileSystemSource, promote_generic_leaf: bool) {
+        let raw = fold_path(file);
+        let long = resolve_long_path(file, fs);
+        if raw.is_empty() || self.is_excluded(&raw) || self.is_excluded(&long) {
+            return;
         }
-        if let Some((parent, _)) = folded.rsplit_once('\\') {
-            self.push_dir(parent);
+        for candidate in [&raw, &long] {
+            if !candidate.is_empty() && !self.files.iter().any(|f| f == candidate) {
+                self.files.push(candidate.clone());
+            }
+            if let Some((parent, _)) = candidate.rsplit_once('\\') {
+                if !is_broad_or_generic_dir(parent) {
+                    self.push_dir_raw(parent.to_owned());
+                } else if promote_generic_leaf
+                    && let Some(leaf) = parent.rsplit('\\').next()
+                    && is_generic_subfolder(leaf)
+                    && let Some((grandparent, _)) = parent.rsplit_once('\\')
+                {
+                    // `...\AcmeTool\uninstall\uninst.exe` -> `...\AcmeTool` when no
+                    // InstallLocation or roots exist.
+                    self.push_dir_raw(grandparent.to_owned());
+                }
+            }
         }
     }
 
-    fn matches_path(&self, raw: &str) -> bool {
-        let path = clean_pfro_path(raw);
-        if path.is_empty() {
+    /// True only when `raw` resolves to a non-excluded path equal to one of this program's files
+    /// or equal to / under one of this program's install directories. Never matches ancestors.
+    fn matches_path(&self, raw: &str, fs: &dyn FileSystemSource) -> bool {
+        let cleaned = strip_pfro_prefix(raw);
+        if cleaned.is_empty() {
             return false;
         }
-        if self.dirs.iter().any(|d| is_under(&path, d)) {
-            return true;
+        let raw_folded = fold_path(&cleaned);
+        let long_folded = resolve_long_path(&cleaned, fs);
+        if self.is_excluded(&raw_folded) || self.is_excluded(&long_folded) {
+            return false;
         }
-        if self.files.iter().any(|f| f == &path || is_under(f, &path)) {
-            return true;
+        for candidate in [&raw_folded, &long_folded] {
+            if self.dirs.iter().any(|d| is_under(candidate, d))
+                || self.files.iter().any(|f| f == candidate)
+            {
+                return true;
+            }
         }
-        path.split('\\')
-            .any(|seg| self.segments.iter().any(|wanted| wanted == seg))
+        false
     }
+
+    /// True only when a `RunOnce` / `RunOnceEx` command string names this program's files,
+    /// install folders, uninstaller path, ARP key name, or ProductCode.
+    fn matches_runonce_command(
+        &self,
+        raw: &str,
+        env: &BTreeMap<String, String>,
+        fs: &dyn FileSystemSource,
+    ) -> bool {
+        let trimmed = raw.trim().trim_start_matches('|').trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let map: EnvMap = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let expanded = expand_with(trimmed, &map);
+        for text in [trimmed, expanded.as_str()] {
+            for candidate in extract_command_paths(text) {
+                if self.matches_path(&candidate, fs) {
+                    return true;
+                }
+            }
+            let low = text.to_ascii_lowercase().replace('/', "\\");
+            if low.contains(&self.arp_key_path)
+                || self
+                    .arp_key_subpath
+                    .as_deref()
+                    .is_some_and(|sub| low.contains(sub))
+            {
+                return true;
+            }
+            if contains_boundary_token(&low, &self.arp_uninstall_tail) {
+                return true;
+            }
+            if let Some(name) = self.arp_key_name.as_deref()
+                && contains_boundary_token(&low, name)
+            {
+                return true;
+            }
+            if let Some((braced, bare)) = self.product_code.as_ref()
+                && (low.contains(braced) || contains_boundary_token(&low, bare))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True only when an MSI `InProgress` value names this product's `ProductCode` or package.
+    fn matches_msi_in_progress(&self, raw: &str, fs: &dyn FileSystemSource) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if let Some((braced, bare)) = self.product_code.as_ref()
+            && (low.contains(braced) || contains_boundary_token(&low, bare))
+        {
+            return true;
+        }
+        if !self.msi_packages.is_empty() {
+            let raw_folded = fold_path(trimmed);
+            let long_folded = resolve_long_path(trimmed, fs);
+            if self
+                .msi_packages
+                .iter()
+                .any(|pkg| pkg == &raw_folded || pkg == &long_folded)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Extracts candidate Windows absolute paths (`X:\...`) from a `RunOnce`/`RunOnceEx` command line,
+/// supporting quoted paths, unquoted paths with spaces, and flag-prefixed paths (`/f=C:\...`).
+fn extract_command_paths(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |s: &str| {
+        let cleaned = s.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | ']'));
+        if cleaned.len() >= 3 && !out.iter().any(|existing| existing == cleaned) {
+            out.push(cleaned.to_owned());
+        }
+    };
+    let bytes = cmd.as_bytes();
+    for i in 0..bytes.len().saturating_sub(2) {
+        if bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let tail = &cmd[i..];
+            // Quoted path: take up to the closing quote.
+            if i > 0 && bytes[i - 1] == b'"' {
+                if let Some(end) = tail.find('"') {
+                    push(&tail[..end]);
+                    continue;
+                }
+            }
+            // Unquoted: stop before the next quote, or end of string; also try every whitespace
+            // prefix (CreateProcessW rule) so unquoted paths with spaces and trailing flags match.
+            let span = tail.split('"').next().unwrap_or(tail);
+            push(span);
+            for (idx, ch) in span.char_indices() {
+                if ch.is_whitespace() && idx >= 3 {
+                    push(&span[..idx]);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Extracts tokens from a command's argument string that look like absolute Windows paths
@@ -802,13 +1248,13 @@ fn split_arg_paths(args: &str) -> Vec<String> {
 }
 
 /// Read-only before-run snapshot of Windows reboot-pending removal locations:
-/// `RunOnce`, `RunOnceEx` (64-bit, WOW6432Node, HKLM and user hives), `PendingFileRenameOperations`,
-/// and MSI `InProgress`.
+/// `RunOnce`, `RunOnceEx` (64-bit, WOW6432Node, HKLM and target/current user hives),
+/// `PendingFileRenameOperations`, and MSI `InProgress` values.
 struct RebootSnapshot {
     pfro: Vec<(&'static str, Option<PfroPairs>)>,
     run_once: Vec<(String, Option<RegValueMap>)>,
     run_once_ex: Vec<(String, Option<RunOnceExSnapshot>)>,
-    msi_in_progress_absent: bool,
+    msi_in_progress: Option<RegValueMap>,
 }
 
 impl RebootSnapshot {
@@ -818,7 +1264,7 @@ impl RebootSnapshot {
             .map(|&name| (name, read_pfro(reg, name)))
             .collect();
 
-        let sids = collect_user_sids(reg, sys, entry);
+        let sids = collect_target_user_sids(sys, entry);
         let mut run_once_keys: Vec<String> =
             HKLM_RUN_ONCE_KEYS.iter().map(|&k| k.to_owned()).collect();
         let mut run_once_ex_keys: Vec<String> = HKLM_RUN_ONCE_EX_KEYS
@@ -855,21 +1301,43 @@ impl RebootSnapshot {
             })
             .collect();
 
-        let is_msi = entry.product_code.is_some() || entry.installer_kind == InstallerKind::Msi;
-        let msi_in_progress_absent =
-            is_msi && reg.key_exists(MSI_IN_PROGRESS_KEY) == ExistsState::Absent;
+        let has_msi_identity = entry
+            .product_code
+            .as_deref()
+            .is_some_and(|c| !c.trim().is_empty())
+            || entry
+                .msi
+                .as_ref()
+                .and_then(|m| m.local_package.as_deref())
+                .is_some_and(|p| !p.trim().is_empty());
+        let msi_in_progress = if has_msi_identity {
+            read_reg_values(reg, MSI_IN_PROGRESS_KEY)
+        } else {
+            None
+        };
 
         Self {
             pfro,
             run_once,
             run_once_ex,
-            msi_in_progress_absent,
+            msi_in_progress,
         }
     }
 
-    /// True when the run created new reboot-pending removal work in any tracked location.
-    fn has_new_removal_work(&self, reg: &dyn RegistrySource, clues: &AppRebootClues) -> bool {
-        // 1. New or changed RunOnce entries.
+    /// True only when the run created new app-scoped reboot-pending removal work.
+    fn has_new_removal_work(
+        &self,
+        reg: &dyn RegistrySource,
+        fs: &dyn FileSystemSource,
+        env: &BTreeMap<String, String>,
+        clues: &AppRebootClues,
+    ) -> bool {
+        let value_matches = |data: &RegData| {
+            data.string()
+                .is_some_and(|text| clues.matches_runonce_command(&text, env, fs))
+        };
+
+        // 1. New or changed app-scoped RunOnce entries.
         for (key, before) in &self.run_once {
             let Some(before_vals) = before.as_ref() else {
                 continue;
@@ -877,12 +1345,17 @@ impl RebootSnapshot {
             let Some(after_vals) = read_reg_values(reg, key) else {
                 continue;
             };
-            if has_added_or_changed_value(before_vals, &after_vals) {
-                return true;
+            for (name, after_data) in &after_vals {
+                let changed = before_vals
+                    .get(name)
+                    .is_none_or(|prev| !same_reg_data(prev, after_data));
+                if changed && value_matches(after_data) {
+                    return true;
+                }
             }
         }
 
-        // 2. New or changed RunOnceEx values or subkeys.
+        // 2. New or changed app-scoped RunOnceEx values (direct or inside subkeys).
         for (root, before) in &self.run_once_ex {
             let Some((before_vals, before_subs)) = before.as_ref() else {
                 continue;
@@ -890,17 +1363,32 @@ impl RebootSnapshot {
             let Some((after_vals, after_subs)) = read_run_once_ex(reg, root) else {
                 continue;
             };
-            if has_added_or_changed_value(before_vals, &after_vals) {
-                return true;
+            for (name, after_data) in &after_vals {
+                let changed = before_vals
+                    .get(name)
+                    .is_none_or(|prev| !same_reg_data(prev, after_data));
+                if changed && value_matches(after_data) {
+                    return true;
+                }
             }
             for (sub, after_sub_vals) in &after_subs {
+                let Some(after_sub_vals) = after_sub_vals.as_ref() else {
+                    continue;
+                };
                 match before_subs.get(sub) {
-                    None => return true,
-                    Some(Some(before_sub_vals)) => {
-                        if let Some(after_sub_vals) = after_sub_vals.as_ref()
-                            && has_added_or_changed_value(before_sub_vals, after_sub_vals)
-                        {
+                    None => {
+                        if after_sub_vals.values().any(&value_matches) {
                             return true;
+                        }
+                    }
+                    Some(Some(before_sub_vals)) => {
+                        for (name, after_data) in after_sub_vals {
+                            let changed = before_sub_vals
+                                .get(name)
+                                .is_none_or(|prev| !same_reg_data(prev, after_data));
+                            if changed && value_matches(after_data) {
+                                return true;
+                            }
                         }
                     }
                     Some(None) => {}
@@ -908,7 +1396,7 @@ impl RebootSnapshot {
             }
         }
 
-        // 3. New PendingFileRenameOperations entries targeting the app's paths.
+        // 3. New PendingFileRenameOperations entries targeting the app's own dirs/files.
         for (name, before) in &self.pfro {
             let Some(before_pairs) = before.as_ref() else {
                 continue;
@@ -930,17 +1418,28 @@ impl RebootSnapshot {
                     *count -= 1;
                     continue;
                 }
-                if clues.matches_path(src) || (!dst.is_empty() && clues.matches_path(dst)) {
+                if clues.matches_path(src, fs) || (!dst.is_empty() && clues.matches_path(dst, fs)) {
                     return true;
                 }
             }
         }
 
-        // 4. MSI InProgress key newly present after an MSI uninstall.
-        if self.msi_in_progress_absent
-            && reg.key_exists(MSI_IN_PROGRESS_KEY) == ExistsState::Present
+        // 4. MSI InProgress naming this product's ProductCode or LocalPackage.
+        if let Some(before_vals) = self.msi_in_progress.as_ref()
+            && let Some(after_vals) = read_reg_values(reg, MSI_IN_PROGRESS_KEY)
         {
-            return true;
+            for (name, after_data) in &after_vals {
+                let changed = before_vals
+                    .get(name)
+                    .is_none_or(|prev| !same_reg_data(prev, after_data));
+                if changed
+                    && after_data
+                        .string()
+                        .is_some_and(|s| clues.matches_msi_in_progress(&s, fs))
+                {
+                    return true;
+                }
+            }
         }
 
         false
@@ -1144,13 +1643,16 @@ pub fn run_uninstall_with(
         current_dir: working_dir.as_deref().map(Path::new),
     };
 
+    let machine_env = sys.machine_env().unwrap_or_default();
     let reboot_before = RebootSnapshot::capture(reg, sys, entry);
     let clues = AppRebootClues::from_run(
         entry,
         req.roots,
         req.main_exes,
         &command,
-        clean_environment.as_ref().unwrap_or(&env),
+        fs,
+        &env,
+        clean_environment.as_ref().unwrap_or(&machine_env),
     );
 
     host.before_spawn();
@@ -1210,7 +1712,12 @@ pub fn run_uninstall_with(
     let pending_reboot = outcome.is_success()
         && !verify.result.arp_gone
         && (outcome == RunOutcome::SuccessReboot
-            || reboot_before.has_new_removal_work(reg, &clues));
+            || reboot_before.has_new_removal_work(
+                reg,
+                fs,
+                clean_environment.as_ref().unwrap_or(&env),
+                &clues,
+            ));
 
     if wait_end == WaitEnd::ArpStayed
         && let Some((since, grace)) = waited.grace_started
@@ -2413,6 +2920,7 @@ mod tests {
                 WaitEvent::ArpGraceStarted {
                     grace: Duration::from_secs(180),
                 },
+                WaitEvent::ArpGraceLeft,
                 WaitEvent::ArpGraceEnded {
                     waited: Duration::from_secs(5),
                     grace: Duration::from_secs(180),
@@ -2628,5 +3136,496 @@ mod tests {
             1603,
         );
         assert!(!r.pending_reboot);
+    }
+
+    /// H1: RunOnce/RunOnceEx entries must be app-scoped and HKU limited to target/current user.
+    #[test]
+    fn h1_runonce_detection_is_app_scoped_and_ignores_other_hives() {
+        const USER_SID: &str = "S-1-5-21-1-2-3-1001";
+        const OTHER_SID: &str = "S-1-5-21-1-2-3-2002";
+        const PRODUCT_CODE: &str = "{11111111-2222-3333-4444-555555555555}";
+
+        let run_case = |after_setup: &dyn Fn(&mut Fixture)| -> RunReport {
+            let mut c = Case::new(secs(2), 0, None);
+            c.entry = entry(View::K64, "Qimage Ultimate", InstallerKind::Msi);
+            c.entry.display_name = "Qimage Ultimate".into();
+            c.entry.product_code = Some(PRODUCT_CODE.into());
+            c.entry.install_location = Some(r"C:\Program Files (x86)\Qimage Ultimate".into());
+            let mut before = Fixture::new();
+            before.add_key(&c.entry.key_path);
+            before.add_file(r"C:\Program Files (x86)\Qimage Ultimate\UNWISE.EXE", 100);
+            before.add_key(&format!(r"HKU\{USER_SID}"));
+            before.add_key(&format!(r"HKU\{OTHER_SID}"));
+            before.add_key(r"HKU\S-1-5-18");
+            before.system_mut().user_sid = Some(USER_SID.into());
+            let mut after = before.clone();
+            after_setup(&mut after);
+            let reg = SwitchingReg {
+                before: &before,
+                after: &after,
+                clock: c.clock.clone(),
+                switch_at: secs(1),
+                arp_key: c.entry.key_path.clone(),
+                arp_gone_at: None,
+            };
+            let cmd = QuietCommand {
+                exe: r"C:\Program Files (x86)\Qimage Ultimate\UNWISE.EXE".into(),
+                args: String::new(),
+                generated: false,
+                kind: InstallerKind::Msi,
+            };
+            let roots = [r"C:\Program Files (x86)\Qimage Ultimate".to_string()];
+            let req = RunRequest {
+                entry: &c.entry,
+                main_exes: &[],
+                roots: &roots,
+                before: None,
+                command: Some(&cmd),
+            };
+            run_uninstall(&mut c.host, &reg, &before, &before, &req, &c.opts).unwrap()
+        };
+
+        // Unrelated RunOnce value -> NOT pending reboot (failed on 2e7f11fc).
+        let r = run_case(&|f| {
+            f.set_value(
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
+                "OneDriveSetup",
+                RegData::from_sz(
+                    r"C:\Users\u\AppData\Local\Microsoft\OneDrive\OneDrive.exe /update",
+                ),
+            );
+        });
+        assert!(
+            !r.pending_reboot,
+            "unrelated RunOnce must not trigger pending_reboot"
+        );
+
+        // Unrelated RunOnceEx subkey -> NOT pending reboot (failed on 2e7f11fc).
+        let r = run_case(&|f| {
+            f.set_value(
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnceEx\0001",
+                "1",
+                RegData::from_sz(r"||C:\OtherVendor\OtherTool\cleanup.exe"),
+            );
+        });
+        assert!(
+            !r.pending_reboot,
+            "unrelated RunOnceEx subkey must not trigger pending_reboot"
+        );
+
+        // Another loaded user's HKU RunOnce and a service hive (S-1-5-18) are ignored even if they
+        // mention the app (failed on 2e7f11fc).
+        let r = run_case(&|f| {
+            f.set_value(
+                &format!(r"HKU\{OTHER_SID}\Software\Microsoft\Windows\CurrentVersion\RunOnce"),
+                "OtherUser",
+                RegData::from_sz(r"C:\Program Files (x86)\Qimage Ultimate\UNWISE.EXE /Z"),
+            );
+            f.set_value(
+                r"HKU\S-1-5-18\Software\Microsoft\Windows\CurrentVersion\RunOnce",
+                "SystemHive",
+                RegData::from_sz(r"C:\Program Files (x86)\Qimage Ultimate\UNWISE.EXE /Z"),
+            );
+        });
+        assert!(
+            !r.pending_reboot,
+            "other user hives and service SIDs must not be checked"
+        );
+
+        // App-scoped RunOnce naming ProductCode -> pending reboot.
+        let r = run_case(&|f| {
+            f.set_value(
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
+                "FinishMsi",
+                RegData::from_sz(&format!("msiexec.exe /x {PRODUCT_CODE} /qn")),
+            );
+        });
+        assert!(r.pending_reboot, "RunOnce naming ProductCode must match");
+
+        // App-scoped RunOnceEx with `||` prefix and unquoted spaces -> pending reboot.
+        let r = run_case(&|f| {
+            f.set_value(
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnceEx\0001",
+                "1",
+                RegData::from_sz(r"||C:\Program Files (x86)\Qimage Ultimate\UNWISE.EXE /Z"),
+            );
+        });
+        assert!(r.pending_reboot, "RunOnceEx naming app exe must match");
+    }
+
+    /// H2: PFRO expands 8.3 short paths, promotes generic-leaf uninstaller folders when no roots
+    /// exist, never matches ancestors, excluded OS/temp/Defender locations, or loose segments.
+    #[test]
+    fn h2_pfro_expands_short_paths_promotes_generic_leaf_and_blocks_false_positives() {
+        // 1. Long folder name in ARP + 8.3 short name in PFRO (fails on 2e7f11fc).
+        let mut c = Case::new(secs(2), 0, None);
+        c.entry = entry(View::K32, "Qimage Ultimate", InstallerKind::Unknown);
+        c.entry.display_name = "Qimage Ultimate".into();
+        c.entry.install_location = Some(r"C:\Program Files (x86)\Qimage Ultimate".into());
+        let long_exe = r"C:\Program Files (x86)\Qimage Ultimate\UNWISE.EXE";
+        let mut before = Fixture::new();
+        before.add_key(&c.entry.key_path);
+        before.add_dir(r"C:\Program Files (x86)");
+        before.set_short_name(r"C:\Program Files (x86)", "PROGRA~2");
+        before.add_dir(r"C:\Program Files (x86)\Qimage Ultimate");
+        before.set_short_name(r"C:\Program Files (x86)\Qimage Ultimate", "QIMAGE~1");
+        before.add_file(long_exe, 100);
+        before
+            .system_mut()
+            .env
+            .insert("TEMP".into(), r"C:\Users\tester\AppData\Local\Temp".into());
+        let mut after = before.clone();
+        after.set_value(
+            SESSION_MANAGER_KEY,
+            "PendingFileRenameOperations",
+            pfro_multi_sz(&[(r"\??\C:\PROGRA~2\QIMAGE~1\UNWISE.EXE", "")]),
+        );
+        let reg = SwitchingReg {
+            before: &before,
+            after: &after,
+            clock: c.clock.clone(),
+            switch_at: secs(1),
+            arp_key: c.entry.key_path.clone(),
+            arp_gone_at: None,
+        };
+        let cmd = QuietCommand {
+            exe: long_exe.into(),
+            args: String::new(),
+            generated: false,
+            kind: InstallerKind::Unknown,
+        };
+        let roots = [r"C:\Program Files (x86)\Qimage Ultimate".to_string()];
+        let exes = [r"C:\Program Files (x86)\Qimage Ultimate\Qimage.exe".to_string()];
+        let req = RunRequest {
+            entry: &c.entry,
+            main_exes: &exes,
+            roots: &roots,
+            before: None,
+            command: Some(&cmd),
+        };
+        let r = run_uninstall(&mut c.host, &reg, &before, &before, &req, &c.opts).unwrap();
+        assert!(
+            r.pending_reboot,
+            "8.3 PFRO path must expand via long_path and match ARP long folder"
+        );
+
+        // 2. False positives must all be rejected (failed on 2e7f11fc):
+        //    - ancestor of tracked file (`C:\Program Files (x86)`)
+        //    - %TEMP% containing the app's name
+        //    - WinSxS / ProgramData\Microsoft / Windows Defender containing the app's name
+        //    - unrelated drive/folder sharing a segment name
+        for bad_pfro in [
+            r"\??\C:\Program Files (x86)",
+            r"\??\C:\Users\tester\AppData\Local\Temp\Qimage Ultimate\tmp.dll",
+            r"\??\C:\Windows\WinSxS\Qimage Ultimate\x.dll",
+            r"\??\C:\ProgramData\Microsoft\Qimage Ultimate\cache.dat",
+            r"\??\C:\ProgramData\Microsoft\Windows Defender\Scans\Qimage Ultimate\s.tmp",
+            r"\??\D:\Backups\Qimage Ultimate\notes.txt",
+        ] {
+            let mut c = Case::new(secs(2), 0, None);
+            c.entry = entry(View::K32, "Qimage Ultimate", InstallerKind::Unknown);
+            c.entry.display_name = "Qimage Ultimate".into();
+            c.entry.install_location = Some(r"C:\Program Files (x86)\Qimage Ultimate".into());
+            let mut after = before.clone();
+            after.set_value(
+                SESSION_MANAGER_KEY,
+                "PendingFileRenameOperations",
+                pfro_multi_sz(&[(bad_pfro, "")]),
+            );
+            let reg = SwitchingReg {
+                before: &before,
+                after: &after,
+                clock: c.clock.clone(),
+                switch_at: secs(1),
+                arp_key: c.entry.key_path.clone(),
+                arp_gone_at: None,
+            };
+            let req = RunRequest {
+                entry: &c.entry,
+                main_exes: &exes,
+                roots: &roots,
+                before: None,
+                command: Some(&cmd),
+            };
+            let r = run_uninstall(&mut c.host, &reg, &before, &before, &req, &c.opts).unwrap();
+            assert!(!r.pending_reboot, "must not match PFRO entry {bad_pfro}");
+        }
+
+        // 3. Generic-leaf uninstaller (`...\AcmeTool\uninstall\uninst.exe`) with NO InstallLocation
+        //    and NO roots promotes `AcmeTool` as a dir clue (failed on 2e7f11fc).
+        let mut c = Case::new(secs(2), 0, None);
+        c.entry = entry(View::K64, "AcmeTool", InstallerKind::Unknown);
+        c.entry.display_name = "AcmeTool".into();
+        c.entry.install_location = None;
+        let acme_uninst = r"C:\Program Files\AcmeTool\uninstall\uninst.exe";
+        let mut acme_before = Fixture::new();
+        acme_before.add_key(&c.entry.key_path);
+        acme_before.add_file(acme_uninst, 100);
+        let mut acme_after = acme_before.clone();
+        acme_after.set_value(
+            SESSION_MANAGER_KEY,
+            "PendingFileRenameOperations",
+            pfro_multi_sz(&[(r"\??\C:\Program Files\AcmeTool\core.dll", "")]),
+        );
+        let reg = SwitchingReg {
+            before: &acme_before,
+            after: &acme_after,
+            clock: c.clock.clone(),
+            switch_at: secs(1),
+            arp_key: c.entry.key_path.clone(),
+            arp_gone_at: None,
+        };
+        let acme_cmd = QuietCommand {
+            exe: acme_uninst.into(),
+            args: String::new(),
+            generated: false,
+            kind: InstallerKind::Unknown,
+        };
+        let req = RunRequest {
+            entry: &c.entry,
+            main_exes: &[],
+            roots: &[],
+            before: None,
+            command: Some(&acme_cmd),
+        };
+        let r =
+            run_uninstall(&mut c.host, &reg, &acme_before, &acme_before, &req, &c.opts).unwrap();
+        assert!(
+            r.pending_reboot,
+            "generic-leaf uninstaller should promote AcmeTool parent dir clue"
+        );
+    }
+
+    /// H3: Grace requires `quiet_polls` consecutive idle polls, leaves grace on re-activity
+    /// discarding pending stops, clears `in_grace` before verify/detection, and binds stops to the
+    /// active run generation with RAII panic cleanup.
+    #[test]
+    fn h3_grace_requires_quiet_polls_resumes_on_activity_and_generation_guards_stops() {
+        // 1. Single idle poll at t=2s followed by MSI activity at t=3s must NOT emit
+        //    ArpGraceStarted or honour stop_grace (failed on 2e7f11fc).
+        let mut c = Case::new(secs(2), 0, Some(secs(5)));
+        c.opts.quiet_polls = 2;
+        c.host.msi = vec![(secs(3), secs(4))]; // idle at 2s (1 poll), busy at 3s, idle at 4s, ARP gone at 5s
+        let reg = ScriptedReg {
+            inner: &c.fixture,
+            clock: c.clock.clone(),
+            gone_at: vec![(c.entry.key_path.clone(), Some(secs(5)))],
+        };
+        let req = RunRequest {
+            entry: &c.entry,
+            main_exes: &[],
+            roots: &[],
+            before: None,
+            command: None,
+        };
+        let mut events = Vec::new();
+        let mut on_wait = |ev| events.push(ev);
+        let always_stop = || true;
+        let mut hooks = RunHooks {
+            on_wait: Some(&mut on_wait),
+            stop_grace: Some(&always_stop),
+        };
+        let report = run_uninstall_with(
+            &mut c.host,
+            &reg,
+            &c.fixture,
+            &c.fixture,
+            &req,
+            &c.opts,
+            &mut hooks,
+        )
+        .unwrap();
+        assert_eq!(report.wait_end, WaitEnd::Settled);
+        assert!(
+            events.is_empty(),
+            "single idle poll before activity must not enter grace or accept stop: {events:?}"
+        );
+
+        // 2. Entering grace after 2 idle polls, then MSI becomes active again: emits
+        //    ArpGraceResumed, clears in_grace and discards pending stop.
+        let mut c = Case::new(secs(2), 0, None);
+        c.opts.quiet_polls = 2;
+        c.opts.arp_grace = Duration::from_secs(20);
+        // Idle at 2s, 3s (enters grace at 3s!), busy at 5s..6s (resumes!), idle again at 6s, 7s (re-enters grace!).
+        c.host.msi = vec![(secs(5), secs(6))];
+        let reg = ScriptedReg {
+            inner: &c.fixture,
+            clock: c.clock.clone(),
+            gone_at: vec![(c.entry.key_path.clone(), None)],
+        };
+        let control = GraceControl::default();
+        let guard = control.begin_run();
+        let mut events = Vec::new();
+        let mut saw_resume = false;
+        let mut on_wait = |ev| {
+            events.push(ev);
+            match ev {
+                WaitEvent::ArpGraceStarted { .. } => {
+                    guard.enter_grace();
+                    // On the second grace entry (after resume), verify no stale stop survived,
+                    // then stop cleanly.
+                    if saw_resume {
+                        assert!(!guard.should_stop(), "stale stop must have been discarded");
+                        assert!(control.request_stop());
+                    }
+                }
+                WaitEvent::ArpGraceResumed => {
+                    saw_resume = true;
+                    // Even if a stop raced right before resume, leaving grace discards it.
+                    let _ = control.request_stop();
+                    guard.leave_grace();
+                    assert!(!guard.should_stop());
+                    assert!(!control.request_stop());
+                }
+                WaitEvent::ArpGraceLeft
+                | WaitEvent::ArpRemoved { .. }
+                | WaitEvent::ArpGraceEnded { .. } => {
+                    guard.leave_grace();
+                }
+            }
+        };
+        let stop_grace = || guard.should_stop();
+        let mut hooks = RunHooks {
+            on_wait: Some(&mut on_wait),
+            stop_grace: Some(&stop_grace),
+        };
+        let report = run_uninstall_with(
+            &mut c.host,
+            &reg,
+            &c.fixture,
+            &c.fixture,
+            &req,
+            &c.opts,
+            &mut hooks,
+        )
+        .unwrap();
+        assert_eq!(report.wait_end, WaitEnd::ArpStayed);
+        assert!(saw_resume);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    WaitEvent::ArpGraceStarted { .. },
+                    WaitEvent::ArpGraceResumed,
+                    WaitEvent::ArpGraceStarted { .. },
+                    WaitEvent::ArpGraceLeft,
+                    WaitEvent::ArpGraceEnded {
+                        stopped_early: true,
+                        ..
+                    },
+                ]
+            ),
+            "unexpected event sequence: {events:?}"
+        );
+        drop(guard);
+
+        // 3. Generation binding & RAII panic cleanup.
+        let g1 = control.begin_run();
+        let gen1 = g1.generation();
+        assert!(!control.request_stop(), "outside grace returns false");
+        g1.enter_grace();
+        assert!(!control.request_stop_for(gen1.wrapping_sub(1)));
+        // Simulate panic while in grace: RAII drop must clear in_grace and pending stop.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = g1;
+            let _ = control.request_stop_for(gen1);
+            panic!("simulated runner panic");
+        }));
+        assert!(
+            !control.request_stop(),
+            "panic unwind must clear in_grace via RAII guard"
+        );
+        let g2 = control.begin_run();
+        assert_ne!(g2.generation(), gen1);
+        g2.enter_grace();
+        assert!(!g2.should_stop(), "new run generation starts clean");
+        assert!(
+            !control.request_stop_for(gen1),
+            "stale generation stop is refused and leaves no flag"
+        );
+        assert!(!g2.should_stop());
+    }
+
+    /// M2: MSI InProgress counts only when naming this product's ProductCode or LocalPackage.
+    #[test]
+    fn m2_msi_in_progress_requires_matching_product_code_or_package() {
+        const OUR_CODE: &str = "{11111111-2222-3333-4444-555555555555}";
+        const OTHER_CODE: &str = "{99999999-8888-7777-6666-555555555555}";
+        const OUR_PKG: &str = r"C:\Windows\Installer\ourpkg.msi";
+
+        let run_case = |after_setup: &dyn Fn(&mut Fixture)| -> RunReport {
+            let mut c = Case::new(secs(2), 0, None);
+            c.entry = entry(View::K64, OUR_CODE, InstallerKind::Msi);
+            c.entry.product_code = Some(OUR_CODE.into());
+            c.entry.msi = Some(purge_model::MsiInfo {
+                context: purge_model::MsiContext::Machine,
+                local_package: Some(OUR_PKG.into()),
+                install_date: None,
+            });
+            let mut before = Fixture::new();
+            before.add_key(&c.entry.key_path);
+            let mut after = before.clone();
+            after_setup(&mut after);
+            let reg = SwitchingReg {
+                before: &before,
+                after: &after,
+                clock: c.clock.clone(),
+                switch_at: secs(1),
+                arp_key: c.entry.key_path.clone(),
+                arp_gone_at: None,
+            };
+            let cmd = QuietCommand {
+                exe: r"C:\Windows\System32\msiexec.exe".into(),
+                args: format!("/x {OUR_CODE} /qn"),
+                generated: true,
+                kind: InstallerKind::Msi,
+            };
+            let req = RunRequest {
+                entry: &c.entry,
+                main_exes: &[],
+                roots: &[],
+                before: None,
+                command: Some(&cmd),
+            };
+            run_uninstall(&mut c.host, &reg, &before, &before, &req, &c.opts).unwrap()
+        };
+
+        // Empty InProgress key or another product's code -> NOT pending reboot (failed on 2e7f11fc).
+        let r = run_case(&|f| {
+            f.add_key(MSI_IN_PROGRESS_KEY);
+        });
+        assert!(!r.pending_reboot, "empty InProgress must not match");
+
+        let r = run_case(&|f| {
+            f.set_value(
+                MSI_IN_PROGRESS_KEY,
+                "ProductCode",
+                RegData::from_sz(OTHER_CODE),
+            );
+        });
+        assert!(
+            !r.pending_reboot,
+            "unrelated MSI ProductCode must not match"
+        );
+
+        // Matching ProductCode -> pending reboot.
+        let r = run_case(&|f| {
+            f.set_value(
+                MSI_IN_PROGRESS_KEY,
+                "ProductCode",
+                RegData::from_sz(OUR_CODE),
+            );
+        });
+        assert!(r.pending_reboot, "matching MSI ProductCode must match");
+
+        // Matching LocalPackage -> pending reboot.
+        let r = run_case(&|f| {
+            f.set_value(
+                MSI_IN_PROGRESS_KEY,
+                "LocalPackage",
+                RegData::from_sz(OUR_PKG),
+            );
+        });
+        assert!(r.pending_reboot, "matching MSI LocalPackage must match");
     }
 }

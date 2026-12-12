@@ -1762,6 +1762,69 @@ fn pending_reboot_program_is_marked_blocks_uninstall_and_clears_when_gone() {
     assert!(!m.is_pending_reboot(&beta));
 }
 
+/// M3: reinstalling the program (changed version, display name, or install date/time) clears the
+/// pending-reboot mark and re-enables Uninstall (failed on 2e7f11fc).
+#[test]
+fn m3_pending_reboot_mark_clears_when_reinstalled_with_new_identity() {
+    use purge_model::{FileTime, InstallTimeEvidence, InstallTimeSource};
+
+    let (mut m, _) = page();
+    let beta = pid("Beta");
+
+    // 1. Version change clears the mark.
+    m.mark_pending_reboot(&beta);
+    assert!(m.is_pending_reboot(&beta));
+    let mut updated = entries();
+    updated
+        .iter_mut()
+        .find(|e| e.id() == &beta)
+        .unwrap()
+        .entry
+        .version = Some("2.0.0".into());
+    m.on_list(Ok(updated));
+    assert!(
+        !m.is_pending_reboot(&beta),
+        "new version must clear pending-reboot mark"
+    );
+    m.on_selection_changed(std::slice::from_ref(&beta), &[]);
+    assert!(m.view().commands.details_uninstall_enabled);
+
+    // 2. Display name change clears the mark.
+    m.mark_pending_reboot(&beta);
+    assert!(m.is_pending_reboot(&beta));
+    let mut renamed = entries();
+    renamed
+        .iter_mut()
+        .find(|e| e.id() == &beta)
+        .unwrap()
+        .entry
+        .display_name = "Beta Pro".into();
+    m.on_list(Ok(renamed));
+    assert!(
+        !m.is_pending_reboot(&beta),
+        "new display name must clear pending-reboot mark"
+    );
+
+    // 3. Install date/time change clears the mark.
+    m.mark_pending_reboot(&beta);
+    assert!(m.is_pending_reboot(&beta));
+    let mut reinstalled = entries();
+    reinstalled
+        .iter_mut()
+        .find(|e| e.id() == &beta)
+        .unwrap()
+        .entry
+        .install_time_evidence = vec![InstallTimeEvidence {
+        source: InstallTimeSource::ArpInstallDate,
+        time: FileTime::from_unix_secs(1_795_000_000),
+    }];
+    m.on_list(Ok(reinstalled));
+    assert!(
+        !m.is_pending_reboot(&beta),
+        "new install date/time must clear pending-reboot mark"
+    );
+}
+
 #[test]
 fn checking_a_removed_row_past_five_keeps_its_program_name() {
     let (mut m, _) = page();

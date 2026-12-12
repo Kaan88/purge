@@ -7,7 +7,7 @@
 
 use purge_rpc::methods::{
     ObservedResult, PrepareResult, Progress, RestorePoint, RouteInfo, RunResult, RunUserResult,
-    ScanResult, WatchResult,
+    ScanResult, StopWaitResult, WatchResult,
 };
 
 use super::force::{ForceController, ForceTarget};
@@ -207,6 +207,8 @@ pub struct UninstallPageView {
     pub arp_wait_secs: Option<u64>,
     /// True once the user clicked "Stop waiting" during the post-exit ARP grace wait.
     pub stopping_wait: bool,
+    /// Short plain note when `uninstall.stop_wait` could not stop the wait and the wait continues.
+    pub stop_wait_note: Option<&'static str>,
     /// M5: the watch line of the Run step (AutomationId `TraceStatusText`); `None` hides it.
     pub trace_text: Option<String>,
     /// The running card.
@@ -853,6 +855,11 @@ impl UninstallPage {
         self.after(requests, env)
     }
 
+    /// See [`UninstallController::on_stop_wait`].
+    pub fn on_stop_wait(&mut self, result: Result<StopWaitResult, CallError>) {
+        self.controller.on_stop_wait(result);
+    }
+
     /// See [`UninstallController::on_run_user`].
     pub fn on_run_user(
         &mut self,
@@ -1098,6 +1105,7 @@ impl UninstallPage {
             awaiting_prompt: c.awaiting_prompt(),
             arp_wait_secs: c.arp_wait_secs(),
             stopping_wait: c.is_stopping_wait(),
+            stop_wait_note: c.stop_wait_note(),
             trace_text: c.watch().text(),
             running: self.running_card(env),
             quiet_row: c.quiet_available(),
@@ -1221,6 +1229,7 @@ impl UninstallPage {
             awaiting_prompt: false,
             arp_wait_secs: None,
             stopping_wait: false,
+            stop_wait_note: None,
             // A forced removal runs no uninstaller: nothing is watched.
             trace_text: None,
             running: None,
