@@ -159,6 +159,7 @@ pub struct PurgeApp {
     pub hover: Option<Id>,
     pub pressed: Option<Id>,
     pressed_copy_path: Option<Key>,
+    pressed_removed_key: Option<Key>,
     menu_opening: u64,
     /// The control the open overlay's focus scope started on (which dialog it was opened for).
     scope_start: Option<Id>,
@@ -258,6 +259,8 @@ pub struct PurgeApp {
     pub review_bounds_check: Option<Result<(), String>>,
     /// Painted focus geometry for the scripted delete-checkbox checks.
     pub delete_outline_check: Option<Result<String, String>>,
+    /// Painted hover fill check while hovering a Leftovers item or group checkbox.
+    pub leftovers_hover_check: Option<Result<String, String>>,
     /// For the walk: the last frame's reading of the open title-row search (every text whole,
     /// the card inside the window, the contrast frame), from `script_steps::search_frame`.
     pub search_frame_check: Option<Result<String, String>>,
@@ -641,6 +644,7 @@ impl PurgeApp {
             hover: None,
             pressed: None,
             pressed_copy_path: None,
+            pressed_removed_key: None,
             menu_opening: 0,
             scope_start: None,
             pal: mdshared_ui::theme::LIGHT,
@@ -706,6 +710,7 @@ impl PurgeApp {
             history_contrast_check: None,
             review_bounds_check: None,
             delete_outline_check: None,
+            leftovers_hover_check: None,
             search_frame_check: None,
             details_wrap_check: None,
             assistant_layout_check: None,
@@ -977,17 +982,28 @@ impl PurgeApp {
     /// and tooltip, which hold themselves under the pointer and cover the page.
     pub(crate) fn hit(&self, x: f32, y: f32) -> Option<&Ctl> {
         let overlay = self.overlay();
-        self.ctls.iter().rev().find(|c| {
-            !c.disabled
-                && (screens::holds_pointer(c.id)
-                    || screens::shows_tip(c.id)
-                    || c.id.0 == "AssistServiceRow"
-                    || !matches!(c.role, Role::Text | Role::Live | Role::Progress(_)))
-                && c.rect.w > 0.0
-                && c.rect.h > 0.0
-                && c.rect.contains(x, y)
-                && (c.modal || !overlay)
-        })
+        for c in self.ctls.iter().rev() {
+            if !(c.rect.w > 0.0 && c.rect.h > 0.0 && c.rect.contains(x, y) && (c.modal || !overlay))
+            {
+                continue;
+            }
+            if c.disabled {
+                // Disabled child action buttons on a removed row swallow the pointer so a click
+                // never falls through to the row underneath and toggles its selection.
+                if matches!(c.id.0, "RemovedCheck" | "RemovedDismiss") {
+                    return None;
+                }
+                continue;
+            }
+            if screens::holds_pointer(c.id)
+                || screens::shows_tip(c.id)
+                || c.id.0 == "AssistServiceRow"
+                || !matches!(c.role, Role::Text | Role::Live | Role::Progress(_))
+            {
+                return Some(c);
+            }
+        }
+        None
     }
 
     /// Keeps the focus scope in step with what is open over the page: opening the confirmation
@@ -1101,6 +1117,7 @@ impl PurgeApp {
     /// over on a page coming in. True when anything was held.
     fn let_go(&mut self) -> bool {
         self.pressed_copy_path = None;
+        self.pressed_removed_key = None;
         let mut ended = self.pressed.take().is_some();
         ended |= self.bar_ptrs.cancel();
         for dd in DD_ALL {
@@ -1681,6 +1698,7 @@ impl PurgeApp {
                     _ => None,
                 };
                 let pr = &mut self.model.programs;
+                pr.commit_removed_sel();
                 let rows = pr.view.removed.as_ref().map(|g| g.rows.as_slice());
                 let row = rows
                     .and_then(|rows| rows.iter().find(|r| Some(&r.program_id) == shown.as_ref()));
@@ -2152,6 +2170,7 @@ impl PurgeApp {
 
     fn press(&mut self, cx: &mut Cx<'_, ()>, x: f32, y: f32, clicks: u32) {
         self.pressed_copy_path = None;
+        self.pressed_removed_key = None;
         self.pointer = (x, y);
         self.focus.pointer_used();
         cx.request_redraw_all();
@@ -2197,6 +2216,8 @@ impl PurgeApp {
         };
         if c.focusable {
             self.focus.focus(c.id);
+        } else if c.id.0 == "RemovedTick" {
+            self.focus.focus(Id("RemovedRow", c.id.1));
         } else if let Role::Entry(list) = c.role
             && self.ctls.iter().any(|l| l.id == id(list) && l.focusable)
         {
@@ -2207,6 +2228,12 @@ impl PurgeApp {
         self.pressed = Some(c.id);
         if c.id == id("CopyPathButton") {
             self.pressed_copy_path = c.key.clone();
+        }
+        if matches!(
+            c.id.0,
+            "RemovedRow" | "RemovedTick" | "RemovedCheck" | "RemovedDismiss"
+        ) {
+            self.pressed_removed_key = c.key.clone();
         }
         match c.role {
             Role::List if c.id == LIST => self.press_list(cx, x, y),
@@ -2257,6 +2284,7 @@ impl PurgeApp {
 
     fn release(&mut self, cx: &mut Cx<'_, ()>, x: f32, y: f32) {
         let copy_path = self.pressed_copy_path.take();
+        let removed_key = self.pressed_removed_key.take();
         self.pointer = (x, y);
         cx.request_redraw_all();
         // TK-14: a release is the sheet's content's only when its press began on the card.
@@ -2297,6 +2325,10 @@ impl PurgeApp {
             && over == pressed
             && (over != id("CopyPathButton")
                 || copy_path.is_some() && copy_path == self.key_of(over))
+            && (!matches!(
+                over.0,
+                "RemovedRow" | "RemovedTick" | "RemovedCheck" | "RemovedDismiss"
+            ) || (removed_key.is_some() && removed_key == self.key_of(over)))
             && matches!(
                 role,
                 Role::Button
@@ -2512,9 +2544,18 @@ impl PurgeApp {
                         self.view.search.clear();
                         self.model.programs.set_query("");
                     }
+                } else if self.removed_group_shown()
+                    && self.focus.focused().is_some_and(Self::is_removed_group_ctl)
+                    && !self.model.programs.page.removed_selected().is_empty()
+                {
+                    self.model.programs.clear_removed_selection();
                 } else if self.model.page == Page::Programs && !self.model.programs.sel().is_empty()
                 {
                     self.model.programs.sel_mut().clear();
+                } else if self.removed_group_shown()
+                    && !self.model.programs.page.removed_selected().is_empty()
+                {
+                    self.model.programs.clear_removed_selection();
                 } else if matches!(self.model.page, Page::History | Page::Quarantine)
                     && self
                         .ctl(id("DeleteNowFlyout"))
@@ -2535,6 +2576,9 @@ impl PurgeApp {
                 self.focus.tab(mods.shift);
                 if let Some(next) = self.focus.focused().filter(|next| Some(*next) != from) {
                     self.reveal_control(next);
+                    if next.0 == "RemovedRow" {
+                        self.sync_removed_focus(next);
+                    }
                 }
                 if self.focus.is_focused(TITLE_SEARCH) {
                     self.open_title_search_from(cx, from);
@@ -2689,6 +2733,9 @@ impl PurgeApp {
                 if press {
                     self.activate(cx, c.id);
                 }
+            }
+            Role::Item(_) if c.id.0 == "RemovedRow" => {
+                self.removed_row_key(cx, c.id, &name, mods);
             }
             Role::Item(_) => {
                 // A short list: the arrows move to the item before or after and select it.
@@ -3279,6 +3326,7 @@ impl PurgeApp {
             return;
         }
         self.model.programs.commit_sel();
+        self.model.programs.commit_removed_sel();
         if self.scripted {
             self.model.programs.out.retain(|req| {
                 if let purge_ui_model::programs::ProgramsRequest::OpenWeb { url } = req {
@@ -3533,6 +3581,9 @@ impl PurgeApp {
             .iter()
             .map(|(author, label)| TabRow::new(label, author))
             .collect();
+        // Removed-outside-Purge rows: a multiselectable ListBox whose ListBoxOptions nest each
+        // row's checkbox and text, matching the Programs list.
+        let mut removed_list = TabRow::new("Removed outside Purge", "RemovedList");
         // Read-only lists (the stepper, the Safety net, the queue, the run's log): a UIA List
         // each, its items ListItems that say where they are.
         let mut plain: Vec<TabRow> = crate::ui::PLAIN_LISTS
@@ -3768,6 +3819,31 @@ impl PurgeApp {
             if let Some(d) = self.descs.iter().find(|(d, _)| *d == c.id) {
                 node.set_description(d.1.clone());
             }
+            if c.id.0 == "RemovedRow" && !c.modal {
+                node.set_position_in_set(removed_list.tabs.len());
+                if overlay {
+                    node.set_hidden();
+                }
+                if removed_list.tabs.is_empty() {
+                    top.push(a11y::id(removed_list.author));
+                }
+                removed_list.add(nid, c.rect);
+                tree.add(nid, node);
+                continue;
+            }
+            if matches!(c.id.0, "RemovedTick" | "RemovedName" | "RemovedLine") && !c.modal {
+                if overlay {
+                    node.set_hidden();
+                }
+                let parent = a11y::id(&Id("RemovedRow", c.id.1).author());
+                tree.add(nid, node);
+                if let Some(p) = tree.get_mut(parent) {
+                    p.push_child(nid);
+                } else {
+                    top.push(nid);
+                }
+                continue;
+            }
             if let Role::Entry(list) = c.role
                 && let Some(l) = plain.iter_mut().find(|l| l.author == list)
             {
@@ -3856,6 +3932,19 @@ impl PurgeApp {
                 n.set_hidden();
             }
             tree.add(a11y::id(l.author), n);
+        }
+        if !removed_list.tabs.is_empty() {
+            let mut n = accesskit::Node::new(accesskit::Role::ListBox);
+            n.set_label(removed_list.label);
+            n.set_author_id(removed_list.author);
+            n.set_bounds(a11y::bounds(removed_list.rect));
+            n.set_size_of_set(removed_list.tabs.len());
+            n.set_children(removed_list.tabs);
+            n.set_multiselectable();
+            if overlay {
+                n.set_hidden();
+            }
+            tree.add(a11y::id(removed_list.author), n);
         }
         for l in plain {
             if l.tabs.is_empty() {
@@ -4306,7 +4395,10 @@ impl PurgeApp {
                         return;
                     }
                     let rect = self.reveal_control(c.id).unwrap_or(c.rect);
-                    if let Role::Combo { .. } = c.role {
+                    if matches!(c.id.0, "RemovedRow" | "RemovedTick") {
+                        // UIA Click/Toggle never reads live keyboard modifiers: treat as plain toggle.
+                        self.toggle_removed_ctl(c.id, Mods::default());
+                    } else if let Role::Combo { .. } = c.role {
                         if let Some(d) = self.view.dds.get(c.id) {
                             d.open_menu(rect);
                         }
@@ -4329,6 +4421,9 @@ impl PurgeApp {
                     if c.focusable {
                         self.reveal_control(c.id);
                         self.focus.focus(c.id);
+                        if c.id.0 == "RemovedRow" {
+                            self.sync_removed_focus(c.id);
+                        }
                     }
                 } else if let Some(row) =
                     row_of(self, node).or_else(|| self.program_row_for_node(node, true))
@@ -5139,6 +5234,7 @@ impl App for PurgeApp {
         }
         if self.script.is_some() {
             self.delete_outline_check = crate::script_steps::delete_outline_frame(self, p);
+            self.leftovers_hover_check = crate::script_steps::leftovers_hover_frame(self, p);
         }
         if self.script.is_some() && self.view.prefs_save_failed {
             self.script_prefs_frame = Some(crate::script_steps::prefs_notice_frame(self, p));

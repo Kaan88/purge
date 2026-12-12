@@ -331,7 +331,7 @@
       "depends_on": ["M3-BROKER-CORE", "M3-CONSENT"],
       "est_size": "M",
       "crates_files": ["bins/purge-broker/src/purge.rs"],
-      "scope": "quarantine.expiring lists items past retention with their files and the user-data flag. quarantine.purge builds PurgeConsent::naming from what the dialogs approved; user-data items one dialog each; a session without its scan copy counts every item as user data.",
+      "scope": "quarantine.expiring lists items past retention with their files and the user-data flag. quarantine.purge builds PurgeConsent::naming from what the dialogs approved; user-data items in one dedicated dialog per kind (DECISIONS 2026-12-12); a session without its scan copy counts every item as user data.",
       "rules": ["Only items past retention.", "An item not named in an approved dialog is not purged.", "First package to cut (design 15)."],
       "tests": ["Library: mixed set, declined single item, missing scan copy.", "The M2 expiry traps still pass through this path."],
       "acceptance": "Purge rows of the gate: only approved items gone; the walk never crosses a junction."

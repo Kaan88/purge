@@ -1398,42 +1398,325 @@ fn user_data_gets_a_dialog_of_its_own() {
     let items = vec![
         expiring_item(1, r"C:\Program Files\Vendor\a", false),
         expiring_item(2, r"C:\Users\u\Documents\Vendor", true),
+        expiring_item(3, r"C:\Users\u\Documents\Vendor2", true),
     ];
-    let backups = vec![expiring_backup(3, &[r"reg\000003.regbackup.json"], true)];
+    let backups = vec![expiring_backup(4, &[r"reg\000004.regbackup.json"], true)];
     let (bulk, user) = split_purge(&items, &backups);
     assert_eq!(bulk.len(), 1);
-    assert_eq!(user.len(), 2);
+    assert_eq!(user.len(), 3);
     // The bulk dialog refuses user data, and the user-data dialog refuses anything else.
     assert_eq!(
         view_purge(&[PurgeUnit::Item(&items[0]), PurgeUnit::Item(&items[1])]),
         Err(ViewError::UserDataMisplaced(expiry(2).to_string()))
     );
     assert_eq!(
-        view_purge_user_data(PurgeUnit::Item(&items[0])),
+        view_purge_user_data(&[PurgeUnit::Item(&items[0])]),
         Err(ViewError::UserDataMisplaced(expiry(1).to_string()))
     );
-    let v = view_purge_user_data(user[0]).unwrap();
     assert_eq!(
-        v.instruction,
+        view_purge_user_data(&[PurgeUnit::Item(&items[1]), PurgeUnit::Item(&items[0])]),
+        Err(ViewError::UserDataMisplaced(expiry(1).to_string()))
+    );
+    assert_eq!(view_purge_user_data(&[]), Err(ViewError::NothingToRun));
+    assert_eq!(
+        view_purge_user_data(&[PurgeUnit::Item(&items[1]), PurgeUnit::Item(&items[1])]),
+        Err(ViewError::DuplicateUnit(expiry(2).to_string()))
+    );
+
+    // One user-data item keeps singular wording.
+    let one = view_purge_user_data(&user[..1]).unwrap();
+    assert_eq!(
+        one.instruction,
         "Delete this user data for good? This cannot be undone."
     );
-    assert_eq!(v.button, "Delete 1 item for good");
-    assert_eq!(v.attention.len(), 1);
-    assert!(v.attention[0].reasons.contains(&Reason::UserData));
+    assert_eq!(one.button, "Delete 1 item for good");
+    assert_eq!(one.attention.len(), 1);
+    assert!(one.attention[0].reasons.contains(&Reason::UserData));
     assert!(
-        dialog::pages(&v)[0].content.contains(
+        dialog::pages(&one)[0].content.contains(
             "Delete for good: quarantined item from \"C:\\Users\\u\\Documents\\Vendor\"\nQuarantine location:"
         )
     );
-    assert!(dialog::pages(&v)[0].content.contains(&v.attention[0].text));
+    assert!(
+        dialog::pages(&one)[0]
+            .content
+            .contains(&one.attention[0].text)
+    );
     assert_eq!(
-        v.verification.as_deref(),
+        one.verification.as_deref(),
         Some("I reviewed the item marked \u{26A0}")
     );
-    let v = view_purge_user_data(user[1]).unwrap();
-    assert_eq!(v.attention.len(), 1);
-    assert!(v.attention[0].text.contains("Delete backup file"));
-    taskdialog::check(&dialog::pages(&v), PRIMARY).unwrap();
+
+    // Multiple user-data units (items + backup) go into ONE user-data dialog naming every unit.
+    let many = view_purge_user_data(&user).unwrap();
+    assert_eq!(many.variant, Variant::Purge);
+    assert_eq!(many.icon, super::view::Icon::Warning);
+    assert_eq!(
+        many.instruction,
+        "Delete 3 user-data items for good? This cannot be undone."
+    );
+    assert_eq!(many.button, "Delete 3 items for good");
+    assert_eq!(
+        many.verification.as_deref(),
+        Some("I reviewed the 3 items and files marked \u{26A0}")
+    );
+    assert_eq!((many.counts.items, many.counts.files), (3, 1));
+    assert_eq!(many.attention.len(), 3);
+    assert!(many.others.is_empty() && many.others_more.is_none());
+    assert!(many.attention.iter().all(
+        |e| e.reasons.contains(&Reason::UserData) && e.reasons.contains(&Reason::Irreversible)
+    ));
+    assert!(
+        many.attention[0]
+            .text
+            .contains(r"C:\Users\u\Documents\Vendor")
+    );
+    assert!(
+        many.attention[1]
+            .text
+            .contains(r"C:\Users\u\Documents\Vendor2")
+    );
+    assert!(many.attention[2].text.contains("Delete backup file"));
+    assert!(
+        many.attention[2]
+            .text
+            .contains(r"reg\000004.regbackup.json")
+    );
+    let pages = dialog::pages(&many);
+    let last = pages.last().unwrap();
+    assert_eq!(last.gated_button, Some(PRIMARY));
+    assert_eq!(last.verification, many.verification);
+    taskdialog::check(&pages, PRIMARY).unwrap();
+
+    // When a user-data backup has several files, the checkbox counts every marked ⚠ entry honestly.
+    let multi_file_backup =
+        expiring_backup(5, &[r"reg\000005.regbackup.json", r"def\000005.json"], true);
+    let mixed = view_purge_user_data(&[
+        PurgeUnit::Item(&items[1]),
+        PurgeUnit::Item(&items[2]),
+        PurgeUnit::Backup(&multi_file_backup),
+    ])
+    .unwrap();
+    assert_eq!((mixed.counts.items, mixed.counts.files), (3, 2));
+    assert_eq!(mixed.attention.len(), 4);
+    assert_eq!(
+        mixed.verification.as_deref(),
+        Some("I reviewed the 4 items and files marked \u{26A0}")
+    );
+}
+
+#[test]
+fn user_data_long_lists_page_every_item_and_backup_file_once() {
+    let items: Vec<ExpiringItem> = (1..=250)
+        .map(|op| expiring_item(op, &format!(r"C:\Users\u\Documents\item-{op:03}.dat"), true))
+        .collect();
+    let item_units: Vec<PurgeUnit<'_>> = items.iter().map(PurgeUnit::Item).collect();
+
+    for (name, v) in [
+        (
+            "purge-user-data",
+            view_purge_user_data(&item_units).unwrap(),
+        ),
+        (
+            "delete-now-user-data",
+            view_delete_now_user_data(&item_units).unwrap(),
+        ),
+    ] {
+        assert_eq!(v.attention.len(), 250, "{name}");
+        assert!(v.others.is_empty() && v.others_more.is_none(), "{name}");
+        assert_eq!(
+            v.verification.as_deref(),
+            Some("I reviewed the 250 items marked \u{26A0}"),
+            "{name}"
+        );
+        let pages = dialog::pages(&v);
+        assert!(pages.len() > 30, "{name} should span many pages");
+        taskdialog::check(&pages, PRIMARY).unwrap();
+        for (i, page) in pages.iter().enumerate() {
+            let last = i + 1 == pages.len();
+            assert_eq!(page.verification.is_some(), last, "{name} page {i}");
+            assert_eq!(
+                page.gated_button,
+                last.then_some(PRIMARY),
+                "{name} page {i}"
+            );
+        }
+        for op in 1..=250 {
+            let needle = format!("item-{op:03}.dat");
+            let hits = pages.iter().filter(|p| p.content.contains(&needle)).count();
+            assert_eq!(hits, 1, "{name}: {needle} must appear on exactly one page");
+        }
+    }
+
+    // Over 40 user-data backups (45 backups, 46 files) page across 40-entry pages.
+    let backups: Vec<ExpiringBackup> = (1..=44)
+        .map(|op| expiring_backup(op, &[&format!(r"reg\{op:06}.regbackup.json")], true))
+        .chain(std::iter::once(expiring_backup(
+            45,
+            &[r"reg\000045.regbackup.json", r"def\000045.json"],
+            true,
+        )))
+        .collect();
+    let backup_units: Vec<PurgeUnit<'_>> = backups.iter().map(PurgeUnit::Backup).collect();
+    let bv = view_delete_backups_now_user_data(&backup_units).unwrap();
+    assert_eq!(bv.attention.len(), 46);
+    assert!(bv.others.is_empty() && bv.others_more.is_none());
+    assert_eq!(
+        bv.verification.as_deref(),
+        Some("I reviewed the 46 backup files marked \u{26A0}")
+    );
+    let pages = dialog::pages(&bv);
+    assert_eq!(page_counts(&bv), [40, 6]);
+    taskdialog::check(&pages, PRIMARY).unwrap();
+    for backup in &backups {
+        for file in &backup.files {
+            let hits = pages.iter().filter(|p| p.content.contains(file)).count();
+            assert_eq!(hits, 1, "{file} must appear on exactly one page");
+        }
+    }
+
+    // Mixed long list (200 items + 45 backups = 246 ⚠ lines) in expired user-data purge.
+    let mixed_backups: Vec<ExpiringBackup> = (301..=344)
+        .map(|op| expiring_backup(op, &[&format!(r"reg\{op:06}.regbackup.json")], true))
+        .chain(std::iter::once(expiring_backup(
+            345,
+            &[r"reg\000345.regbackup.json", r"def\000345.json"],
+            true,
+        )))
+        .collect();
+    let mixed_units: Vec<PurgeUnit<'_>> = items[..200]
+        .iter()
+        .map(PurgeUnit::Item)
+        .chain(mixed_backups.iter().map(PurgeUnit::Backup))
+        .collect();
+    let mv = view_purge_user_data(&mixed_units).unwrap();
+    assert_eq!(mv.attention.len(), 246);
+    assert_eq!(
+        mv.verification.as_deref(),
+        Some("I reviewed the 246 items and files marked \u{26A0}")
+    );
+    let pages = dialog::pages(&mv);
+    taskdialog::check(&pages, PRIMARY).unwrap();
+    for op in 1..=200 {
+        let needle = format!("item-{op:03}.dat");
+        let hits = pages.iter().filter(|p| p.content.contains(&needle)).count();
+        assert_eq!(
+            hits, 1,
+            "mixed purge: {needle} must appear on exactly one page"
+        );
+    }
+    for backup in &mixed_backups {
+        for file in &backup.files {
+            let hits = pages.iter().filter(|p| p.content.contains(file)).count();
+            assert_eq!(
+                hits, 1,
+                "mixed purge: {file} must appear on exactly one page"
+            );
+        }
+    }
+}
+
+#[test]
+fn user_data_confirm_stays_disabled_until_review_box_is_ticked() {
+    let items: Vec<ExpiringItem> = (1..=12)
+        .map(|op| expiring_item(op, &format!(r"C:\Users\u\Documents\item-{op}"), true))
+        .collect();
+    let backups: Vec<ExpiringBackup> = (13..=15)
+        .map(|op| expiring_backup(op, &[&format!(r"reg\{op:06}.regbackup.json")], true))
+        .collect();
+    let item_units: Vec<PurgeUnit<'_>> = items.iter().map(PurgeUnit::Item).collect();
+    let backup_units: Vec<PurgeUnit<'_>> = backups.iter().map(PurgeUnit::Backup).collect();
+
+    let views = [
+        (
+            "purge-user-data",
+            view_purge_user_data(&item_units).unwrap(),
+            "I reviewed the 12 items marked \u{26A0}",
+            "Delete 12 items for good",
+            12usize,
+            true,
+        ),
+        (
+            "delete-now-user-data",
+            view_delete_now_user_data(&item_units).unwrap(),
+            "I reviewed the 12 items marked \u{26A0}",
+            "Delete 12 items now, for good",
+            12usize,
+            true,
+        ),
+        (
+            "delete-backups-now-user-data",
+            view_delete_backups_now_user_data(&backup_units).unwrap(),
+            "I reviewed the 3 backups marked \u{26A0}",
+            "Delete 3 registry backups now, for good",
+            3usize,
+            false,
+        ),
+    ];
+
+    for (name, v, want_box, want_button, want_entries, paged) in views {
+        assert_eq!(v.verification.as_deref(), Some(want_box), "{name}");
+        assert_eq!(v.button, want_button, "{name}");
+        assert_eq!(v.attention.len(), want_entries, "{name}");
+        assert!(v.others.is_empty() && v.others_more.is_none(), "{name}");
+
+        let pages = dialog::pages(&v);
+        if paged {
+            assert!(pages.len() >= 2, "{name} should page 12 delete entries");
+            assert!(
+                pages[0].buttons.is_empty()
+                    && pages[0].verification.is_none()
+                    && pages[0].gated_button.is_none(),
+                "{name} first page must not arm or verify"
+            );
+        }
+        let last = pages.last().unwrap();
+        assert_eq!(last.verification.as_deref(), Some(want_box), "{name}");
+        assert_eq!(last.gated_button, Some(PRIMARY), "{name}");
+        taskdialog::check(&pages, PRIMARY).unwrap();
+
+        #[cfg(feature = "toolkit-consent")]
+        {
+            use std::sync::Arc;
+            use std::time::Instant;
+
+            use super::sheet::sheet;
+            use super::toolkit::state::{ARM_DELAY, Ctl, Did, Prompt};
+            use purge_win::taskdialog::Outcome;
+
+            let sh = Arc::new(sheet(&v));
+            let mut p = Prompt::new(sh.clone());
+            let t0 = Instant::now();
+            assert!(p.opened(t0), "{name}");
+            let all_rows: Vec<(usize, f32, f32, f32)> = sh
+                .blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.requires_review())
+                .map(|(i, _)| (i, 0.0, 20.0, 20.0))
+                .collect();
+            assert_eq!(all_rows.len(), want_entries, "{name}");
+            assert!(p.saw_rows(&all_rows, t0), "{name}");
+            assert!(p.saw_end(t0), "{name}");
+            let armed = t0 + ARM_DELAY;
+            assert!(p.verify_enabled(), "{name}");
+            assert!(
+                !p.approve_enabled(armed),
+                "{name}: confirm must stay disabled until the review box is ticked"
+            );
+            assert_eq!(p.press(Ctl::Approve, armed), Did::Nothing, "{name}");
+            assert_eq!(p.press(Ctl::Verify, armed), Did::Changed, "{name}");
+            assert!(
+                p.approve_enabled(armed),
+                "{name}: confirm enables once the review box is ticked"
+            );
+            assert_eq!(
+                p.press(Ctl::Approve, armed),
+                Did::Answered(Outcome::Approved),
+                "{name}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1578,7 +1861,7 @@ fn uninstall_dialog_describes_only_the_command_it_was_drawn_from() {
     ] {
         assert!(!v.describes_uninstall(&other, true), "{other:?}");
     }
-    let other_variant = view_purge_user_data(PurgeUnit::Item(&expiring_item(1, r"C:\a", true)));
+    let other_variant = view_purge_user_data(&[PurgeUnit::Item(&expiring_item(1, r"C:\a", true))]);
     assert!(!other_variant.unwrap().describes_uninstall(&command, true));
 }
 
@@ -1791,8 +2074,9 @@ fn delete_backups_now_keeps_user_data_apart_and_refuses_quarantined_items() {
     let backups = [
         expiring_backup(1, &[r"reg\000001.regbackup.json"], false),
         expiring_backup(2, &[r"reg\000002.regbackup.json"], true),
+        expiring_backup(3, &[r"reg\000003.regbackup.json"], true),
     ];
-    let item = expiring_item(3, r"C:\Program Files\Vendor\a", false);
+    let item = expiring_item(4, r"C:\Program Files\Vendor\a", false);
     assert_eq!(
         view_delete_backups_now(&[
             PurgeUnit::Backup(&backups[0]),
@@ -1801,20 +2085,38 @@ fn delete_backups_now_keeps_user_data_apart_and_refuses_quarantined_items() {
         Err(ViewError::UserDataMisplaced(expiry(2).to_string()))
     );
     assert_eq!(
-        view_delete_backups_now_user_data(PurgeUnit::Backup(&backups[0])),
+        view_delete_backups_now_user_data(&[PurgeUnit::Backup(&backups[0])]),
+        Err(ViewError::UserDataMisplaced(expiry(1).to_string()))
+    );
+    assert_eq!(
+        view_delete_backups_now_user_data(&[
+            PurgeUnit::Backup(&backups[1]),
+            PurgeUnit::Backup(&backups[0])
+        ]),
         Err(ViewError::UserDataMisplaced(expiry(1).to_string()))
     );
     // A quarantined item is deleted early through the Delete now dialog, never through this one.
     assert_eq!(
         view_delete_backups_now(&[PurgeUnit::Backup(&backups[0]), PurgeUnit::Item(&item)]),
-        Err(ViewError::NotABackup(expiry(3).to_string()))
-    );
-    let personal_item = expiring_item(4, r"C:\Users\u\Documents\Vendor", true);
-    assert_eq!(
-        view_delete_backups_now_user_data(PurgeUnit::Item(&personal_item)),
         Err(ViewError::NotABackup(expiry(4).to_string()))
     );
+    let personal_item = expiring_item(5, r"C:\Users\u\Documents\Vendor", true);
+    assert_eq!(
+        view_delete_backups_now_user_data(&[PurgeUnit::Item(&personal_item)]),
+        Err(ViewError::NotABackup(expiry(5).to_string()))
+    );
+    assert_eq!(
+        view_delete_backups_now_user_data(&[
+            PurgeUnit::Backup(&backups[1]),
+            PurgeUnit::Item(&personal_item)
+        ]),
+        Err(ViewError::NotABackup(expiry(5).to_string()))
+    );
     assert_eq!(view_delete_backups_now(&[]), Err(ViewError::NothingToRun));
+    assert_eq!(
+        view_delete_backups_now_user_data(&[]),
+        Err(ViewError::NothingToRun)
+    );
     assert_eq!(
         view_delete_backups_now(&[
             PurgeUnit::Backup(&backups[0]),
@@ -1822,13 +2124,25 @@ fn delete_backups_now_keeps_user_data_apart_and_refuses_quarantined_items() {
         ]),
         Err(ViewError::DuplicateUnit(expiry(1).to_string()))
     );
-    let empty = expiring_backup(5, &[], false);
+    assert_eq!(
+        view_delete_backups_now_user_data(&[
+            PurgeUnit::Backup(&backups[1]),
+            PurgeUnit::Backup(&backups[1])
+        ]),
+        Err(ViewError::DuplicateUnit(expiry(2).to_string()))
+    );
+    let empty = expiring_backup(6, &[], false);
     assert_eq!(
         view_delete_backups_now(&[PurgeUnit::Backup(&empty)]),
-        Err(ViewError::NoFiles(expiry(5).to_string()))
+        Err(ViewError::NoFiles(expiry(6).to_string()))
+    );
+    let personal_empty = expiring_backup(8, &[], true);
+    assert_eq!(
+        view_delete_backups_now_user_data(&[PurgeUnit::Backup(&personal_empty)]),
+        Err(ViewError::NoFiles(expiry(8).to_string()))
     );
 
-    let v = view_delete_backups_now_user_data(PurgeUnit::Backup(&backups[1])).unwrap();
+    let v = view_delete_backups_now_user_data(&[PurgeUnit::Backup(&backups[1])]).unwrap();
     assert_eq!(
         v.instruction,
         "Delete this registry backup of user data now, before its retention ends? Undo can then \
@@ -1842,14 +2156,53 @@ fn delete_backups_now_keeps_user_data_apart_and_refuses_quarantined_items() {
     );
     assert_eq!(v.attention.len(), 1);
     assert!(v.attention[0].reasons.contains(&Reason::UserData));
+    assert_eq!(
+        v.verification.as_deref(),
+        Some("I reviewed the backup marked \u{26A0}")
+    );
     taskdialog::check(&dialog::pages(&v), PRIMARY).unwrap();
+
+    // Multiple user-data backups go in one dialog naming every backup and file.
+    let many = view_delete_backups_now_user_data(&[
+        PurgeUnit::Backup(&backups[1]),
+        PurgeUnit::Backup(&backups[2]),
+    ])
+    .unwrap();
+    assert_eq!(
+        many.instruction,
+        "Delete 2 registry backups of user data now, before their retention ends? Undo can then \
+         no longer restore these registry changes. This cannot be undone."
+    );
+    assert_eq!(many.button, "Delete 2 registry backups now, for good");
+    assert_eq!(many.summary[1], DELETE_BACKUPS_NOW_WARNING);
+    assert_eq!(
+        many.verification.as_deref(),
+        Some("I reviewed the 2 backups marked \u{26A0}")
+    );
+    assert_eq!(many.attention.len(), 2);
+    assert!(
+        many.attention
+            .iter()
+            .all(|e| e.reasons.contains(&Reason::UserData))
+    );
+    assert!(
+        many.attention[0]
+            .text
+            .contains(r"reg\000002.regbackup.json")
+    );
+    assert!(
+        many.attention[1]
+            .text
+            .contains(r"reg\000003.regbackup.json")
+    );
+    taskdialog::check(&dialog::pages(&many), PRIMARY).unwrap();
 
     // Names cannot mislead here either: neither the change's nor the file's.
     let odd = ExpiringBackup {
         target: Target::RegKey {
             path: "HKLM\\SOFTWARE\\evil\u{202e}gpj\nSafe".into(),
         },
-        ..expiring_backup(6, &["reg\\a\u{200b}b\n.json"], false)
+        ..expiring_backup(7, &["reg\\a\u{200b}b\n.json"], false)
     };
     let v = view_delete_backups_now(&[PurgeUnit::Backup(&odd)]).unwrap();
     for line in every_line(&v) {
@@ -1930,33 +2283,50 @@ fn delete_now_keeps_user_data_apart_and_refuses_backups() {
     let items = [
         expiring_item(1, r"C:\Program Files\Vendor\a", false),
         expiring_item(2, r"C:\Users\u\Documents\Vendor", true),
+        expiring_item(3, r"C:\Users\u\Documents\Vendor2", true),
     ];
-    let backup = expiring_backup(3, &[r"reg\000003.regbackup.json"], false);
-    let personal_backup = expiring_backup(4, &[r"reg\000004.regbackup.json"], true);
+    let backup = expiring_backup(4, &[r"reg\000004.regbackup.json"], false);
+    let personal_backup = expiring_backup(5, &[r"reg\000005.regbackup.json"], true);
     assert_eq!(
         view_delete_now(&[PurgeUnit::Item(&items[0]), PurgeUnit::Item(&items[1])]),
         Err(ViewError::UserDataMisplaced(expiry(2).to_string()))
     );
     assert_eq!(
-        view_delete_now_user_data(PurgeUnit::Item(&items[0])),
+        view_delete_now_user_data(&[PurgeUnit::Item(&items[0])]),
+        Err(ViewError::UserDataMisplaced(expiry(1).to_string()))
+    );
+    assert_eq!(
+        view_delete_now_user_data(&[PurgeUnit::Item(&items[1]), PurgeUnit::Item(&items[0])]),
         Err(ViewError::UserDataMisplaced(expiry(1).to_string()))
     );
     // A backup is never deleted before its class is due: no "Delete now" dialog can name one.
     assert_eq!(
         view_delete_now(&[PurgeUnit::Item(&items[0]), PurgeUnit::Backup(&backup)]),
-        Err(ViewError::BackupNotDue(expiry(3).to_string()))
-    );
-    assert_eq!(
-        view_delete_now_user_data(PurgeUnit::Backup(&personal_backup)),
         Err(ViewError::BackupNotDue(expiry(4).to_string()))
     );
+    assert_eq!(
+        view_delete_now_user_data(&[PurgeUnit::Backup(&personal_backup)]),
+        Err(ViewError::BackupNotDue(expiry(5).to_string()))
+    );
+    assert_eq!(
+        view_delete_now_user_data(&[
+            PurgeUnit::Item(&items[1]),
+            PurgeUnit::Backup(&personal_backup)
+        ]),
+        Err(ViewError::BackupNotDue(expiry(5).to_string()))
+    );
     assert_eq!(view_delete_now(&[]), Err(ViewError::NothingToRun));
+    assert_eq!(view_delete_now_user_data(&[]), Err(ViewError::NothingToRun));
     assert_eq!(
         view_delete_now(&[PurgeUnit::Item(&items[0]), PurgeUnit::Item(&items[0])]),
         Err(ViewError::DuplicateUnit(expiry(1).to_string()))
     );
+    assert_eq!(
+        view_delete_now_user_data(&[PurgeUnit::Item(&items[1]), PurgeUnit::Item(&items[1])]),
+        Err(ViewError::DuplicateUnit(expiry(2).to_string()))
+    );
 
-    let v = view_delete_now_user_data(PurgeUnit::Item(&items[1])).unwrap();
+    let v = view_delete_now_user_data(&[PurgeUnit::Item(&items[1])]).unwrap();
     assert_eq!(
         v.instruction,
         "Delete this user data now, before its retention ends? This cannot be undone."
@@ -1974,8 +2344,39 @@ fn delete_now_keeps_user_data_apart_and_refuses_backups() {
     );
     taskdialog::check(&dialog::pages(&v), PRIMARY).unwrap();
 
+    // Multiple user-data items go in one dialog naming every item individually.
+    let many = view_delete_now_user_data(&[PurgeUnit::Item(&items[1]), PurgeUnit::Item(&items[2])])
+        .unwrap();
+    assert_eq!(
+        many.instruction,
+        "Delete 2 user-data items now, before their retention ends? This cannot be undone."
+    );
+    assert_eq!(many.button, "Delete 2 items now, for good");
+    assert_eq!(many.summary[1], DELETE_NOW_WARNING);
+    assert_eq!(
+        many.verification.as_deref(),
+        Some("I reviewed the 2 items marked \u{26A0}")
+    );
+    assert_eq!(many.attention.len(), 2);
+    assert!(
+        many.attention
+            .iter()
+            .all(|e| e.reasons.contains(&Reason::UserData))
+    );
+    assert!(
+        many.attention[0]
+            .text
+            .contains(r"C:\Users\u\Documents\Vendor")
+    );
+    assert!(
+        many.attention[1]
+            .text
+            .contains(r"C:\Users\u\Documents\Vendor2")
+    );
+    taskdialog::check(&dialog::pages(&many), PRIMARY).unwrap();
+
     // Names cannot mislead here either.
-    let odd = expiring_item(5, "C:\\Users\\u\\evil\u{202e}gpj.exe\nSafe", false);
+    let odd = expiring_item(6, "C:\\Users\\u\\evil\u{202e}gpj.exe\nSafe", false);
     let v = view_delete_now(&[PurgeUnit::Item(&odd)]).unwrap();
     for line in every_line(&v) {
         assert_clean(line);

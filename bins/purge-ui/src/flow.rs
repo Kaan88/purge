@@ -178,6 +178,9 @@ pub struct Flow {
     /// M5-UI: the scan the pipeline handed over and how the watch of its uninstaller went; the
     /// Leftovers page warns while it shows that scan and the watch was incomplete.
     pub watch_shown: Option<(ScanId, purge_model::TraceSummary)>,
+    /// True while the Uninstall page is showing a stored-fingerprint scan from the removed-program
+    /// check (`Owner::Removed` -> `link::flow::show_stored`) rather than a run of `page`.
+    pub external_shown: bool,
 }
 
 /// A forced removal's scan on the Leftovers page (M4 F1, F2).
@@ -225,6 +228,7 @@ impl Flow {
             force: None,
             forced_shown: None,
             watch_shown: None,
+            external_shown: false,
         }
     }
 
@@ -253,6 +257,24 @@ impl Flow {
             || self.elevation.showing().is_some()
             || self.takeover.is_some()
             || self.force.is_some()
+    }
+
+    /// Whether the Uninstall page is currently showing a standalone leftovers review (a
+    /// stored-fingerprint scan from the removed-program check, or a scan loaded directly with no
+    /// uninstall target) rather than a run of `page`.
+    ///
+    /// Once an external review ends (`Empty`) while an incomplete pipeline run is waiting
+    /// (`target().is_some() && !ready()`), this yields back to that run so its stepper and
+    /// Retry / Start over / Find leftovers bars remain reachable; a fresh process (`target().is_none()`)
+    /// keeps the skipped/ended card instead of falling back to the idle card.
+    pub fn showing_external(&self) -> bool {
+        let empty = self.leftovers.phase() == purge_ui_model::leftovers::LeftoversPhase::Empty;
+        !self.page.is_busy()
+            && if self.page.target().is_none() {
+                self.external_shown || !empty
+            } else {
+                self.external_shown && (!empty || self.page.ready())
+            }
     }
 }
 
@@ -363,6 +385,9 @@ impl Model {
             // UI-LEVEL: the window restarts Purge itself (`PurgeApp::restart_normally`).
             BarAction::RestartNormally => return,
         };
+        if !r.is_empty() {
+            self.flow.external_shown = false;
+        }
         self.flow.hidden.clear();
         self.flow.take(r);
     }
@@ -388,20 +413,35 @@ impl Model {
 
     /// "Uninstall next" of the Next card.
     pub fn flow_next(&mut self) {
-        // What this program came to, for its Done row in the Queue card.
+        // What this program came to, for its Done row in the Queue card: only when this queued
+        // program actually reached its own (non-external) leftovers review, never from a stale
+        // external review still sitting in `leftovers` after a cancelled or failed run.
         let l = &self.flow.leftovers;
-        let note = match l.phase() {
-            purge_ui_model::leftovers::LeftoversPhase::Result => l.result_title_text().to_owned(),
-            // The move was interrupted: never "Finished" or "Nothing moved".
-            purge_ui_model::leftovers::LeftoversPhase::Interrupted => {
-                purge_ui_model::pipeline::stages::REVIEW_INTERRUPTED.to_owned()
-            }
-            _ if l.review_skipped() => purge_ui_model::leftovers::text::SKIPPED_TITLE.to_owned(),
-            _ => purge_ui_model::pipeline::queue::DONE_DETAIL.to_owned(),
-        };
-        self.flow.page.note_outcome(note);
+        if !self.flow.external_shown
+            && self.flow.page.ready()
+            && l.scan()
+                .is_none_or(|scan| scan.mode != purge_model::ScanMode::External)
+        {
+            let note = match l.phase() {
+                purge_ui_model::leftovers::LeftoversPhase::Result => {
+                    l.result_title_text().to_owned()
+                }
+                // The move was interrupted: never "Finished" or "Nothing moved".
+                purge_ui_model::leftovers::LeftoversPhase::Interrupted => {
+                    purge_ui_model::pipeline::stages::REVIEW_INTERRUPTED.to_owned()
+                }
+                _ if l.review_skipped() => {
+                    purge_ui_model::leftovers::text::SKIPPED_TITLE.to_owned()
+                }
+                _ => purge_ui_model::pipeline::queue::DONE_DETAIL.to_owned(),
+            };
+            self.flow.page.note_outcome(note);
+        }
         let env = self.flow_env();
         let r = self.flow.page.uninstall_next(env);
+        if !r.is_empty() {
+            self.flow.external_shown = false;
+        }
         self.flow.take(r);
     }
 
@@ -415,6 +455,9 @@ impl Model {
     pub fn flow_recheck(&mut self) {
         let env = self.flow_env();
         let r = self.flow.page.recheck(env);
+        if !r.is_empty() {
+            self.flow.external_shown = false;
+        }
         self.flow.take(r);
     }
 
@@ -675,6 +718,7 @@ impl Model {
         if r.is_empty() {
             return false;
         }
+        self.flow.external_shown = false;
         self.flow.force = None;
         self.flow.take(r);
         self.page = Page::Pipeline;

@@ -213,10 +213,6 @@ pub fn group_tick_tip(kind: super::GroupKind) -> &'static str {
     }
 }
 
-/// Why a group's box is disabled when its rows each keep their own tick (user data, or
-/// suggestions Purge never preselects; DESIGN_1_0 step 6).
-pub const GROUP_TICK_OWN: &str = "Tick these items one by one: each keeps its own check";
-
 /// A group of items without measured bytes: "1 entry", "4 entries" (mockup rev 4).
 pub fn entries(n: usize) -> String {
     if n == 1 {

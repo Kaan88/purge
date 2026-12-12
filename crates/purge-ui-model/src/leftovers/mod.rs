@@ -829,10 +829,11 @@ impl LeftoversModel {
     /// The rows a group box ticks: every row the user may tick but Tidy-up's (DECISIONS 330:
     /// never Protected, refused, kept, report-only, another user's or a Tidy-up row), whatever
     /// its band (DESIGN_1_0 "Group header", which reverses design 9.4's Safe only), hidden weak
-    /// matches included. Rows that keep their own gates (DESIGN_1_0 step 6) are left to their
-    /// own tick: user data, and suggestions Purge never preselects (new scanners, trace-only
-    /// evidence and knowledge packs), all from the broker's row marks. Inspecting a row
-    /// never changes its eligibility.
+    /// matches included. User-data rows and never-preselected suggestions (new scanners,
+    /// knowledge packs, score-0 suggestions) are included in the user's explicit group tick
+    /// (DECISIONS 2026-12-12, reversing Step 4 fix round 1 (b)), while remaining unticked at
+    /// review start and keeping their broker consent gates. Inspecting a row never changes its
+    /// eligibility.
     pub fn group_eligible(&self, group: usize) -> Vec<usize> {
         self.groups.get(group).map_or_else(Vec::new, |g| {
             if g.kind == GroupKind::TidyUp {
@@ -843,10 +844,7 @@ impl LeftoversModel {
                 .copied()
                 .filter(|&i| {
                     let item = &self.items[i];
-                    item.selectable()
-                        && !item.is_tidy_up()
-                        && !item.is_user_data()
-                        && !item.never_preselected()
+                    item.selectable() && !item.is_tidy_up()
                 })
                 .collect()
         })
@@ -906,7 +904,8 @@ impl LeftoversModel {
 
     // ---- Ticks --------------------------------------------------------------------------------
 
-    /// Ticks or unticks one row; Likely and user-data rows need their own tick (design 9.4).
+    /// Ticks or unticks one selectable row (Protected, refused, kept, report-only and other-user
+    /// rows ignore it).
     pub fn set_checked(&mut self, id: &CandidateRef, value: bool) {
         if let Some(item) = self.items.iter_mut().find(|i| &i.candidate_id == id)
             && item.selectable()

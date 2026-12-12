@@ -25,7 +25,7 @@ pub(crate) mod assist;
 mod footprint;
 pub(crate) mod history;
 mod intake;
-mod leftovers;
+pub(crate) mod leftovers;
 // UI-PAGES2: the bars of the History and Quarantine models.
 mod model_bars;
 pub(crate) mod pipeline;
@@ -55,8 +55,8 @@ pub use intake::DIALOG_ROW_H;
 pub use pipeline::IDLE_TEXT;
 pub use programs::TAB_IDS as TAB_NAMES;
 pub use programs::{
-    DMORE, FILTER, FORCE_PATH, LIST as LIST_ID, MORE, TICK_ALL, VIEW_CHOICE, draw_program_icon,
-    tick_state,
+    ATTN_H, DMORE, FILTER, FORCE_PATH, LIST as LIST_ID, MORE, TICK_ALL, VIEW_CHOICE,
+    draw_program_icon, tick_state,
 };
 pub use programs::{SORT_IDS as SORT_NAMES, SORT_KEYS as SORT_COLUMN_KEYS};
 pub use programs::{STAT_RECLAIMABLE, stat_description};
@@ -551,11 +551,36 @@ pub fn page_status(m: &Model, dest: Dest) -> String {
             s
         }
         Dest::Uninstall => {
-            let pv = m.flow.page.view(m.flow_env());
-            if pv.empty {
-                "Nothing is running".to_string()
+            if m.flow.showing_external() {
+                let l = &m.flow.leftovers;
+                if l.phase() == purge_ui_model::leftovers::LeftoversPhase::Empty {
+                    l.subtitle()
+                } else {
+                    let mode = match l.scan().map(|s| s.mode) {
+                        Some(purge_model::ScanMode::Forced) => {
+                            purge_ui_model::leftovers::text::MODE_FORCED
+                        }
+                        Some(purge_model::ScanMode::Post) => {
+                            purge_ui_model::leftovers::text::MODE_POST
+                        }
+                        Some(purge_model::ScanMode::External) | None => {
+                            purge_ui_model::leftovers::text::MODE_STORED
+                        }
+                    };
+                    let name = l.program_name();
+                    if name.is_empty() {
+                        mode.to_string()
+                    } else {
+                        format!("{name} \u{b7} {mode}")
+                    }
+                }
             } else {
-                pv.subtitle
+                let pv = m.flow.page.view(m.flow_env());
+                if pv.empty {
+                    "Nothing is running".to_string()
+                } else {
+                    pv.subtitle
+                }
             }
         }
         // UI-PAGES2.

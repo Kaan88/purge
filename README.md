@@ -55,8 +55,8 @@ script: re-sync it, do not edit it. Purge has no updater of its own, so COMPLIAN
 apply.
 
 **v0.1.0 and Hub.** The v0.1.0 `Purge.exe` reports a file version of 1.0.0.0, so Hub sees it as 1.0.0
-and won't offer the 1.0.0 update. If you have v0.1.0, install Purge 1.0.0 by hand. Hub can offer later
-updates after that.
+and won't offer an update to that version. If you have v0.1.0, install the current Purge by hand.
+Hub can offer later updates after that.
 
 ## Licence
 

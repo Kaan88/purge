@@ -2131,7 +2131,7 @@ dependencies = [
 
 [[package]]
 name = "purge-assist"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "purge-model",
  "serde",
@@ -2142,7 +2142,7 @@ dependencies = [
 
 [[package]]
 name = "purge-broker"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "mdshared-text",
  "mdshared-ui",
@@ -2168,7 +2168,7 @@ dependencies = [
 
 [[package]]
 name = "purge-client"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "purge-model",
  "purge-rpc",
@@ -2182,7 +2182,7 @@ dependencies = [
 
 [[package]]
 name = "purge-engine"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "purge-exec",
@@ -2206,7 +2206,7 @@ dependencies = [
 
 [[package]]
 name = "purge-exec"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "purge-guard",
  "purge-index",
@@ -2222,7 +2222,7 @@ dependencies = [
 
 [[package]]
 name = "purge-guard"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "flate2",
  "purge-model",
@@ -2232,7 +2232,7 @@ dependencies = [
 
 [[package]]
 name = "purge-harvest"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "crc32fast",
  "purge-guard",
@@ -2249,7 +2249,7 @@ dependencies = [
 
 [[package]]
 name = "purge-identity"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "purge-inventory",
  "purge-model",
@@ -2262,7 +2262,7 @@ dependencies = [
 
 [[package]]
 name = "purge-index"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "flate2",
  "purge-guard",
@@ -2277,7 +2277,7 @@ dependencies = [
 
 [[package]]
 name = "purge-inventory"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "purge-model",
  "purge-source",
@@ -2289,7 +2289,7 @@ dependencies = [
 
 [[package]]
 name = "purge-kb"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "purge-guard",
  "purge-model",
@@ -2300,7 +2300,7 @@ dependencies = [
 
 [[package]]
 name = "purge-mcp"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "purge-model",
  "purge-rpc",
@@ -2309,7 +2309,7 @@ dependencies = [
 
 [[package]]
 name = "purge-model"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "schemars",
  "serde",
@@ -2319,7 +2319,7 @@ dependencies = [
 
 [[package]]
 name = "purge-plan"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "purge-guard",
  "purge-model",
@@ -2331,7 +2331,7 @@ dependencies = [
 
 [[package]]
 name = "purge-policy"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "purge-guard",
  "purge-model",
@@ -2339,7 +2339,7 @@ dependencies = [
 
 [[package]]
 name = "purge-rpc"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "purge-model",
  "schemars",
@@ -2350,7 +2350,7 @@ dependencies = [
 
 [[package]]
 name = "purge-scan"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "purge-guard",
  "purge-identity",
@@ -2364,7 +2364,7 @@ dependencies = [
 
 [[package]]
 name = "purge-source"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "flate2",
  "purge-model",
@@ -2376,7 +2376,7 @@ dependencies = [
 
 [[package]]
 name = "purge-trace"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "purge-model",
  "serde",
@@ -2386,7 +2386,7 @@ dependencies = [
 
 [[package]]
 name = "purge-ui"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "mdshared-app",
  "mdshared-text",
@@ -2406,7 +2406,7 @@ dependencies = [
 
 [[package]]
 name = "purge-ui-model"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "purge-model",
  "purge-rpc",
@@ -2416,7 +2416,7 @@ dependencies = [
 
 [[package]]
 name = "purge-win"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "thiserror 2.0.21",
  "windows",
@@ -3749,7 +3749,7 @@ checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "xtask"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "purge-engine",
