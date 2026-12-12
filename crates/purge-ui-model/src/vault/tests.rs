@@ -578,10 +578,7 @@ fn review_and_delete_drops_the_broker_after_a_completed_purge() {
     ));
 
     let calls = model.on_purged(Ok(purged(1, 0, 0, Outcome::Complete)));
-    assert!(
-        calls.contains(&VaultCall::DropBroker),
-        "completed review purge must emit DropBroker, got {calls:?}"
-    );
+    assert_eq!(calls, [VaultCall::DropBroker, VaultCall::ReadIndex]);
     assert!(!model.broker_is_live());
 
     // Through the full rig: the completed purge disposes broker[0] and the next click launches a
@@ -603,9 +600,80 @@ fn review_and_delete_drops_the_broker_after_a_completed_purge() {
 #[test]
 fn review_and_delete_closes_an_open_item_list_after_deleting() {
     let mut list = held();
-    // Mark one quarantined item of the listed cleanup as due so Review purges it.
+    // Mark one quarantined item of the listed cleanup as due so Review purges it alongside the due
+    // backup (two ids total).
     list.items[1].due = true;
-    let broker = Broker::listing(list).purging(purged(1, 0, 0, Outcome::Complete));
+    let broker = Broker::listing(list).purging(purged(2, 0, 1, Outcome::Complete));
+    let mut rig = Rig::git(broker);
+    let mut model = rig.loaded();
+    let session = sid(GIT_SESSION);
+
+    rig.act(&mut model, |m| m.show_items(&session));
+    assert_eq!(model.items_for(), Some(&session));
+    assert_eq!(model.items().len(), 2);
+
+    rig.act(&mut model, VaultModel::review_expired);
+
+    assert_eq!(rig.brokers[0].purge_calls, [vec![eid(3), eid(1)]]);
+    assert!(model.items_for().is_none());
+    assert!(model.items().is_empty());
+    assert!(model.delete_item_now(eid(1)).is_empty());
+    assert!(rig.brokers[0].disposed);
+    assert!(!model.broker_is_live());
+}
+
+#[test]
+fn review_and_delete_with_zero_purged_still_drops_the_broker_and_closes_items() {
+    let mut list = held();
+    list.items[1].due = true;
+    let broker = Broker::listing(list).purging(purged(0, 2, 0, Outcome::Partial));
+    let mut rig = Rig::git(broker);
+    let mut model = rig.loaded();
+    let session = sid(GIT_SESSION);
+
+    rig.act(&mut model, |m| m.show_items(&session));
+    assert_eq!(model.items_for(), Some(&session));
+
+    // Step through Review up to the purge answer so we assert the exact returned calls too.
+    let calls = model.review_expired();
+    assert_eq!(calls, [VaultCall::Expiring(ExpiringParams::default())]);
+    let expiring = rig.broker().expiring(ExpiringParams::default());
+    let calls = model.on_expiring(expiring, &clock());
+    assert!(matches!(
+        calls.as_slice(),
+        [VaultCall::AllowForeground, VaultCall::Purge(_)]
+    ));
+
+    let calls = model.on_purged(Ok(purged(0, 2, 0, Outcome::Partial)));
+    assert_eq!(calls, [VaultCall::DropBroker, VaultCall::ReadIndex]);
+    assert!(!model.broker_is_live());
+    assert!(model.items_for().is_none());
+    assert!(model.items().is_empty());
+    assert_eq!(model.result_title(), Some("No item was fully deleted"));
+    assert_eq!(model.action_info(), Some(text::kept(2).as_str()));
+
+    // Running the same partial purge through the rig disposes the broker and closes the list.
+    let mut list = held();
+    list.items[1].due = true;
+    let broker = Broker::listing(list).purging(purged(0, 2, 0, Outcome::Partial));
+    let mut rig = Rig::git(broker);
+    let mut model = rig.loaded();
+    rig.act(&mut model, |m| m.show_items(&session));
+    assert_eq!(model.items_for(), Some(&session));
+
+    rig.act(&mut model, VaultModel::review_expired);
+    assert_eq!(rig.brokers[0].purge_calls, [vec![eid(3), eid(1)]]);
+    assert!(rig.brokers[0].disposed);
+    assert!(!model.broker_is_live());
+    assert!(model.items_for().is_none());
+    assert!(model.items().is_empty());
+}
+
+#[test]
+fn review_link_error_closes_an_open_item_list_and_drops_the_broker() {
+    let mut list = held();
+    list.items[1].due = true;
+    let broker = Broker::listing(list).failing(CallError::link("pipe closed", false));
     let mut rig = Rig::git(broker);
     let mut model = rig.loaded();
     let session = sid(GIT_SESSION);
@@ -621,6 +689,8 @@ fn review_and_delete_closes_an_open_item_list_after_deleting() {
     assert!(model.delete_item_now(eid(1)).is_empty());
     assert!(rig.brokers[0].disposed);
     assert!(!model.broker_is_live());
+    assert_eq!(model.action_error(), Some(text::ENDED_DURING_DELETE));
+    assert_eq!(rig.reads, 2);
 }
 
 #[test]

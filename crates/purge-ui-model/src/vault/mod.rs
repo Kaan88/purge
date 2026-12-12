@@ -757,6 +757,7 @@ impl VaultModel {
             CallError::Rpc(_) => self.describe(&e, text::DELETE_DECLINED),
             CallError::Link { .. } => {
                 calls.extend(self.drop_broker());
+                self.close_items();
                 changed = true;
                 self.action_error = Some(text::ENDED_DURING_DELETE.into());
             }
