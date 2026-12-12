@@ -31,7 +31,7 @@ members = [
 exclude = ["vm"]
 
 [workspace.package]
-version = "1.1.2"
+version = "1.1.3"
 edition = "2024"
 rust-version = "1.91"
 publish = false
