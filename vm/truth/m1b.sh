@@ -274,25 +274,6 @@ if MODE == 'runsum':
         json.dump(doc, f, indent=2, ensure_ascii=False)
     sys.exit(0)
 
-if MODE == 'rigtoolsrc':
-    # rigtoolsrc <vm/rigtool dir>: the SHA-256 of rigtool's sources as its build.rs records it (review R5 S1):
-    # Cargo.toml, Cargo.lock, build.rs and every file under src/, sorted by relative path ('/'), one line
-    # '<sha256 of the bytes, CRLF read as LF>  <path>' each, hashed.
-    root = A[0]
-    files = [f for f in ('Cargo.toml', 'Cargo.lock', 'build.rs')]
-    for dp, _, fs in os.walk(os.path.join(root, 'src')):
-        files += [os.path.relpath(os.path.join(dp, f), root).replace(os.sep, '/') for f in fs]
-    lines = ''
-    try:
-        for rel in sorted(files):
-            with open(os.path.join(root, rel), 'rb') as f:
-                lines += hashlib.sha256(f.read().replace(b'\r\n', b'\n')).hexdigest() + '  ' + rel + '\n'
-    except OSError as e:
-        print(f'm1b: rigtool sources: {e}', file=sys.stderr)
-        sys.exit(1)
-    print(hashlib.sha256(lines.encode()).hexdigest())
-    sys.exit(0)
-
 if MODE == 'manifest':
     # manifest <out> <runs dir> <sets> <prefix clean> <prefix dirty> <prefix cp> <label map "run=lid ..."> <truth dir>
     #          <config> <config vars> <rigtool> <null runs "run ..."> <rigtool source sha256> <rigtool tree sha256>
@@ -1734,14 +1715,17 @@ evaluate() {
 
 # rigtool_check: review R5 S1. collect and replay score with $R only when it was built from vm/rigtool as committed
 # at HEAD: `$R version` reports the SHA-256 of the sources it was built from (build.rs), which must equal the tree's
-# (pyeval rigtoolsrc), and vm/rigtool must not differ from HEAD (git status, $GIT as in replay). Otherwise it prints
+# (rigtool_source.py), and vm/rigtool must not differ from HEAD (git status, $GIT as in replay). Otherwise it prints
 # why and returns 2 (nothing is collected). The two hashes go into the manifest; BIND checks them again.
 RT_SRC=$HERE/../rigtool
+RT_SOURCE_HASH=$HERE/rigtool_source.py
 RT_SRC_SHA=""; RT_TREE_SHA=""
 rigtool_check() {
   local gt st
   read -r -a gt <<<"${GIT:-git}"
-  RT_TREE_SHA=$(pyeval rigtoolsrc "$RT_SRC") || { echo "m1b: cannot hash the rigtool sources in $RT_SRC" >&2; return 2; }
+  RT_TREE_SHA=$("$PY" -I "$RT_SOURCE_HASH" "$RT_SRC") || {
+    echo "m1b: cannot hash the rigtool sources in $RT_SRC" >&2; return 2
+  }
   RT_SRC_SHA=$("$R" version 2>/dev/null | sed -n 's/.*source-sha256 \([0-9a-f]\{64\}\).*/\1/p')
   local fix="rebuild it: (cd vm/rigtool && cargo build --release)"
   if [ -z "$RT_SRC_SHA" ]; then
@@ -2068,7 +2052,8 @@ assert not d['gate'] and not d['pass']
   printf '#!/usr/bin/env bash\nexec "%s" -I "%s" git "$@"\n' "$PY" "$fx" >"$tmp/bin/git"
   chmod +x "$tmp/bin/"*
   local rv want_rc want_gate
-  STUB_RIGTOOL_SHA=$(pyeval rigtoolsrc "$RT_SRC"); export STUB_RIGTOOL_SHA
+  STUB_RIGTOOL_SHA=$("$PY" -I "$RT_SOURCE_HASH" "$RT_SRC") || return 2
+  export STUB_RIGTOOL_SHA
   # Review R4d S3: the replay block binds the diff the step wrote (sha256) and replay-diff's exit code; a replay-diff
   # that fails before writing leaves no diff behind (the stale one is deleted first): K16 and BIND fail.
   for rv in all npp difffail; do
