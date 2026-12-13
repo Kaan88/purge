@@ -683,7 +683,8 @@ function Invoke-M4TrapOfflineDrive($Ctx) {
             -Registry @(
                 @{ Root = 'HKLM'; Subkey = 'SOFTWARE\Classes\.ptdtdoc'; ValueType = 'string'; ValueName = ''; ValueData = 'PurgeTrapDriveTool.Doc' },
                 @{ Root = 'HKLM'; Subkey = 'SOFTWARE\Classes\PurgeTrapDriveTool.Doc\shell\open\command'; ValueType = 'string'; ValueName = ''; ValueData = "`"$dir\drivetool.exe`" `"%1`"" },
-                @{ Root = 'HKLM'; Subkey = "SOFTWARE\Classes\CLSID\$M4TrapDriveClsid\InProcServer32"; ValueType = 'string'; ValueName = ''; ValueData = "$dir\dtshell.dll" }
+                # Inno reads '{' as a constant; '{{' is a literal brace (ISCC exit 2 on the bare CLSID, c2-night1).
+                @{ Root = 'HKLM'; Subkey = "SOFTWARE\Classes\CLSID\$($M4TrapDriveClsid -replace '\{', '{{')\InProcServer32"; ValueType = 'string'; ValueName = ''; ValueData = "$dir\dtshell.dll" }
             )
         $null = Build-And-InstallInnoTrap $spec $Ctx.Work 'offline-drive' $Ctx.Iscc
         Write-M4File (Join-Path $dir 'dtshell.dll') 'dll'
@@ -792,6 +793,8 @@ if (-not (Get-LocalUser -Name '$user2' -ErrorAction SilentlyContinue)) {
         [IO.File]::WriteAllText($mkScript, $mkBody, (New-Object System.Text.UTF8Encoding($false)))
         $outF = Join-Path $Ctx.Work 'mk-user2.out'
         $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $mkScript) -PassThru -WindowStyle Hidden -RedirectStandardOutput $outF
+        # PS 5.1: without a cached handle, ExitCode stays $null after exit (c2-night1 "exited " with no code).
+        $null = $p.Handle
         if (-not $p.WaitForExit(180000)) {
             try { $p.Kill() } catch { }
             throw 'second-profile: local user creation timed out after 180 s'
