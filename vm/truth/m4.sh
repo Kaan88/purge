@@ -152,30 +152,6 @@ def sha256_file(path):
             h.update(chunk)
     return h.hexdigest()
 
-def rigtool_tree_sha(rt_dir):
-    files = []
-    for name in ('Cargo.toml', 'Cargo.lock', 'build.rs'):
-        p = os.path.join(rt_dir, name)
-        if os.path.isfile(p):
-            files.append((name, p))
-    src_dir = os.path.join(rt_dir, 'src')
-    for root, dirs, names in os.walk(src_dir):
-        dirs.sort()
-        for n in sorted(names):
-            if n.endswith('.rs'):
-                p = os.path.join(root, n)
-                rel = os.path.relpath(p, rt_dir).replace('\\', '/')
-                files.append((rel, p))
-    files.sort(key=lambda x: x[0])
-    h = hashlib.sha256()
-    for rel, p in files:
-        h.update(rel.encode('utf-8'))
-        h.update(b'\0')
-        with open(p, 'rb') as f:
-            h.update(f.read().replace(b'\r\n', b'\n'))
-        h.update(b'\0')
-    return h.hexdigest()
-
 def fold_val(v):
     if isinstance(v, str):
         return v.lower()
@@ -1052,9 +1028,7 @@ def mutate_fixture(dest, name, clean_prefix, dirty_prefix):
         raise SystemExit(f'unknown mutation {name}')
 
 cmd = sys.argv[1]
-if cmd == 'rigtoolsrc':
-    print(rigtool_tree_sha(sys.argv[2]))
-elif cmd == 'plan_actions':
+if cmd == 'plan_actions':
     plan_actions(sys.argv[2], sys.argv[3], sys.argv[4])
 elif cmd == 'runsum':
     runsum(sys.argv[2], sys.argv[3], sys.argv[4])
@@ -1078,7 +1052,9 @@ rigtool_check() {
   fi
   local v; v=$("$R" version 2>/dev/null || true)
   RT_SRC_SHA=$(printf '%s\n' "$v" | sed -n 's/.*source-sha256 \([0-9a-f]\{64\}\).*/\1/p')
-  RT_TREE_SHA=$(py_m4 rigtoolsrc "$RT_SRC")
+  RT_TREE_SHA=$("$PY" -I "$HERE/rigtool_source.py" "$RT_SRC") || {
+    echo "m4: cannot hash the rigtool sources in $RT_SRC" >&2; return 2
+  }
   if [ -z "$RT_SRC_SHA" ] || [ "$RT_SRC_SHA" != "$RT_TREE_SHA" ]; then
     echo "m4: rigtool at $R is stale (binary=${RT_SRC_SHA:-none}, tree=$RT_TREE_SHA); rebuild in vm/rigtool" >&2
     return 2
@@ -1169,6 +1145,24 @@ selftest() {
   tmp=$(mktemp -d)
   ok_() { echo "ok   $1"; }
   no_() { echo "FAIL $1${2:+ ($2)}"; fails=$((fails + 1)); }
+
+  # Pin build.rs's stamp for a tree with mixed line endings, nested/non-Rust sources, and build output.
+  local rt_fixture="$tmp/rigtool" rt_stamp
+  mkdir -p "$rt_fixture/src/a" "$rt_fixture/src/target" "$rt_fixture/target"
+  printf 'manifest\r\n' >"$rt_fixture/Cargo.toml"
+  printf 'lock\n' >"$rt_fixture/Cargo.lock"
+  printf 'build\r\n' >"$rt_fixture/build.rs"
+  printf 'first\r\nsecond\rfinal\n' >"$rt_fixture/src/a.txt"
+  printf '\377\r\n' >"$rt_fixture/src/a/extra.dat"
+  printf 'last\r\n' >"$rt_fixture/src/z.rs"
+  printf 'ignored\r\n' >"$rt_fixture/src/target/generated.rs"
+  printf 'ignored\r\n' >"$rt_fixture/target/generated.rs"
+  rt_stamp=$("$PY" -I "$HERE/rigtool_source.py" "$rt_fixture")
+  if [ "$rt_stamp" = ff2ee71a13fa6a4dab1a79daec44f613ac6e3adec1621594c712862755b9ad93 ]; then
+    ok_ rigtool_source_stamp_matches_build_rs
+  else
+    no_ rigtool_source_stamp_matches_build_rs "got '$rt_stamp'"
+  fi
 
   # 1. Empty evidence dir -> exit 1, every required row FAIL
   py_m4 evaluate "$tmp/empty" "$tmp/empty.json" gate "$DEF_APPS" "$DEF_DIRTY_APPS" "$DEF_CLEAN" "$DEF_DIRTY" default "" "" >"$tmp/empty.out" 2>&1; rc=$?

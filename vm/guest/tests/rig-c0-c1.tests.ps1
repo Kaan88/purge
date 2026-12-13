@@ -226,6 +226,9 @@ foreach ($f in $targets) {
         Check "C1 app '$id' pinned in apps.ps1 and matches c1-cache-sources.json" ($hasHttps -and $hasSha -and $manMatch) "file=$($a.file) sha=$($a.sha256)"
     }
 
+    $powerToys = Get-App 'powertoys'
+    Check 'C1 PowerToys uses quiet Burn switches without rebooting' ($powerToys.install -ceq '/quiet /norestart') "install=$($powerToys.install)"
+
     $cleanApps = @(Get-C1CleanApps)
     $dirtyApps = @(Get-C1DirtyApps)
     Check 'Get-C1CleanApps returns all 24 C1 corpus apps' ($cleanApps.Count -eq 24) "count=$($cleanApps.Count)"

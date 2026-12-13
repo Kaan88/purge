@@ -234,7 +234,8 @@ $Apps = @(
   @{ id = 'powertoys'; tech = 'WiX Burn bundle'; file = 'powertoys-setup-x64.exe'; version = '0.102.3290.0'
      url = { 'https://github.com/microsoft/PowerToys/releases/download/v0.102.3290/PowerToysSetup-0.102.3290.0-x64.exe' }
      sha256 = '7ec1e8a10b32f663cb665eee0ecacebefad06e45ec332ad77846e67dd298ac28'
-     install = '--silent --no_start_pt'; match = '^(Microsoft )?PowerToys'; un = '{Q}'
+     # Standard installer switches: https://learn.microsoft.com/en-us/windows/powertoys/install#installation-methods
+     install = '/quiet /norestart'; match = '^(Microsoft )?PowerToys'; un = '{Q}'
      launch = @{ exe = 'PowerToys.exe'; args = ''; dirs = @('%ProgramFiles%\PowerToys') } }
 
   # 22: Obsidian 1.15.1 (electron-builder NSIS, per-user: <name>-updater, appId GUID key).
