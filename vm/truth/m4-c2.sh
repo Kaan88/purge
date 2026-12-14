@@ -476,10 +476,18 @@ exec_dir = os.path.join(ev_dir, "exec")
 found_run_files = sorted(glob.glob(os.path.join(exec_dir, "*-run.json")))
 found_run_names = [os.path.basename(p)[:-len("-run.json")] for p in found_run_files]
 check_exec_names = list(expected_exec_runs) if expected_exec_runs else found_run_names
+scan_app_by_exec = {}
 if exec_runs_explicit != "1":
-    # The driver writes a scan-only run as <round-trip>-scan-<same app>. Old manifests
-    # include those folders too. Keep the actual round trips subject to all fidelity checks.
-    check_exec_names = [n for n in check_exec_names if not re.fullmatch(r"m4c2-exec-(?:ext|force)-(.+)-scan-\1", n)]
+    # A scan-only run is evidence that its corresponding round trip was attempted.
+    scan_name = re.compile(r"(m4c2-exec-(?:ext|force)-(.+))-scan-\2")
+    for name in set(check_exec_names) | set(found_run_names):
+        scan = scan_name.fullmatch(name)
+        if scan:
+            scan_app_by_exec[scan[1]] = scan[2]
+    check_exec_names = sorted(
+        {n for n in check_exec_names if not scan_name.fullmatch(n)}
+        | scan_app_by_exec.keys()
+    )
 fid_problems = []
 if not check_exec_names:
     fid_problems.append("no execute+undo round-trip runs")
@@ -510,6 +518,9 @@ for run_name in check_exec_names:
     if not isinstance(res_apps, dict) or not res_apps:
         fid_problems.append(f"{run_name}: missing results.apps (round trip did not select any app)")
         continue
+    scan_app = scan_app_by_exec.get(run_name)
+    if scan_app is not None and scan_app not in res_apps:
+        fid_problems.append(f"{run_name}: missing results.apps.{scan_app} for its scan leg")
     for app_id, app_rec in sorted(res_apps.items()):
         if not isinstance(app_rec, dict):
             fid_problems.append(f"{run_name}/{app_id}: malformed results.apps entry")
@@ -909,6 +920,24 @@ for flow in ("ext", "force"):
 manifest.write_text(json.dumps(data), encoding="utf-8")
 EOF
   check_case "scan_legs_do_not_count_as_round_trips" "$scan_evidence" 0 ""
+
+  local orphan_evidence="$tmp/orphan-scan"
+  cp -r "$scan_evidence" "$orphan_evidence"
+  "$PY" -I - "$orphan_evidence" <<'EOF'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+manifest = root / "manifest.json"
+data = json.loads(manifest.read_text(encoding="utf-8"))
+data["exec_runs"].remove("m4c2-exec-force-npp")
+data["exec_runs"].append("m4c2-exec-force-7zip")
+for path in (root / "exec").glob("m4c2-exec-force-npp-*"):
+    if "-scan-" not in path.name:
+        other = path.read_text(encoding="utf-8").replace("npp", "7zip")
+        path.with_name(path.name.replace("npp", "7zip")).write_text(other, encoding="utf-8")
+        path.unlink()
+manifest.write_text(json.dumps(data), encoding="utf-8")
+EOF
+  check_case "orphan_scan_requires_its_own_round_trip" "$orphan_evidence" 1 "fidelity"
 
   # Single-defect mutations (every row must catch its defect, including H6 & L1 fail-open controls)
   mutate_and_check() {
