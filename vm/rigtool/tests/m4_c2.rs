@@ -77,6 +77,91 @@ fn k(key: &str) -> String {
 }
 
 #[test]
+fn dirty_reinstall_only_credits_skeletons_with_exclusively_app_owned_content() {
+    let dir = Dir::new("dirty-reinstall");
+    let arp = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Demo";
+    let parent = r"HKLM\SOFTWARE\Classes\.owned";
+    let leaf = format!(r"{parent}\OpenWithProgids");
+    let shared = r"HKLM\SOFTWARE\Classes\.shared\OpenWithProgids";
+    let subkey = r"HKLM\SOFTWARE\Classes\.withchild\OpenWithProgids";
+    let unproven = r"HKLM\SOFTWARE\Classes\.unproven\OpenWithProgids";
+    let already_empty = r"HKLM\SOFTWARE\Classes\.empty\OpenWithProgids";
+    let retained = r"HKLM\SOFTWARE\Classes\.retained\OpenWithProgids";
+    let keys = [leaf.as_str(), shared, subkey, unproven, already_empty, retained];
+    let key = |path, nv, ns| format!("K\t{}\t1\t{nv}\t{ns}\n", esc(path));
+    let value = |path, name| format!("V\t{}\t{name}\t1\t2\t96a296d224f285c6\t\n", esc(path));
+    let mut before = vec![key(arp, 0, 0), key(parent, 0, 1)];
+    let mut after = vec![key(parent, 0, 1)];
+    for p in keys {
+        before.push(key(p, if p == shared { 2 } else { u32::from(p != already_empty) }, u32::from(p == subkey)));
+        if p != already_empty {
+            before.push(value(p, "Demo.File"));
+        }
+        after.push(key(p, u32::from(p == retained), 0));
+    }
+    before.extend([value(shared, "AnotherApp.File"), key(&format!(r"{subkey}\Foreign"), 0, 0)]);
+    after.push(value(retained, "AnotherApp.File"));
+    let s0 = dir.file("snap-m4r0d-demo-0.tsv", &snap(&before));
+    let s1 = dir.file("snap-m4r0d-demo-1.tsv", &snap(&before));
+    let s2 = dir.file("snap-m4r0d-demo-2.tsv", &snap(&after));
+    let lists = dir.json("lists.json", &json!({"uninstall": []}));
+    let run = dir.json("run.json", &json!({"id":"demo", "main":{"key": arp}}));
+    let inno: Vec<_> = keys
+        .iter()
+        .filter(|&&k| k != unproven)
+        .map(|k| {
+            json!({
+                "kind":"RegDeleteValue", "view":"K64", "shared":false, "user_hive":false,
+                "target":{"type":"RegValue","path":k,"name":"Demo.File"}
+            })
+        })
+        .collect();
+    let fp = dir.json("fp.json", &json!({"app":{"program_id":"HKLM|64|Demo"}, "inno":inno}));
+    let truth = dir.path("truth.json");
+    let (code, err) = rigtool(&[
+        &"truth",
+        &"--s0",
+        &s0,
+        &"--s1",
+        &s1,
+        &"--s2",
+        &s2,
+        &"--lists0",
+        &lists,
+        &"--lists2",
+        &lists,
+        &"--run",
+        &run,
+        &"--reinstall-fp",
+        &fp,
+        &"-o",
+        &truth,
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let tf = read(&truth);
+    assert_eq!(tf["reinstall_keys"], json!([parent.to_ascii_lowercase(), leaf.to_ascii_lowercase()]));
+    let items: Vec<_> = [parent]
+        .into_iter()
+        .chain(keys)
+        .map(|p| {
+            json!({
+                "target":{"type":"RegKey","path":p}, "band":"Safe", "preselected":true, "action":"DeleteKey"
+            })
+        })
+        .collect();
+    let plan = dir.json("plans/purge.json", &json!({"app":"demo","tool":"purge","items":items}));
+    let score = dir.path("score.json");
+    let (code, err) =
+        rigtool(&[&"score", &"--plan", &plan, &"--truth", &truth, &"--s0", &s0, &"--s2", &s2, &"--json", &score]);
+    assert_eq!(code, 0, "{err}");
+    let sc = read(&score);
+    let tool = &sc["apps"][0]["tools"][0];
+    assert_eq!(tool["danger_preselected"], 5, "{tool}");
+    assert_eq!(tool["items"][0]["outcome"], "hit");
+    assert_eq!(tool["items"][1]["outcome"], "hit");
+}
+
+#[test]
 fn truth_force_diffs_snap1_minus_snap0_and_excludes_main_from_kept_owner() {
     let dir = Dir::new("truth-force");
     let s0 = dir.file(

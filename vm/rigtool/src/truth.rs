@@ -52,6 +52,9 @@ pub struct TruthFile {
     pub deny_hits: Vec<String>,
     #[serde(default)]
     pub snaps: Value,
+    /// OpenWith association skeletons whose snap0 contents were solely this app's.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub reinstall_keys: BTreeSet<String>,
     pub items: Vec<TruthItem>,
 }
 
@@ -809,6 +812,77 @@ pub fn summarize(id: &str, items: Vec<TruthItem>) -> TruthFile {
     }
 }
 
+/// A dirty-base reinstall can leave keys that existed before the run and were emptied by uninstall.
+/// Use exact, unshared Inno uninstall records for the association markers, independently of the
+/// plan. Never infer ownership of a default, extra value, child key, or unreadable content.
+fn reinstall_skeletons(fp: &Value, run: &Value, s0: &Snap, s1: &Snap, s2: &Snap) -> BTreeSet<String> {
+    let mut owned = BTreeSet::new();
+    let Some(id) = fp.pointer("/app/program_id").and_then(Value::as_str).and_then(|p| p.strip_prefix("HKLM|64|"))
+    else {
+        return owned;
+    };
+    let arp = format!(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{id}");
+    if !run.pointer("/main/key").and_then(Value::as_str).is_some_and(|k| canon::ci_eq(k, &arp))
+        || !s0.has_key(&arp)
+        || !s1.has_key(&arp)
+        || s2.has_key(&arp)
+        || !s2.captures_key(&arp)
+    {
+        return owned;
+    }
+    let Some(log) = fp.get("inno").and_then(Value::as_array) else { return owned };
+    let mut markers: HashMap<String, HashSet<String>> = HashMap::new();
+    for entry in log {
+        if entry["kind"] == "RegDeleteValue"
+            && entry["view"] == "K64"
+            && entry["shared"] == false
+            && entry["user_hive"] == false
+            && entry["target"]["type"] == "RegValue"
+            && let (Some(path), Some(name)) = (entry["target"]["path"].as_str(), entry["target"]["name"].as_str())
+            && !name.is_empty()
+        {
+            markers.entry(canon::fold(path)).or_default().insert(canon::fold(name));
+        }
+    }
+    let empty_string_hash = crate::snap::data_hash(&[0, 0]);
+    for (key, names) in markers {
+        let Some(ext) = key.strip_prefix(r"hklm\software\classes\.").and_then(|k| k.strip_suffix(r"\openwithprogids"))
+        else {
+            continue;
+        };
+        if ext.is_empty() || ext.contains('\\') {
+            continue;
+        }
+        // The marker is REG_SZ with an empty UTF-16 string (the two-byte terminator).
+        let app_only = |s: &Snap| {
+            s.values_known(&key)
+                && s.key(&key).is_some_and(|k| {
+                    k.ns == Some(0)
+                        && !k.values.is_empty()
+                        && k.nv == Some(k.values.len() as u32)
+                        && k.values.iter().all(|v| {
+                            v.typ == 1
+                                && v.len == 2
+                                && v.hash == empty_string_hash
+                                && names.contains(&canon::fold(&v.name))
+                        })
+                })
+        };
+        let has_counts = |s: &Snap, path: &str, subkeys| {
+            s.values_known(path)
+                && s.key(path).is_some_and(|k| k.nv == Some(0) && k.ns == Some(subkeys) && k.values.is_empty())
+        };
+        if app_only(s0) && app_only(s1) && has_counts(s2, &key, 0) {
+            let parent = canon::parent(&key).expect("OpenWithProgids has a parent");
+            if [s0, s1, s2].iter().all(|s| has_counts(s, parent, 1)) {
+                owned.insert(parent.to_string());
+            }
+            owned.insert(key);
+        }
+    }
+    owned
+}
+
 pub struct TruthArgs {
     pub s0: PathBuf,
     pub s1: Option<PathBuf>,
@@ -819,6 +893,7 @@ pub struct TruthArgs {
     pub lists1: Option<PathBuf>,
     pub lists2: Option<PathBuf>,
     pub run: Option<PathBuf>,
+    pub reinstall_fp: Option<PathBuf>,
     pub ambient: Option<PathBuf>,
     /// Label files, in order (repeatable `--labels`): their rules are concatenated. A label's precedence
     /// comes from the label order (RIG.md section 5), not from the file order.
@@ -895,7 +970,24 @@ pub fn cmd_truth(a: &TruthArgs) -> Result<()> {
     let kept = KeptAnchors::from_entries(&entries, sid.as_deref());
     let lab = Labeler { rig: RigRules::new(&[&s0, &after_snap]), ambient, rules, kept };
 
-    let (opened, n_open) = split_containers(items::derive(&s0, &after_snap), &after_snap, &lab);
+    let reinstall_keys = match &a.reinstall_fp {
+        Some(path) => {
+            let s1 = s1_for_label.as_ref().context("--reinstall-fp requires snap-1 and snap-2")?;
+            reinstall_skeletons(&jsonio::read(path)?, &run, &s0, s1, &after_snap)
+        }
+        None => BTreeSet::new(),
+    };
+    let mut delta = items::derive(&s0, &after_snap);
+    // Use the same topmost-key truth granularity as a clean install.
+    delta.extend(reinstall_keys.iter().filter(|k| !canon::ancestors(k).any(|p| reinstall_keys.contains(p))).map(|k| {
+        Item {
+            target: Target::RegKey { path: k.clone() },
+            size: None,
+            lwt: after_snap.key(k).map(|r| r.lwt),
+            dir: None,
+        }
+    }));
+    let (opened, n_open) = split_containers(delta, &after_snap, &lab);
     if n_open > 0 {
         eprintln!("truth: opened {n_open} container item(s) labelled by split rules");
     }
@@ -923,6 +1015,7 @@ pub fn cmd_truth(a: &TruthArgs) -> Result<()> {
     }
 
     let mut tf = summarize(&id, items);
+    tf.reinstall_keys = reinstall_keys;
     tf.run = run;
     tf.sid = sid.clone();
     tf.snaps = if a.force {

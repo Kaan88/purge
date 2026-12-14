@@ -99,6 +99,7 @@ pub fn band_of(s: &str) -> Band {
 
 pub struct TruthIdx {
     pub items: Vec<TruthItem>,
+    reinstall_keys: BTreeSet<String>,
     p: PrefixIndex<usize>,
     k: PrefixIndex<usize>,
     vkey: PrefixIndex<usize>,
@@ -144,7 +145,14 @@ impl TruthIdx {
                 _ => {}
             }
         }
-        TruthIdx { items, p: PrefixIndex::new(p), k: PrefixIndex::new(k), vkey: PrefixIndex::new(vk), vexact }
+        TruthIdx {
+            items,
+            reinstall_keys: BTreeSet::new(),
+            p: PrefixIndex::new(p),
+            k: PrefixIndex::new(k),
+            vkey: PrefixIndex::new(vk),
+            vexact,
+        }
     }
 
     fn values(&self, key: &str, name: &str) -> &[usize] {
@@ -1163,6 +1171,9 @@ fn eval_item(cx: &Ctx, it: &PlanItem) -> Eval {
     let mut excused = Vec::new();
     for p in prims.iter().filter(|_| !all_gone) {
         if exists(cx.s0, p).0 {
+            if matches!(p, Target::RegKey { path } if t.reinstall_keys.contains(&canon::fold(path))) {
+                continue;
+            }
             if cx.pre_base.is_some_and(|b| b.is_from_earlier_install(cx.s0, p)) {
                 excused.push(p.canon_string());
             } else {
@@ -2421,7 +2432,8 @@ fn score_app(
     let id = if tf.id.is_empty() { a.id.clone() } else { tf.id.clone() };
     let truth_counts = tf.counts.clone();
     let ambient_by_run = tf.ambient_by_run.clone();
-    let idx = TruthIdx::new(tf.items, sid.as_deref());
+    let mut idx = TruthIdx::new(tf.items, sid.as_deref());
+    idx.reinstall_keys = tf.reinstall_keys;
     let links = LinkMap::new(s0.reg_links().into_iter().chain(s2.reg_links()));
     let lists0 = match &a.lists0 {
         Some(p) => Some(ListIdx::load(p)?),
