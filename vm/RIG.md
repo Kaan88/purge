@@ -27,6 +27,12 @@ Principles:
   The manifest is in `vm\truth\dirty-base.json`, and the captured state in `vm\runs\dirty-base\` (snap0 and
   lists). It is used for the danger gates on a non-clean machine: run an app with
   `Invoke-Campaign -Snapshot dirty-base`.
+  - **ProgID ownership limit.** The dirty-reinstall exemption trusts a handler executable inside the target's
+    install root. If two products share that directory and only the target sets ARP `InstallLocation`, the
+    other product's handler can count as owned by the target.
+  - **Pre-install absence limit.** The clean baseline predates all of dirty-base setup, so an empty extension
+    key created by an earlier installer can qualify for the exemption. When dirty-base is next rebuilt,
+    capture registry state just before the target's first install to distinguish those keys.
 - Snapshot `m2-base` (powered off, child of `rig-base`; M2 executor tests, built 2026-11-15). It differs from
   `rig-base` only in: a second disk `E:\purge-vm\inbound-m2-data.vdi` (2 GB dynamic VDI, SATA port 1) holding one
   empty NTFS volume `D:` labelled `PURGE-D`; System Restore enabled on C: (shadow storage on C:, max 10 %); and
