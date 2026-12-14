@@ -36,7 +36,8 @@ rigtool - Purge VM rig tool (contract: vm\\RIG.md)
 
   rigtool snap [--root SPEC]... [--extra-root SPEC]... [--no-values] [--threads N] -o FILE.tsv.gz
   rigtool diff A.tsv.gz B.tsv.gz [--json]
-  rigtool truth --s0 F [--s1 F] [--s2 F] [--force] --lists0 F [--lists1 F] [--lists2 F] --run run.json [--reinstall-fp F]
+  rigtool truth --s0 F [--s1 F] [--s2 F] [--force] --lists0 F [--lists1 F] [--lists2 F] --run run.json
+                [--reinstall-fp F --reinstall-baselines DIR]
                 [--ambient ambient.json] [--labels labels.json...] [--deny deny.json] [--sid SID] -o truth.json
                 (--force: snap-1 minus snap-0 for R-force runs; requires --s1, --s2/--lists2 optional)
   rigtool ambient --null DIR... -o ambient.json
@@ -213,6 +214,7 @@ fn run(argv: Vec<String>) -> Result<()> {
                     "--lists2",
                     "--run",
                     "--reinstall-fp",
+                    "--reinstall-baselines",
                     "--ambient",
                     "--deny",
                     "--sid",
@@ -238,6 +240,7 @@ fn run(argv: Vec<String>) -> Result<()> {
                 lists2,
                 run: Some(a.req("--run")?),
                 reinstall_fp: a.path("--reinstall-fp"),
+                reinstall_baselines: a.path("--reinstall-baselines"),
                 ambient: a.path("--ambient"),
                 labels: a.all("--labels").into_iter().map(PathBuf::from).collect(),
                 deny: a.path("--deny"),

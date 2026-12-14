@@ -1108,7 +1108,9 @@ collect() {
       local extra_labels=()
       [ -f "$HERE/labels/_os-servicing.json" ] && extra_labels+=(--labels "$HERE/labels/_os-servicing.json")
       local reinstall=()
-      if [ "$s" = dirty ] && [ -f "$d/fp.json" ]; then reinstall+=(--reinstall-fp "$d/fp.json"); fi
+      if [ "$s" = dirty ] && [ -f "$d/fp.json" ]; then
+        reinstall+=(--reinstall-fp "$d/fp.json" --reinstall-baselines "$REPO/kb/baselines")
+      fi
       if ! "$R" truth --s0 "$d/snap-$run-0.tsv.gz" --s1 "$d/snap-$run-1.tsv.gz" --s2 "$d/snap-$run-2.tsv.gz" \
           --lists0 "$d/lists-$run-0.json" --lists2 "$d/lists-$run-2.json" --run "$d/run.json" \
           --ambient "$amb" --labels "$HERE/labels/$id.json" "${extra_labels[@]}" "${reinstall[@]}" --deny "$HERE/deny.json" \

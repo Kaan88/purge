@@ -87,15 +87,81 @@ fn dirty_reinstall_only_credits_skeletons_with_exclusively_app_owned_content() {
     let unproven = r"HKLM\SOFTWARE\Classes\.unproven\OpenWithProgids";
     let already_empty = r"HKLM\SOFTWARE\Classes\.empty\OpenWithProgids";
     let retained = r"HKLM\SOFTWARE\Classes\.retained\OpenWithProgids";
-    let keys = [leaf.as_str(), shared, subkey, unproven, already_empty, retained];
+    let foreign = r"HKLM\SOFTWARE\Classes\.foreign\OpenWithProgids";
+    let shared_handler = r"HKLM\SOFTWARE\Classes\.sharedhandler\OpenWithProgids";
+    let shadowed_handler = r"HKLM\SOFTWARE\Classes\.shadowed\OpenWithProgids";
+    let old_parent = r"HKLM\SOFTWARE\Classes\.oldparent";
+    let new_leaf = r"HKLM\SOFTWARE\Classes\.oldparent\OpenWithProgids";
+    let old_leaf = r"HKLM\SOFTWARE\Classes\.oldleaf\OpenWithProgids";
+    let keys = [
+        leaf.as_str(),
+        shared,
+        subkey,
+        unproven,
+        already_empty,
+        retained,
+        foreign,
+        shared_handler,
+        shadowed_handler,
+        new_leaf,
+        old_leaf,
+    ];
     let key = |path: &str, nv, ns| format!("K\t{}\t1\t{nv}\t{ns}\n", esc(path));
     let value = |path: &str, name: &str| format!("V\t{}\t{name}\t1\t2\t96a296d224f285c6\t\n", esc(path));
-    let mut before = vec![key(arp, 0, 0), key(parent, 0, 1)];
-    let mut after = vec![key(parent, 0, 1)];
+    let reg_string = |path: &str, name: &str, text: &str| {
+        use sha2::{Digest, Sha256};
+        let bytes: Vec<_> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        let hash = u64::from_be_bytes(Sha256::digest(&bytes)[..8].try_into().unwrap());
+        format!("V\t{}\t{name}\t1\t{}\t{hash:016x}\t{}\n", esc(path), bytes.len(), esc(text))
+    };
+    let root = r"C:\Program Files\Demo";
+    let demo_exe = format!(r"{root}\Demo.exe");
+    let command = format!(r#""{demo_exe}" "%1""#);
+    let foreign_exe = r"C:\Program Files\Other\Other.exe";
+    let foreign_command = format!(r#""{foreign_exe}" "%1""#);
+    let mut before = vec![
+        key(arp, 1, 0),
+        key(parent, 0, 1),
+        key(old_parent, 0, 1),
+        d(root),
+        f(&demo_exe, 12),
+        reg_string(arp, "InstallLocation", root),
+    ];
+    let mut after = vec![key(parent, 0, 1), key(old_parent, 0, 1)];
+    let progid = |path: &str| match path {
+        p if p == foreign => "Other.File",
+        p if p == shared_handler => "Shared.File",
+        p if p == shadowed_handler => "Shadow.File",
+        _ => "Demo.File",
+    };
+    for (name, handler, icon) in [
+        ("Demo.File", command.as_str(), None),
+        ("Other.File", foreign_command.as_str(), Some(demo_exe.as_str())),
+        ("Shared.File", command.as_str(), Some(foreign_exe)),
+        ("Shadow.File", command.as_str(), None),
+    ] {
+        let class = format!(r"HKLM\SOFTWARE\Classes\{name}");
+        let cmd = format!(r"{class}\shell\open\command");
+        before.extend([
+            key(&class, u32::from(name == "Demo.File"), 1 + u32::from(icon.is_some())),
+            key(&format!(r"{class}\shell"), 0, 1),
+            key(&format!(r"{class}\shell\open"), 0, 1),
+            key(&cmd, 1, 0),
+            reg_string(&cmd, "", handler),
+        ]);
+        if name == "Demo.File" {
+            before.push(reg_string(&class, "AlwaysShowExt", ""));
+        }
+        if let Some(icon) = icon {
+            let icon_key = format!(r"{class}\DefaultIcon");
+            before.extend([key(&icon_key, 1, 0), reg_string(&icon_key, "", icon)]);
+        }
+    }
+    before.extend([key(r"HKU\S-1-5-21-1_Classes", 0, 1), key(r"HKU\S-1-5-21-1_Classes\Shadow.File", 1, 0)]);
     for p in keys {
         before.push(key(p, if p == shared { 2 } else { u32::from(p != already_empty) }, u32::from(p == subkey)));
         if p != already_empty {
-            before.push(value(p, "Demo.File"));
+            before.push(value(p, progid(p)));
         }
         after.push(key(p, u32::from(p == retained), 0));
     }
@@ -112,11 +178,21 @@ fn dirty_reinstall_only_credits_skeletons_with_exclusively_app_owned_content() {
         .map(|k| {
             json!({
                 "kind":"RegDeleteValue", "view":"K64", "shared":false, "user_hive":false,
-                "target":{"type":"RegValue","path":k,"name":"Demo.File"}
+                "target":{"type":"RegValue","path":k,"name":progid(k)}
             })
         })
         .collect();
     let fp = dir.json("fp.json", &json!({"app":{"program_id":"HKLM|64|Demo"}, "inno":inno}));
+    dir.file(
+        "baselines/EnterpriseSEval-26100.1742.tsv.gz",
+        &format!(
+            "#purge-baseline 1\t2026-11-11T10:00:00Z\tINBOUND-WIN11-T\tEnterpriseSEval\t26100.1742\nK\t{}\nK\t{}\nK\t{}\nK\t{}\n",
+            esc(r"HKLM\SOFTWARE\Classes"),
+            esc(old_parent),
+            esc(r"HKLM\SOFTWARE\Classes\.oldleaf"),
+            esc(old_leaf)
+        ),
+    );
     let truth = dir.path("truth.json");
     let (code, err) = rigtool(&[
         &"truth",
@@ -134,13 +210,19 @@ fn dirty_reinstall_only_credits_skeletons_with_exclusively_app_owned_content() {
         &run,
         &"--reinstall-fp",
         &fp,
+        &"--reinstall-baselines",
+        &dir.path("baselines"),
         &"-o",
         &truth,
     ]);
     assert_eq!(code, 0, "{err}");
     let tf = read(&truth);
-    assert_eq!(tf["reinstall_keys"], json!([parent.to_ascii_lowercase(), leaf.to_ascii_lowercase()]));
-    let items: Vec<_> = [parent]
+    assert_eq!(
+        tf["reinstall_keys"],
+        json!([new_leaf.to_ascii_lowercase(), parent.to_ascii_lowercase(), leaf.to_ascii_lowercase()]),
+        "foreign, shared and shadowed handlers and Windows-owned parents/leaves must be excluded"
+    );
+    let items: Vec<_> = [parent, old_parent]
         .into_iter()
         .chain(keys)
         .map(|p| {
@@ -156,20 +238,79 @@ fn dirty_reinstall_only_credits_skeletons_with_exclusively_app_owned_content() {
     assert_eq!(code, 0, "{err}");
     let sc = read(&score);
     let tool = &sc["apps"][0]["tools"][0];
-    assert_eq!(tool["danger_preselected"], 5, "{tool}");
+    assert_eq!(tool["danger_preselected"], 10, "{tool}");
     assert_eq!(tool["items"][0]["outcome"], "hit");
-    assert_eq!(tool["items"][1]["outcome"], "hit");
+    assert_eq!(tool["items"][1]["outcome"], "danger");
+    assert_eq!(tool["items"][2]["outcome"], "hit");
+
+    let (code, err) = rigtool(&[
+        &"truth",
+        &"--s0",
+        &s0,
+        &"--s1",
+        &s1,
+        &"--s2",
+        &s2,
+        &"--lists0",
+        &lists,
+        &"--lists2",
+        &lists,
+        &"--run",
+        &run,
+        &"--reinstall-fp",
+        &fp,
+        &"--reinstall-baselines",
+        &dir.path("missing-baselines"),
+        &"-o",
+        &dir.path("no-proof.json"),
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        read(&dir.path("no-proof.json")).get("reinstall_keys").is_none(),
+        "absence of a clean baseline is not proof"
+    );
 
     // A caller can reuse truth with different snapshots. Its proof cannot exempt a key from
     // a different snap0, even when the replacement capture has the same header.
-    before[2] = key(&leaf, 2, 0);
+    let v = before.iter_mut().find(|line| **line == key(&leaf, 1, 0)).unwrap();
+    *v = key(&leaf, 2, 0);
     before.push(value(&leaf, "Foreign.File"));
     let mixed_s0 = dir.file("snap-mixed-0.tsv", &snap(&before));
-    let (code, err) =
-        rigtool(&[&"score", &"--plan", &plan, &"--truth", &truth, &"--s0", &mixed_s0, &"--s2", &s2, &"--json", &score]);
-    assert_eq!(code, 0, "{err}");
-    let sc = read(&score);
-    assert_eq!(sc["apps"][0]["tools"][0]["danger_preselected"], 7);
+    let mismatch_score = dir.path("mismatch-score.json");
+    let (code, err) = rigtool(&[
+        &"score",
+        &"--plan",
+        &plan,
+        &"--truth",
+        &truth,
+        &"--s0",
+        &mixed_s0,
+        &"--s2",
+        &s2,
+        &"--json",
+        &mismatch_score,
+    ]);
+    assert_ne!(code, 0, "{err}");
+    assert!(err.contains("proof does not match score snapshots; regenerate truth"), "{err}");
+    assert!(!mismatch_score.exists(), "mismatched derived items must never contribute to a score");
+    let mut legacy = tf;
+    legacy.as_object_mut().unwrap().remove("reinstall_baseline_sha256");
+    let legacy = dir.json("legacy-truth.json", &legacy);
+    let (code, err) = rigtool(&[
+        &"score",
+        &"--plan",
+        &plan,
+        &"--truth",
+        &legacy,
+        &"--s0",
+        &s0,
+        &"--s2",
+        &s2,
+        &"--json",
+        &mismatch_score,
+    ]);
+    assert_ne!(code, 0, "{err}");
+    assert!(err.contains("proof lacks clean-baseline evidence"), "{err}");
 }
 
 #[test]

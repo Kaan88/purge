@@ -2422,6 +2422,14 @@ fn score_app(
     all: &[AppInput],
 ) -> Result<AppScore> {
     let tf: TruthFile = jsonio::read(&a.truth)?;
+    if !tf.reinstall_keys.is_empty() {
+        if tf.reinstall_baseline_sha256.is_none() {
+            bail!("{}: reinstall ownership proof lacks clean-baseline evidence; regenerate truth", a.truth.display());
+        }
+        if tf.reinstall_snap_sha256.as_ref() != Some(&crate::truth::reinstall_snapshot_hashes(&a.s0, &a.s2)?) {
+            bail!("{}: reinstall ownership proof does not match score snapshots; regenerate truth", a.truth.display());
+        }
+    }
     let s0 = Snap::load(&a.s0, LoadOpts::default())?;
     let s2 = Snap::load(&a.s2, LoadOpts::default())?;
     let sid = sid_arg.map(str::to_string).or_else(|| tf.sid.clone()).or_else(|| s0.guess_user_sid());
@@ -2433,13 +2441,7 @@ fn score_app(
     let truth_counts = tf.counts.clone();
     let ambient_by_run = tf.ambient_by_run.clone();
     let mut idx = TruthIdx::new(tf.items, sid.as_deref());
-    if !tf.reinstall_keys.is_empty() {
-        if tf.reinstall_snap_sha256.as_ref() == Some(&crate::truth::reinstall_snapshot_hashes(&a.s0, &a.s2)?) {
-            idx.reinstall_keys = tf.reinstall_keys;
-        } else {
-            eprintln!("score: {id}: reinstall ownership proof does not match score snapshots; checking snap0 as usual");
-        }
-    }
+    idx.reinstall_keys = tf.reinstall_keys;
     let links = LinkMap::new(s0.reg_links().into_iter().chain(s2.reg_links()));
     let lists0 = match &a.lists0 {
         Some(p) => Some(ListIdx::load(p)?),

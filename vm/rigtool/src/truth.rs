@@ -1,12 +1,13 @@
 //! `rigtool truth` (RIG.md §5): what the app really left behind, labelled.
 
 use crate::ambient::AmbientSet;
+use crate::baseline_diff::{self, KeyFile};
 use crate::canon::{self, CiStr, CiString, PrefixIndex};
 use crate::deny::Deny;
 use crate::err::{Context, Result, bail};
 use crate::items::{self, Item, RigRules};
 use crate::jsonio;
-use crate::snap::{LoadOpts, Snap};
+use crate::snap::{self, KeyRec, LoadOpts, Snap, ValRec};
 use crate::target::Target;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -58,6 +59,9 @@ pub struct TruthFile {
     /// Bind the snap0 exception to the before and after captures that proved it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reinstall_snap_sha256: Option<[String; 2]>,
+    /// The matching rig-base baseline used to prove absence before the first install.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reinstall_baseline_sha256: Option<String>,
     pub items: Vec<TruthItem>,
 }
 
@@ -815,10 +819,143 @@ pub fn summarize(id: &str, items: Vec<TruthItem>) -> TruthFile {
     }
 }
 
-/// A dirty-base reinstall can leave keys that existed before the run and were emptied by uninstall.
-/// Use exact, unshared Inno uninstall records for the association markers, independently of the
-/// plan. Never infer ownership of a default, extra value, child key, or unreadable content.
-fn reinstall_skeletons(fp: &Value, run: &Value, s0: &Snap, s1: &Snap, s2: &Snap) -> BTreeSet<String> {
+const MACHINE_CLASSES: &str = r"hklm\software\classes";
+const WOW_CLASSES: &str = r"hklm\software\classes\wow6432node";
+
+fn reinstall_baseline(dir: &Path, snap: &Snap) -> Result<Option<KeyFile>> {
+    let h = &snap.header;
+    if h.edition.is_empty()
+        || h.build.is_empty()
+        || !h.edition.bytes().all(|b| b.is_ascii_alphanumeric())
+        || !h.build.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return Ok(None);
+    }
+    let path = dir.join(format!("{}-{}.tsv.gz", h.edition, h.build));
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let baseline = baseline_diff::load(&path, baseline_diff::Kind::Shipped, false)?;
+    let [time, machine, edition, build] = baseline.header.as_slice() else { return Ok(None) };
+    let older = crate::score::iso_filetime(time).zip(crate::score::iso_filetime(&h.time)).is_some_and(|(a, b)| a < b);
+    if older
+        && canon::ci_eq(machine, &h.computer)
+        && edition == &h.edition
+        && build == &h.build
+        && baseline.keys.contains(MACHINE_CLASSES)
+    {
+        return Ok(Some(baseline));
+    }
+    Ok(None)
+}
+
+fn complete_reg_string(value: &ValRec) -> Option<&str> {
+    let text = &value.preview;
+    let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    (value.typ == snap::REG_SZ && value.len as usize == bytes.len() && value.hash == snap::data_hash(&bytes))
+        .then_some(text)
+}
+
+fn reinstall_local_path(path: &str) -> Option<String> {
+    let path = path.trim_end_matches('\\');
+    let (drive, rest) = path.split_once(r":\")?;
+    if drive.len() != 1
+        || !drive.as_bytes()[0].is_ascii_alphabetic()
+        || rest.split('\\').any(|seg| {
+            seg.is_empty()
+                || seg.ends_with(['.', ' '])
+                || seg.chars().any(|c| c.is_control() || "/:%*?<>|\"".contains(c))
+        })
+    {
+        return None;
+    }
+    Some(canon::canon_path(path))
+}
+
+fn complete_key<'a>(snap: &'a Snap, path: &str, subkeys: u32) -> Option<&'a KeyRec> {
+    snap.key(path).filter(|k| snap.values_known(path) && k.ns == Some(subkeys) && k.nv == Some(k.values.len() as u32))
+}
+
+/// Recognise a static open handler. Other verbs, indirections, or paths outside the ARP install root
+/// make the marker ineligible, even when its name occurs in the app's uninstall log.
+fn owns_progid(snap: &Snap, name: &str, root: &str, alternate_views: &[&str]) -> bool {
+    if name.is_empty()
+        || name.contains(['\\', '/'])
+        || alternate_views.iter().any(|view| {
+            let key = format!(r"{view}\{name}");
+            snap.keys.contains_key(CiStr::new(&key)) || snap.is_denied(&key)
+        })
+    {
+        return false;
+    }
+    let class = format!(r"{MACHINE_CLASSES}\{name}");
+    let shell = format!(r"{class}\shell");
+    let open = format!(r"{shell}\open");
+    let command = format!(r"{open}\command");
+    let icon = format!(r"{class}\DefaultIcon");
+    let has_icon = snap.has_key(&icon);
+    let inside = |p: &str| {
+        reinstall_local_path(p)
+            .is_some_and(|p| !canon::ci_eq(&p, root) && canon::is_under_or_eq(&p, root) && snap.captures_path(&p))
+    };
+    let own_icon = |v: &ValRec| {
+        complete_reg_string(v).is_some_and(|text| {
+            let path = text
+                .rsplit_once(',')
+                .filter(|(_, i)| i.trim().parse::<i32>().is_ok())
+                .map_or(text, |(path, _)| path)
+                .trim();
+            let path = path.strip_prefix('"').and_then(|p| p.strip_suffix('"')).unwrap_or(path);
+            inside(path)
+        })
+    };
+    complete_key(snap, &class, 1 + u32::from(has_icon)).is_some_and(|k| {
+        k.values.iter().all(|v| {
+            v.name.is_empty()
+                || canon::ci_eq(&v.name, "AppUserModelID")
+                || (canon::ci_eq(&v.name, "AlwaysShowExt") && complete_reg_string(v) == Some(""))
+        })
+    }) && complete_key(snap, &shell, 1).is_some_and(|k| {
+        k.values.iter().all(|v| v.name.is_empty() && complete_reg_string(v).is_some_and(|s| canon::ci_eq(s, "open")))
+    }) && complete_key(snap, &open, 1)
+        .is_some_and(|k| k.values.iter().all(|v| canon::ci_eq(&v.name, "Icon") && own_icon(v)))
+        && complete_key(snap, &command, 0)
+            .filter(|k| k.nv == Some(1))
+            .and_then(|k| k.value(""))
+            .and_then(complete_reg_string)
+            .is_some_and(|text| {
+                let executable = if let Some(quoted) = text.strip_prefix('"') {
+                    quoted
+                        .split_once('"')
+                        .filter(|(_, tail)| tail.is_empty() || tail.starts_with(char::is_whitespace))
+                        .map(|(p, _)| p)
+                } else {
+                    text.split_ascii_whitespace().next()
+                };
+                executable.is_some_and(|p| {
+                    canon::fold(p).ends_with(".exe")
+                        && inside(p)
+                        && snap.path(p).is_some_and(|file| !file.dir && file.reparse == 0)
+                })
+            })
+        && if has_icon {
+            complete_key(snap, &icon, 0).filter(|k| k.nv == Some(1)).and_then(|k| k.value("")).is_some_and(own_icon)
+        } else {
+            snap.captures_key(&icon)
+        }
+}
+
+/// A dirty-base reinstall can leave keys that existed in snap0 and were emptied by uninstall.
+/// Require a marker in the app's uninstall log, its independently owned handler, and absence of
+/// the skeleton from clean Windows before the first install.
+fn reinstall_skeletons(
+    fp: &Value,
+    run: &Value,
+    baseline: &KeyFile,
+    s0: &Snap,
+    s1: &Snap,
+    s2: &Snap,
+) -> BTreeSet<String> {
     let mut owned = BTreeSet::new();
     let Some(id) = fp.pointer("/app/program_id").and_then(Value::as_str).and_then(|p| p.strip_prefix("HKLM|64|"))
     else {
@@ -834,6 +971,34 @@ fn reinstall_skeletons(fp: &Value, run: &Value, s0: &Snap, s1: &Snap, s2: &Snap)
         return owned;
     }
     let Some(log) = fp.get("inno").and_then(Value::as_array) else { return owned };
+    let Some(root) = s0
+        .value(&arp, "InstallLocation")
+        .and_then(complete_reg_string)
+        .and_then(reinstall_local_path)
+        .filter(|p| !broad_dir(p) && s0.path(p).is_some_and(|r| r.dir && r.reparse == 0))
+    else {
+        return owned;
+    };
+    let mut alternate_views = vec![WOW_CLASSES, r"hklm\software\wow6432node\classes"];
+    alternate_views.extend(
+        s0.keys
+            .keys()
+            .map(|k| k.as_str())
+            .filter(|k| k.get(..4).is_some_and(|prefix| canon::ci_eq(prefix, r"hku\")))
+            .filter(|key| {
+                let parts: Vec<_> = key.split('\\').collect();
+                match parts.as_slice() {
+                    [hku, hive] => canon::ci_eq(hku, "HKU") && canon::fold(hive).ends_with("_classes"),
+                    [hku, _, software, classes] => {
+                        canon::ci_eq(hku, "HKU")
+                            && canon::ci_eq(software, "Software")
+                            && canon::ci_eq(classes, "Classes")
+                    }
+                    _ => false,
+                }
+            }),
+    );
+    let mut marker_ownership = HashMap::new();
     let mut markers: HashMap<String, HashSet<String>> = HashMap::new();
     for entry in log {
         if entry["kind"] == "RegDeleteValue"
@@ -853,11 +1018,11 @@ fn reinstall_skeletons(fp: &Value, run: &Value, s0: &Snap, s1: &Snap, s2: &Snap)
         else {
             continue;
         };
-        if ext.is_empty() || ext.contains('\\') {
+        if ext.is_empty() || ext.contains('\\') || baseline.keys.contains(&baseline_diff::normalise(&key)) {
             continue;
         }
         // The marker is REG_SZ with an empty UTF-16 string (the two-byte terminator).
-        let app_only = |s: &Snap| {
+        let mut app_only = |s: &Snap| {
             s.values_known(&key)
                 && s.key(&key).is_some_and(|k| {
                     k.ns == Some(0)
@@ -868,6 +1033,9 @@ fn reinstall_skeletons(fp: &Value, run: &Value, s0: &Snap, s1: &Snap, s2: &Snap)
                                 && v.len == 2
                                 && v.hash == empty_string_hash
                                 && names.contains(&canon::fold(&v.name))
+                                && *marker_ownership
+                                    .entry(canon::fold(&v.name))
+                                    .or_insert_with(|| owns_progid(s0, &v.name, &root, &alternate_views))
                         })
                 })
         };
@@ -877,7 +1045,9 @@ fn reinstall_skeletons(fp: &Value, run: &Value, s0: &Snap, s1: &Snap, s2: &Snap)
         };
         if app_only(s0) && app_only(s1) && has_counts(s2, &key, 0) {
             let parent = canon::parent(&key).expect("OpenWithProgids has a parent");
-            if [s0, s1, s2].iter().all(|s| has_counts(s, parent, 1)) {
+            if !baseline.keys.contains(&baseline_diff::normalise(parent))
+                && [s0, s1, s2].iter().all(|s| has_counts(s, parent, 1))
+            {
                 owned.insert(parent.to_string());
             }
             owned.insert(key);
@@ -901,6 +1071,7 @@ pub struct TruthArgs {
     pub lists2: Option<PathBuf>,
     pub run: Option<PathBuf>,
     pub reinstall_fp: Option<PathBuf>,
+    pub reinstall_baselines: Option<PathBuf>,
     pub ambient: Option<PathBuf>,
     /// Label files, in order (repeatable `--labels`): their rules are concatenated. A label's precedence
     /// comes from the label order (RIG.md section 5), not from the file order.
@@ -977,12 +1148,19 @@ pub fn cmd_truth(a: &TruthArgs) -> Result<()> {
     let kept = KeptAnchors::from_entries(&entries, sid.as_deref());
     let lab = Labeler { rig: RigRules::new(&[&s0, &after_snap]), ambient, rules, kept };
 
-    let reinstall_keys = match &a.reinstall_fp {
-        Some(path) => {
+    let baseline = a
+        .reinstall_baselines
+        .as_ref()
+        .filter(|_| a.reinstall_fp.is_some())
+        .map(|dir| reinstall_baseline(dir, &s0))
+        .transpose()?
+        .flatten();
+    let reinstall_keys = match (&a.reinstall_fp, &baseline) {
+        (Some(path), Some(baseline)) => {
             let s1 = s1_for_label.as_ref().context("--reinstall-fp requires snap-1 and snap-2")?;
-            reinstall_skeletons(&jsonio::read(path)?, &run, &s0, s1, &after_snap)
+            reinstall_skeletons(&jsonio::read(path)?, &run, baseline, &s0, s1, &after_snap)
         }
-        None => BTreeSet::new(),
+        _ => BTreeSet::new(),
     };
     let mut delta = items::derive(&s0, &after_snap);
     // Use the same topmost-key truth granularity as a clean install.
@@ -1024,6 +1202,7 @@ pub fn cmd_truth(a: &TruthArgs) -> Result<()> {
     let mut tf = summarize(&id, items);
     if !reinstall_keys.is_empty() {
         tf.reinstall_snap_sha256 = Some(reinstall_snapshot_hashes(&a.s0, a.s2.as_deref().context("missing snap-2")?)?);
+        tf.reinstall_baseline_sha256 = baseline.map(|b| b.file_sha256);
     }
     tf.reinstall_keys = reinstall_keys;
     tf.run = run;
