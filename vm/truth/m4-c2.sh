@@ -28,7 +28,7 @@
 #   M4C2_EXT_PREFIX    prefix for -Flow ext runs (default m4ext-)
 #   M4C2_FORCE_PREFIX  prefix for -Flow force runs (default m4force-)
 #   M4C2_AMBIENT       ambient set json (default truth/ambient-m4.json, fallback truth/ambient-r0.json)
-#   M4C2_EXEC_RUNS     space-separated execute+undo round-trip run dirs under M4C2_RUNS (default auto: m4c2-exec-*)
+#   M4C2_EXEC_RUNS     space-separated execute+undo run dirs (auto: m4c2-exec-*, excluding their scan legs)
 #   M4C2_CRASH_RUN     real-app crash run name under M4C2_RUNS (default m4c2-crash)
 #   M4C2_TRAPS_RUN     M4 traps run name under M4C2_RUNS (default m4c2-traps)
 #   M4C2_TRAPS_SPEC    M4 traps spec file (default truth/m4-traps.json)
@@ -259,7 +259,7 @@ evaluate() {
   local ev_dir=$1 out_dir=$2 traps_spec=$3
   mkdir -p "$out_dir"
   "$PY" -I - "$ev_dir" "$out_dir" "$traps_spec" "$APPS" "$APPS_EXPLICIT" "$FORCE_APPS" "$FORCE_APPS_EXPLICIT" "$EXT_PREFIX" "$FORCE_PREFIX" "${M4C2_EXEC_RUNS:-}" "$EXEC_RUNS_EXPLICIT" <<'EOF'
-import datetime, glob, json, os, sys
+import datetime, glob, json, os, re, sys
 
 (
     ev_dir, out_dir, traps_spec,
@@ -476,6 +476,10 @@ exec_dir = os.path.join(ev_dir, "exec")
 found_run_files = sorted(glob.glob(os.path.join(exec_dir, "*-run.json")))
 found_run_names = [os.path.basename(p)[:-len("-run.json")] for p in found_run_files]
 check_exec_names = list(expected_exec_runs) if expected_exec_runs else found_run_names
+if exec_runs_explicit != "1":
+    # The driver writes a scan-only run as <round-trip>-scan-<same app>. Old manifests
+    # include those folders too. Keep the actual round trips subject to all fidelity checks.
+    check_exec_names = [n for n in check_exec_names if not re.fullmatch(r"m4c2-exec-(?:ext|force)-(.+)-scan-\1", n)]
 fid_problems = []
 if not check_exec_names:
     fid_problems.append("no execute+undo round-trip runs")
@@ -887,6 +891,24 @@ assert sys.argv[2] in bad, f'wanted {sys.argv[2]} in {bad}'
 
   check_case "good_passes_all_9_rows" "$tmp/good" 0 ""
   check_case "empty_evidence_fails_all_rows" "$tmp/empty" 1 "recall_ext"
+
+  local scan_evidence="$tmp/scan-evidence"
+  cp -r "$tmp/good" "$scan_evidence"
+  "$PY" -I - "$scan_evidence" <<'EOF'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+manifest = root / "manifest.json"
+data = json.loads(manifest.read_text(encoding="utf-8"))
+for flow in ("ext", "force"):
+    scan = f"m4c2-exec-{flow}-npp-scan-npp"
+    data["exec_runs"].append(scan)
+    (root / "exec" / f"{scan}-run.json").write_text(
+        json.dumps({"schema": "purge.rig.run/1", "kind": "app", "run": scan, "flow": flow}),
+        encoding="utf-8",
+    )
+manifest.write_text(json.dumps(data), encoding="utf-8")
+EOF
+  check_case "scan_legs_do_not_count_as_round_trips" "$scan_evidence" 0 ""
 
   # Single-defect mutations (every row must catch its defect, including H6 & L1 fail-open controls)
   mutate_and_check() {

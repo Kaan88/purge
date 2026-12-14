@@ -782,6 +782,26 @@ mod tests {
     }
 
     #[test]
+    fn m2_wmi_ambient_is_limited_to_observed_change_records() {
+        let set: M2AmbientJson = serde_json::from_str(include_str!("../../truth/m2-ambient.json")).unwrap();
+        let matcher = RecordMatcher::new(&set.records, &set.patterns).unwrap();
+        let performance = r"HKLM\SOFTWARE\Microsoft\Wbem\PROVIDERS\Performance";
+        let wdm = r"HKLM\SOFTWARE\Microsoft\Wbem\WDM";
+        let dredge = r"HKLM\SOFTWARE\Microsoft\Wbem\WDM\DREDGE";
+        let provider = r"HKLM\SYSTEM\CurrentControlSet\Services\WmiApRpl\Performance";
+        for key in [performance, wdm, dredge, provider] {
+            assert!(matcher.matches(&ch('~', 'K', key, None)).is_some(), "{key}");
+            assert!(matcher.matches(&ch('-', 'K', key, None)).is_none(), "{key}");
+            assert!(matcher.matches(&ch('~', 'K', &format!(r"{key}\Other"), None)).is_none(), "{key}");
+        }
+        for (key, name) in [(performance, "Performance Data"), (provider, "Last Counter"), (provider, "Last Help")] {
+            assert!(matcher.matches(&ch('~', 'V', key, Some(name))).is_some(), "{key}|{name}");
+            assert!(matcher.matches(&ch('-', 'V', key, Some(name))).is_none(), "{key}|{name}");
+            assert!(matcher.matches(&ch('~', 'V', key, Some("Other"))).is_none(), "{key}");
+        }
+    }
+
+    #[test]
     fn m2_set_loads_by_schema() {
         let dir = std::env::temp_dir().join(format!("rigtool-m2amb-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
