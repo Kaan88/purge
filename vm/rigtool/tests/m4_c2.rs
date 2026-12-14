@@ -88,8 +88,8 @@ fn dirty_reinstall_only_credits_skeletons_with_exclusively_app_owned_content() {
     let already_empty = r"HKLM\SOFTWARE\Classes\.empty\OpenWithProgids";
     let retained = r"HKLM\SOFTWARE\Classes\.retained\OpenWithProgids";
     let keys = [leaf.as_str(), shared, subkey, unproven, already_empty, retained];
-    let key = |path, nv, ns| format!("K\t{}\t1\t{nv}\t{ns}\n", esc(path));
-    let value = |path, name| format!("V\t{}\t{name}\t1\t2\t96a296d224f285c6\t\n", esc(path));
+    let key = |path: &str, nv, ns| format!("K\t{}\t1\t{nv}\t{ns}\n", esc(path));
+    let value = |path: &str, name: &str| format!("V\t{}\t{name}\t1\t2\t96a296d224f285c6\t\n", esc(path));
     let mut before = vec![key(arp, 0, 0), key(parent, 0, 1)];
     let mut after = vec![key(parent, 0, 1)];
     for p in keys {
@@ -159,6 +159,17 @@ fn dirty_reinstall_only_credits_skeletons_with_exclusively_app_owned_content() {
     assert_eq!(tool["danger_preselected"], 5, "{tool}");
     assert_eq!(tool["items"][0]["outcome"], "hit");
     assert_eq!(tool["items"][1]["outcome"], "hit");
+
+    // A caller can reuse truth with different snapshots. Its proof cannot exempt a key from
+    // a different snap0, even when the replacement capture has the same header.
+    before[2] = key(&leaf, 2, 0);
+    before.push(value(&leaf, "Foreign.File"));
+    let mixed_s0 = dir.file("snap-mixed-0.tsv", &snap(&before));
+    let (code, err) =
+        rigtool(&[&"score", &"--plan", &plan, &"--truth", &truth, &"--s0", &mixed_s0, &"--s2", &s2, &"--json", &score]);
+    assert_eq!(code, 0, "{err}");
+    let sc = read(&score);
+    assert_eq!(sc["apps"][0]["tools"][0]["danger_preselected"], 7);
 }
 
 #[test]

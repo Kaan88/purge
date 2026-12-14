@@ -55,6 +55,9 @@ pub struct TruthFile {
     /// OpenWith association skeletons whose snap0 contents were solely this app's.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub reinstall_keys: BTreeSet<String>,
+    /// Bind the snap0 exception to the before and after captures that proved it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reinstall_snap_sha256: Option<[String; 2]>,
     pub items: Vec<TruthItem>,
 }
 
@@ -883,6 +886,10 @@ fn reinstall_skeletons(fp: &Value, run: &Value, s0: &Snap, s1: &Snap, s2: &Snap)
     owned
 }
 
+pub fn reinstall_snapshot_hashes(s0: &Path, s2: &Path) -> Result<[String; 2]> {
+    Ok([crate::deep::sha256_hex(&std::fs::read(s0)?), crate::deep::sha256_hex(&std::fs::read(s2)?)])
+}
+
 pub struct TruthArgs {
     pub s0: PathBuf,
     pub s1: Option<PathBuf>,
@@ -1015,6 +1022,9 @@ pub fn cmd_truth(a: &TruthArgs) -> Result<()> {
     }
 
     let mut tf = summarize(&id, items);
+    if !reinstall_keys.is_empty() {
+        tf.reinstall_snap_sha256 = Some(reinstall_snapshot_hashes(&a.s0, a.s2.as_deref().context("missing snap-2")?)?);
+    }
     tf.reinstall_keys = reinstall_keys;
     tf.run = run;
     tf.sid = sid.clone();

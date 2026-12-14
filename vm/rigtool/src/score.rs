@@ -2433,7 +2433,13 @@ fn score_app(
     let truth_counts = tf.counts.clone();
     let ambient_by_run = tf.ambient_by_run.clone();
     let mut idx = TruthIdx::new(tf.items, sid.as_deref());
-    idx.reinstall_keys = tf.reinstall_keys;
+    if !tf.reinstall_keys.is_empty() {
+        if tf.reinstall_snap_sha256.as_ref() == Some(&crate::truth::reinstall_snapshot_hashes(&a.s0, &a.s2)?) {
+            idx.reinstall_keys = tf.reinstall_keys;
+        } else {
+            eprintln!("score: {id}: reinstall ownership proof does not match score snapshots; checking snap0 as usual");
+        }
+    }
     let links = LinkMap::new(s0.reg_links().into_iter().chain(s2.reg_links()));
     let lists0 = match &a.lists0 {
         Some(p) => Some(ListIdx::load(p)?),
