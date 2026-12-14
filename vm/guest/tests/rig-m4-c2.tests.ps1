@@ -478,6 +478,16 @@ function Invoke-M2Fidelity([string]`$Before, [string]`$After, [string]`$Journal,
     $plan = @(Get-M4CrashPlan)
     Check 'm4-app-crash: reduced matrix has 18 rounds (14 exec + 1 exec index.write + 3 undo)' ($plan.Count -eq 18) "got $($plan.Count)"
 
+    $scan = [pscustomobject]@{ items = @(
+        @{ id = 'value'; action = 'DeleteValue'; reversibility = 'Full' }
+        @{ id = 'package'; action = 'RemovePackage'; reversibility = 'None' }
+        @{ id = 'notice'; action = 'ReportOnly'; reversibility = 'Full' }
+        @{ id = 'task'; action = 'RemoveTask'; reversibility = 'Partial' }
+        @{ id = 'blocked'; action = 'DeleteKey'; reversibility = 'Full' }
+    ) }
+    $ids = @(Get-M4CrashSelection $scan @('value', 'package', 'notice', 'task'))
+    Check 'm4-app-crash: round selection only includes offered fully reversible removals' (($ids -join ',') -eq 'value')
+
     # Every point in m4-app-crash.ps1 MUST be declared in crates/purge-exec/src/fault.rs.
     $faultSrc = [IO.File]::ReadAllText((Join-Path $Repo 'crates\purge-exec\src\fault.rs'))
     $consts = @{}

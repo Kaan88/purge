@@ -143,6 +143,14 @@ function Get-M4CrashSummary($Rows, [string[]]$Points = @(), [switch]$HardPowerOf
     }
 }
 
+# Every round checks exact restoration. A package removal (reversibility None) is refused without
+# irreversible consent, returns partial success, and can leave the next round without any work.
+function Get-M4CrashSelection($Scan, [string[]]$BandIds) {
+    @($Scan.items | Where-Object {
+        $_.id -and $BandIds -contains "$($_.id)" -and $_.action -ne 'ReportOnly' -and $_.reversibility -eq 'Full'
+    } | ForEach-Object { "$($_.id)" })
+}
+
 if ($Library) { return }
 
 # ============================================================================================ main
@@ -226,9 +234,8 @@ function New-M4AppCrashRound([string]$Tag, [switch]$BootStable) {
     $plan = F "plan-$Tag.json"
     $null = Invoke-M2Engine -Step "scan-$Tag" -Arguments ('scan --fp ' + (Q $FpFile) + ' --mode ' + $ScanMode + ' --app ' + $AppId + ' -o ' + (Q $plan)) -Calls $Calls
     $sc = Read-Json (Get-M2Sidecar $plan)
-    $reportOnlyIds = @(@($sc.items) | Where-Object { $_ -and "$($_.action)" -eq 'ReportOnly' } | ForEach-Object { "$($_.id)" })
-    $ids = @(Get-M2BandSelection $plan @('Safe', 'Likely', 'Weak') | Where-Object { $reportOnlyIds -notcontains $_ })
-    if (-not $ids.Count) { throw "real app $AppId ($ScanMode) scan has 0 removable items for crash round $Tag" }
+    $ids = @(Get-M4CrashSelection $sc @(Get-M2BandSelection $plan))
+    if (-not $ids.Count) { throw "real app $AppId ($ScanMode) scan has 0 fully reversible removable items for crash round $Tag" }
     $tg = @(@($sc.items) | Where-Object { $_ -and $ids -contains "$($_.id)" } | ForEach-Object {
         $act = $_.action; if ($act -and -not ($act -is [string])) { $act = "$(@($act.PSObject.Properties)[0].Name)" }
         [ordered]@{ id = "$($_.id)"; trap = $Tag; group = 'main'; target = $_.target; action = $act }
