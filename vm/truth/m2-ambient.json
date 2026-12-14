@@ -1,6 +1,6 @@
 {
   "schema": "purge.rig.m2ambient/1",
-  "note": "removed (-) and changed (~) records of diff(snap A, snap B) in null runs of the M2 modes (exec replaced by an idle wait), plus exact WMI performance bookkeeping changes from the C2 Notepad++ runs; a record is ambient only when it matches a key exactly or a token-generalised pattern, never by a parent (vm/RIG.md section 11.8)",
+  "note": "removed (-) and changed (~) records of diff(snap A, snap B) in null runs of the M2 modes (exec replaced by an idle wait), plus exact WMI key changes and increasing DWORD counters from the C2 Notepad++ runs; a record is ambient only when it matches a key exactly or a token-generalised pattern, never by a parent (vm/RIG.md section 11.8)",
   "runs": [
     {
       "id": "n1-m2-traps",
@@ -2965,7 +2965,6 @@
     "~K:HKLM\\SOFTWARE\\Microsoft\\Wbem\\WDM",
     "~K:HKLM\\SOFTWARE\\Microsoft\\Wbem\\WDM\\DREDGE",
     "~K:HKLM\\SYSTEM\\CurrentControlSet\\Services\\WmiApRpl\\Performance",
-    "~V:HKLM\\SOFTWARE\\Microsoft\\Wbem\\PROVIDERS\\Performance|Performance Data",
     "~V:HKLM\\SYSTEM\\CurrentControlSet\\Services\\WmiApRpl\\Performance|Last Counter",
     "~V:HKLM\\SYSTEM\\CurrentControlSet\\Services\\WmiApRpl\\Performance|Last Help",
     "~K:HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Notifications\\Data",

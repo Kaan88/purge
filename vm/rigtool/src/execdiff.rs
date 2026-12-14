@@ -1652,7 +1652,7 @@ pub fn check(cx: &Ctx) -> Result<ExecdiffReport> {
             Some("windows-service-stats")
         } else if is_hive_log(c) {
             Some("hive-log")
-        } else if cx.ambient.and_then(|m| m.matches_change(c, &t)).is_some() {
+        } else if cx.ambient.and_then(|m| m.matches_change(c, &t, cx.a, cx.b)).is_some() {
             Some("ambient")
         } else if stale_dir_time(c, before_ft) {
             Some("stale-dir-time")
@@ -2728,23 +2728,26 @@ mod tests {
 
     fn run(c: Case) -> ExecdiffReport {
         let (a, b) = snaps(&c.var);
+        run_with_snapshots(c, &a, &b, &ambient())
+    }
+
+    fn run_with_snapshots(c: Case, a: &Snap, b: &Snap, amb: &AmbientSet) -> ExecdiffReport {
         let p = plan(c.junction.clone());
         let j = parse_journal(&journal_text(&p)).unwrap();
         let rep = parse_report(&c.report_override.unwrap_or_else(|| report_text(&p))).unwrap();
         let (m, w) = parse_manifest(&c.manifest, "m2-traps.json", Some("S-1-5-21-1")).unwrap();
         assert!(w.is_empty(), "{w:?}");
-        let amb = ambient();
         let (da, db) = match &c.deep {
             Some((x, y)) => (Some(x), Some(y)),
             None => (None, None),
         };
         check(&Ctx {
-            a: &a,
-            b: &b,
+            a,
+            b,
             journal: &j,
             report: &rep,
             manifests: &[m],
-            ambient: Some(&amb),
+            ambient: Some(amb),
             deep_a: da,
             deep_b: db,
             groups: &[],
@@ -2819,6 +2822,40 @@ mod tests {
             DiffRow { change: "-V".into(), path: format!("{K}\\Values"), name: Some("keep".into()), changes: vec![] }
         );
         assert_eq!(r.counts.guard_escapes, 0);
+    }
+
+    #[test]
+    fn wmi_counter_overwrites_are_collateral_unless_the_dword_increases() {
+        use crate::ambient::{M2AmbientJson, RecordMatcher};
+        use crate::snap::{REG_DWORD, REG_SZ, Rec, data_hash};
+        const KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Services\WmiApRpl\Performance";
+        let set: M2AmbientJson = serde_json::from_str(include_str!("../../truth/m2-ambient.json")).unwrap();
+        let amb = AmbientSet { records: Some(RecordMatcher::new(&set.records, &set.patterns).unwrap()), ..ambient() };
+        let value = |typ, number: u32, preview: &str| Rec::V {
+            key: KEY.into(),
+            name: "Last Counter".into(),
+            typ,
+            len: 4,
+            hash: data_hash(&number.to_le_bytes()),
+            preview: preview.into(),
+        };
+        for (typ, number, preview, collateral) in [
+            (REG_DWORD, 11784, "11784", false),
+            (REG_SZ, 11784, "11784", true),
+            (REG_DWORD, 11784, "invalid", true),
+            (REG_DWORD, 11771, "11771", true),
+        ] {
+            let (mut a, mut b) = snaps(&Var::default());
+            a.add(value(REG_DWORD, 11772, "11772"), true);
+            b.add(value(typ, number, preview), true);
+            let r = run_with_snapshots(Case::default(), &a, &b, &amb);
+            assert_eq!(
+                r.collateral.iter().any(|row| row.path == KEY && row.name.as_deref() == Some("Last Counter")),
+                collateral,
+                "{typ} {preview}: {:?}",
+                r.collateral
+            );
+        }
     }
 
     #[test]

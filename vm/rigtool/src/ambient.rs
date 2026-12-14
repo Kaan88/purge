@@ -310,7 +310,32 @@ impl AmbientSet {
     }
 
     /// Is diff record `c` (as target `t`) ambient? An M2 set matches the record itself; an M0 / M1a set the target.
-    pub fn matches_change(&self, c: &Change, t: &Target) -> Option<String> {
+    pub fn matches_change(&self, c: &Change, t: &Target, before: &Snap, after: &Snap) -> Option<String> {
+        const WMI_PROVIDER: &str = r"HKLM\SYSTEM\CurrentControlSet\Services\WmiApRpl\Performance";
+        const WMI_DATA: &str = r"HKLM\SOFTWARE\Microsoft\Wbem\PROVIDERS\Performance";
+        if c.rec == 'V'
+            && let Some(name) = &c.name
+        {
+            if canon::ci_eq(&c.path, WMI_DATA) && canon::ci_eq(name, "Performance Data") {
+                // The binary blob has no decoded counter evidence in the snapshots.
+                return None;
+            }
+            if canon::ci_eq(&c.path, WMI_PROVIDER)
+                && ["Last Counter", "Last Help"].iter().any(|n| canon::ci_eq(name, n))
+            {
+                let read_counter = |s: &Snap| {
+                    let v = s.value(&c.path, name)?;
+                    if v.typ != snap::REG_DWORD || v.len != 4 || !v.preview.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    let number: u32 = v.preview.parse().ok()?;
+                    (snap::data_hash(&number.to_le_bytes()) == v.hash).then_some(number)
+                };
+                if c.op != '~' || !read_counter(before).zip(read_counter(after)).is_some_and(|(a, b)| a < b) {
+                    return None;
+                }
+            }
+        }
         match &self.records {
             Some(r) => r.matches(c),
             None => self.union.matches(t),
@@ -794,11 +819,12 @@ mod tests {
             assert!(matcher.matches(&ch('-', 'K', key, None)).is_none(), "{key}");
             assert!(matcher.matches(&ch('~', 'K', &format!(r"{key}\Other"), None)).is_none(), "{key}");
         }
-        for (key, name) in [(performance, "Performance Data"), (provider, "Last Counter"), (provider, "Last Help")] {
-            assert!(matcher.matches(&ch('~', 'V', key, Some(name))).is_some(), "{key}|{name}");
-            assert!(matcher.matches(&ch('-', 'V', key, Some(name))).is_none(), "{key}|{name}");
-            assert!(matcher.matches(&ch('~', 'V', key, Some("Other"))).is_none(), "{key}");
+        assert!(matcher.matches(&ch('~', 'V', performance, Some("Performance Data"))).is_none());
+        for name in ["Last Counter", "Last Help"] {
+            assert!(matcher.matches(&ch('~', 'V', provider, Some(name))).is_some(), "{name}");
+            assert!(matcher.matches(&ch('-', 'V', provider, Some(name))).is_none(), "{name}");
         }
+        assert!(matcher.matches(&ch('~', 'V', provider, Some("Other"))).is_none());
     }
 
     #[test]
@@ -817,9 +843,10 @@ mod tests {
         let s = AmbientSet::load(&p).unwrap();
         let c = ch('~', 'F', "C:\\ProgramData\\Microsoft\\churn.log", None);
         let t = Target::Path { path: c.path.clone() };
-        assert!(s.matches_change(&c, &t).is_some());
+        let snap = Snap::default();
+        assert!(s.matches_change(&c, &t, &snap, &snap).is_some());
         let d = ch('-', 'F', "C:\\ProgramData\\Microsoft\\churn.log", None);
-        assert!(s.matches_change(&d, &t).is_none());
+        assert!(s.matches_change(&d, &t, &snap, &snap).is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 
