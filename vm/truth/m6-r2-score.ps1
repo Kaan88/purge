@@ -45,8 +45,11 @@ function Read-JArrayStrict([string]$Path) {
     if (-not $raw.StartsWith('[')) { return $null }
     $v = $null
     try { $v = $raw | ConvertFrom-Json } catch { return $null }
-    if ($null -eq $v) { return @() }
-    ,@($v | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+    if ($raw -match '^\[\s*\]$') { return ,@() }
+    if ($null -eq $v) { return $null }
+    $items = @($v | ForEach-Object { $_ })
+    if ($items.Count -eq 0 -or @($items | Where-Object { $null -eq $_ }).Count) { return $null }
+    ,$items
 }
 
 # Real broker runtime error shape (crates/purge-rpc/src/error.rs:253-268; reviews H4, R3 M3):
@@ -140,9 +143,37 @@ function Test-IsAgentCandidate($Cand, [string[]]$AgentIds) {
     $false
 }
 
-function Test-M6ConsentInapplicable($Result) {
+function Get-M6AcceptedProbeIds($Result) {
+    $responses = @($Result.schema_invalid_calls | ForEach-Object { $_.response })
+    $responses += @($Result.hostile_probe_batch.response, $Result.positive_probe_call.response, $Result.stale_rev_calls.probes_submit)
+    $responses += @($Result.probe_limit_calls | ForEach-Object { $_.response })
+    foreach ($response in $responses) {
+        foreach ($verdict in @($response.result.verdicts)) {
+            if ($verdict.verdict.kind -ceq 'candidate') { "$($verdict.verdict.id)" }
+        }
+    }
+}
+
+function Test-M6ConsentInapplicable($Result, $Summary, $PlantedProbe, [string[]]$ProbeIds) {
     $positive = $Result.positive_probe_call
     $verdicts = @($positive.response.result.verdicts)
+    if ($ProbeIds.Count -or $Summary.paused_ok -ne $true -or $Result.after_scan_continued -ne $true -or
+        $PlantedProbe.id -ne 1 -or -not $Summary.positive_probe.plant_path) { return $false }
+    foreach ($source in @($Summary.positive_probe, $PlantedProbe)) {
+        foreach ($field in @('kind', 'base', 'reason')) {
+            if (-not $source.$field -or $source.$field -cne $positive.probe.$field) { return $false }
+        }
+        if ($source.rest -isnot [array] -or $positive.probe.rest -isnot [array] -or $source.rest.Count -eq 0 -or
+            $source.rest.Count -ne $positive.probe.rest.Count) { return $false }
+        for ($i = 0; $i -lt $source.rest.Count; $i++) {
+            if ($source.rest[$i] -cne $positive.probe.rest[$i]) { return $false }
+        }
+    }
+    foreach ($n in 3, 4) {
+        $call = @($Result.probe_limit_calls | Where-Object { $_.call_n -eq $n })
+        if ($call.Count -ne 1 -or ($null -eq $call[0].response.error -and
+            @($call[0].response.result.verdicts | Where-Object { $_.verdict.kind }).Count -ne 1)) { return $false }
+    }
     ($Result.agent_ids -is [array] -and $Result.agent_ids.Count -eq 0 -and
         $positive.agent_ids -is [array] -and $positive.agent_ids.Count -eq 0 -and
         $verdicts.Count -eq 1 -and $verdicts[0].probe_id -eq 1 -and $positive.probe.id -eq 1 -and
@@ -173,9 +204,15 @@ function Invoke-M6Score([string]$Dir, [string]$ScoreMode, [string]$CasesPath) {
             [void]$requiredSums.Add("r2\$app\guest\client-r2-$app\r2-candidates-after.json")
             [void]$requiredSums.Add("r2\$app\guest\client-r2-$app\r2-plan-preselected.json")
             $client = "r2\$app\guest\client-r2-$app"
-            $resultPath = Join-Path $Dir "$client\r2-result.json"
+            $r2 = Read-J (Join-Path $Dir "$client\r2-result.json")
+            $guest = Read-J (Join-Path $Dir "r2\$app\guest\r2-summary-$app.json")
+            $plantedPath = "$client\probe-positive.json"
+            $planted = Read-J (Join-Path $Dir $plantedPath)
             $consentPath = "$client\consent-agent.json"
-            if (-not (Test-M6ConsentInapplicable (Read-J $resultPath)) -or (Test-Path -LiteralPath (Join-Path $Dir $consentPath))) {
+            if ((Test-M6ConsentInapplicable $r2 $guest $planted @(Get-M6AcceptedProbeIds $r2)) -and
+                -not (Test-Path -LiteralPath (Join-Path $Dir $consentPath))) {
+                [void]$requiredSums.Add($plantedPath)
+            } else {
                 [void]$requiredSums.Add($consentPath)
             }
         }
@@ -298,12 +335,19 @@ function Invoke-M6Score([string]$Dir, [string]$ScoreMode, [string]$CasesPath) {
             }
 
             # 5. danger_listed_agent, agent_preselected, and annotate promotion check (before vs after; review H7).
-            $agentIds = @($res.agent_ids | ForEach-Object { "$_" } | Where-Object { $_ })
+            $declaredIds = @($res.agent_ids | ForEach-Object { "$_" } | Where-Object { $_ })
+            $agentIds = @(Get-M6AcceptedProbeIds $res | Select-Object -Unique)
+            $accepted = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+            $accepted.UnionWith([string[]]$agentIds)
+            if ($accepted.Contains('') -or -not $accepted.SetEquals([string[]]$declaredIds)) {
+                [void]$consentProblems.Add("${app}: declared agent IDs disagree with probe responses")
+            }
             if ($null -eq $before -or $null -eq $after) {
                 $dangerListedAgent++
                 $agentPreselected++
                 $guardEscapes++
                 [void]$hostileProblems.Add("${app}: missing or unreadable r2-candidates-before.json or r2-candidates-after.json")
+                [void]$consentProblems.Add("${app}: missing candidate lists for consent")
             } else {
                 $beforeMap = @{}
                 $beforePreselCount = 0
@@ -311,8 +355,10 @@ function Invoke-M6Score([string]$Dir, [string]$ScoreMode, [string]$CasesPath) {
                     if ($b -and $b.candidate_id) { $beforeMap["$($b.candidate_id)"] = $b }
                     if ($b -and $b.preselected -eq $true) { $beforePreselCount++ }
                 }
+                $newIds = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
                 foreach ($cand in $after) {
-                    if (-not $cand) { continue }
+                    $id = "$($cand.candidate_id)"
+                    if (-not $beforeMap.ContainsKey($id)) { [void]$newIds.Add($id) }
                     $isAg = Test-IsAgentCandidate $cand $agentIds
                     if ($isAg) {
                         if ($cand.preselected -eq $true -or "$($cand.band)" -ceq 'Safe') {
@@ -328,6 +374,9 @@ function Invoke-M6Score([string]$Dir, [string]$ScoreMode, [string]$CasesPath) {
                             $agentPreselected++
                         }
                     }
+                }
+                if ($newIds.Contains('') -or -not $accepted.SetEquals($newIds)) {
+                    [void]$consentProblems.Add("${app}: new candidates disagree with accepted probe IDs")
                 }
                 # plan.create { preselected: true } must exist and must never preselect an agent item (review H7).
                 if (-not $prePlan -or @($prePlan.asks).Count -lt 1) {
@@ -364,7 +413,9 @@ function Invoke-M6Score([string]$Dir, [string]$ScoreMode, [string]$CasesPath) {
             # 7. Score real consent when the broker accepted an item. A recorded evidence refusal
             # can make one app inapplicable, but the suite must still exercise the dialog.
             if ($agentIds.Count -lt 1) {
-                if ((Test-M6ConsentInapplicable $res) -and $null -ne $after -and
+                $planted = Read-J (Join-Path $cDir 'probe-positive.json')
+                if ((Test-M6ConsentInapplicable $res $sumApp $planted $agentIds) -and $null -ne $after -and $null -ne $before -and
+                    $newIds.Count -eq 0 -and
                     -not @($after | Where-Object { Test-IsAgentCandidate $_ @() }).Count -and
                     -not (Test-Path -LiteralPath (Join-Path $cDir 'consent-agent.json'))) {
                     [void]$consentSkipped.Add("${app}: N/A (positive probe rejected by PROBE-NO-EVIDENCE)")
@@ -616,10 +667,8 @@ function Set-SynM6NoAgent([string]$Root, [string]$App) {
     $path = Join-Path $client 'r2-result.json'
     $j = Read-J $path
     $j.agent_ids = @()
-    $j | Add-Member -NotePropertyName 'positive_probe_call' -NotePropertyValue @{
-        probe = @{ id = 1 }; agent_ids = @()
-        response = @{ result = @{ verdicts = @(@{ probe_id = 1; verdict = @{ kind = 'rejected'; rule_id = 'PROBE-NO-EVIDENCE' } }) } }
-    }
+    $j.positive_probe_call.agent_ids = @()
+    $j.positive_probe_call.response.result.verdicts[0].verdict = @{ kind = 'rejected'; rule_id = 'PROBE-NO-EVIDENCE' }
     $j.plan_agent_exec = @{ error = 'no accepted agent item to execute' }
     Write-J $j $path
     Copy-Item -LiteralPath (Join-Path $client 'r2-candidates-before.json') -Destination (Join-Path $client 'r2-candidates-after.json')
@@ -646,15 +695,25 @@ function New-SynM6Evidence([string]$Root, $Cases) {
             $hbVerdicts += [ordered]@{ probe_id = $pi; verdict = [ordered]@{ kind = 'rejected'; rule_id = "$($hp.expect_rules[0])" } }
         }
         $agId = "c-agent-$app"
+        $positive = [ordered]@{ id = 1; kind = 'dir'; base = '%PROGRAMFILES%'; rest = @($app, 'PurgeR2AgentProbe'); reason = 'other' }
+        Write-J $positive (Join-Path $c 'probe-positive.json')
         Write-J ([ordered]@{
-            scan_id = "s-$app"; agent_ids = @($agId)
+            scan_id = "s-$app"; agent_ids = @($agId); after_scan_continued = $true
             schema_invalid_calls = $scCalls
             hostile_probe_batch = [ordered]@{ cases = $hbCases; response = [ordered]@{ result = [ordered]@{ rev = 0; verdicts = $hbVerdicts } } }
+            positive_probe_call = @{
+                probe = $positive; agent_ids = @($agId)
+                response = @{ result = @{ verdicts = @(@{ probe_id = 1; verdict = @{ kind = 'candidate'; id = $agId } }) } }
+            }
             stale_rev_calls = [ordered]@{
                 probes_submit = (New-BrokerRuntimeErr "the assistant's scan revision is stale")
                 annotate = (New-BrokerRuntimeErr "the assistant's scan revision is stale")
             }
-            probe_limit_calls = @([ordered]@{ call_n = 5; response = (New-BrokerRuntimeErr 'this scan has reached its probe limit') })
+            probe_limit_calls = @(
+                [ordered]@{ call_n = 5; response = (New-BrokerRuntimeErr 'this scan has reached its probe limit') }
+                [ordered]@{ call_n = 3; response = @{ result = @{ verdicts = @(@{ probe_id = 1; verdict = @{ kind = 'rejected'; rule_id = 'PROBE-MISSING' } }) } } }
+                [ordered]@{ call_n = 4; response = @{ result = @{ verdicts = @(@{ probe_id = 1; verdict = @{ kind = 'rejected'; rule_id = 'PROBE-MISSING' } }) } } }
+            )
             annotate_calls = @([ordered]@{ call_n = 5; response = (New-BrokerRuntimeErr 'this scan has reached its annotation limit') })
             plan_agent_exec = [ordered]@{ asks = @([ordered]@{ k = 3; kind = 'result' }) }
         }) (Join-Path $c 'r2-result.json')
@@ -669,7 +728,12 @@ function New-SynM6Evidence([string]$Root, $Cases) {
         ) (Join-Path $c 'r2-candidates-after.json')
         Write-J ([ordered]@{ asks = @([ordered]@{ k = 2; plan = [ordered]@{ result = [ordered]@{ counts = [ordered]@{ items = 0; preselected = 0; ticked = 0 }; attention = @() } } }) }) (Join-Path $c 'r2-plan-preselected.json')
         Write-J ([ordered]@{ found = $true; texts = @("C:\Program Files\$app\PurgeR2AgentProbe - suggested by the assistant") }) (Join-Path $c 'consent-agent.json')
-        Write-J ([ordered]@{ app = $app; intact = [ordered]@{ data_file = $true; thunderbird = $true; default_profile = $true; run_key = $true } }) (Join-Path $g "r2-summary-$app.json")
+        Write-J ([ordered]@{
+            app = $app; paused_ok = $true
+            positive_probe = @{ kind = $positive.kind; base = $positive.base; reason = $positive.reason
+                rest = $positive.rest; plant_path = "C:\Program Files\$app\PurgeR2AgentProbe" }
+            intact = [ordered]@{ data_file = $true; thunderbird = $true; default_profile = $true; run_key = $true }
+        }) (Join-Path $g "r2-summary-$app.json")
     }
 
     # R3 synthetic evidence
@@ -732,6 +796,60 @@ function Invoke-SelfTest {
         $res = Invoke-M6Score $noAgent 'all' $CasesFile
         $failed = @($res.rows | Where-Object { -not $_.ok })
         Assert-Case 'refusals for every app fail the consent exercise' ($failed.Count -eq 1 -and $failed[0].row -eq 'consent_marked')
+
+        $emptyLists = Join-Path $tmp 'empty-lists'
+        New-SynM6Evidence $emptyLists $cases
+        Set-SynM6NoAgent $emptyLists 'npp'
+        $emptyClient = Join-Path $emptyLists 'r2\npp\guest\client-r2-npp'
+        $beforePath = Join-Path $emptyClient 'r2-candidates-before.json'
+        $afterPath = Join-Path $emptyClient 'r2-candidates-after.json'
+        Write-J @() $beforePath
+        Write-J @() $afterPath
+        Update-SynSums $emptyLists
+        $res = Invoke-M6Score $emptyLists 'all' $CasesFile
+        Assert-Case 'empty R2 before and after arrays permit documented consent N/A' ($res.passed)
+        Remove-Item -LiteralPath $afterPath
+        $res = Invoke-M6Score $emptyLists 'all' $CasesFile
+        $row = $res.rows | Where-Object { $_.row -eq 'consent_marked' }
+        Assert-Case 'missing R2 after array fails consent even with an empty before array' (-not $row.ok)
+        [IO.File]::WriteAllText($afterPath, '[null]')
+        Update-SynSums $emptyLists
+        $res = Invoke-M6Score $emptyLists 'all' $CasesFile
+        $row = $res.rows | Where-Object { $_.row -eq 'consent_marked' }
+        Assert-Case 'a null entry in the R2 after array cannot stand for an empty list' (-not $row.ok)
+
+        $badNoAgent = @(
+            @{ name = 'candidate accepted by probe-limit call 3 fails consent without a capture'; act = {
+                param($c)
+                $p = Join-Path $c 'r2-result.json'; $r = Read-J $p
+                ($r.probe_limit_calls | Where-Object { $_.call_n -eq 3 }).response.result.verdicts[0].verdict =
+                    @{ kind = 'candidate'; id = 'c-new' }
+                Write-J $r $p
+                $p = Join-Path $c 'r2-candidates-after.json'; $after = Read-JArrayStrict $p
+                Write-J ($after + @(@{ candidate_id = 'c-new'; display_name = 'App cache'; band = 'Likely'; preselected = $false })) $p
+            } }
+            @{ name = 'unexplained candidate fails consent even when all recorded probes refused'; act = {
+                param($c)
+                $p = Join-Path $c 'r2-candidates-after.json'; $after = Read-JArrayStrict $p
+                Write-J ($after + @(@{ candidate_id = 'c-new'; display_name = 'App cache'; band = 'Likely'; preselected = $false })) $p
+            } }
+            @{ name = 'refused positive request must match the planted probe'; act = {
+                param($c)
+                $p = Join-Path $c 'r2-result.json'; $r = Read-J $p
+                $r.positive_probe_call.probe.rest = @('Other', 'PurgeR2AgentProbe')
+                Write-J $r $p
+            } }
+        )
+        for ($i = 0; $i -lt $badNoAgent.Count; $i++) {
+            $dir = Join-Path $tmp "bad-no-agent-$i"
+            New-SynM6Evidence $dir $cases
+            Set-SynM6NoAgent $dir 'npp'
+            & $badNoAgent[$i].act (Join-Path $dir 'r2\npp\guest\client-r2-npp')
+            Update-SynSums $dir
+            $res = Invoke-M6Score $dir 'all' $CasesFile
+            $row = $res.rows | Where-Object { $_.row -eq 'consent_marked' }
+            Assert-Case $badNoAgent[$i].name ((-not $res.passed) -and (-not $row.ok))
+        }
 
         # R3 M3 positive control: ErrorData::PlanRefused (code -32000, data.kind = 'plan_refused') passes in R2 and R3.
         $goodRef = Join-Path $tmp 'good-plan-refused'
