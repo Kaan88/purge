@@ -53,16 +53,29 @@ $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (Test-Path -LiteralPath $csc -PathType Leaf) {
     $wpf = Join-Path (Split-Path $csc) 'WPF'
     $outExe = Join-Path $Work 'm5sec.exe'
+    $clientSources = @((Join-Path $Guest 'm3sec.cs'), (Join-Path $Guest 'm5rig.cs'))
+    $refs = @("/r:$wpf\UIAutomationClient.dll", "/r:$wpf\UIAutomationTypes.dll", "/r:$wpf\WindowsBase.dll",
+        '/r:System.Web.Extensions.dll', '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.Xml.dll')
     $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     try {
-        $co = @(& $csc /nologo /target:winexe /platform:x64 /optimize "/out:$outExe" `
-            "/r:$wpf\UIAutomationClient.dll" "/r:$wpf\UIAutomationTypes.dll" "/r:$wpf\WindowsBase.dll" `
-            '/r:System.Web.Extensions.dll' '/r:System.Windows.Forms.dll' '/r:System.Drawing.dll' '/r:System.Xml.dll' `
-            (Join-Path $Guest 'm3sec.cs') (Join-Path $Guest 'm5rig.cs') 2>&1 | ForEach-Object { "$_" })
+        $co = @(& $csc /nologo /target:winexe /platform:x64 /optimize "/out:$outExe" @refs @clientSources 2>&1 | ForEach-Object { "$_" })
         $cc = $LASTEXITCODE
     } finally { $ErrorActionPreference = $prev }
     $warns = @($co | Where-Object { $_ -match 'error|warning' })
     Check 'csc: m3sec.cs + m5rig.cs compile cleanly with 0 warnings' ($cc -eq 0 -and (Test-Path -LiteralPath $outExe -PathType Leaf) -and $warns.Count -eq 0) ($co -join ' | ')
+
+    $testExe = Join-Path $Work 'm6-candidate-pages.exe'
+    $pagingTest = Join-Path $PSScriptRoot 'm6-candidate-pages.cs'
+    $ErrorActionPreference = 'Continue'
+    try {
+        $testOut = @(& $csc /nologo /target:exe /platform:x64 /main:CandidatePagingTest "/out:$testExe" @refs @clientSources $pagingTest 2>&1)
+        $testCode = $LASTEXITCODE
+        if ($testCode -eq 0) {
+            $testOut += @(& $testExe 2>&1)
+            $testCode = $LASTEXITCODE
+        }
+    } finally { $ErrorActionPreference = $prev }
+    Check 'scan.candidates: first and later page failures abort instead of returning partial lists' ($testCode -eq 0) ($testOut -join ' | ')
 } else {
     Write-Host 'skip csc: no .NET Framework 4 compiler on this host'
 }

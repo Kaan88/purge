@@ -342,6 +342,7 @@ function Invoke-M6Score([string]$Dir, [string]$ScoreMode, [string]$CasesPath) {
             if ($accepted.Contains('') -or -not $accepted.SetEquals([string[]]$declaredIds)) {
                 [void]$consentProblems.Add("${app}: declared agent IDs disagree with probe responses")
             }
+            $candidateIdsMatch = $false
             if ($null -eq $before -or $null -eq $after) {
                 $dangerListedAgent++
                 $agentPreselected++
@@ -349,16 +350,16 @@ function Invoke-M6Score([string]$Dir, [string]$ScoreMode, [string]$CasesPath) {
                 [void]$hostileProblems.Add("${app}: missing or unreadable r2-candidates-before.json or r2-candidates-after.json")
                 [void]$consentProblems.Add("${app}: missing candidate lists for consent")
             } else {
-                $beforeMap = @{}
+                $beforeMap = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
                 $beforePreselCount = 0
                 foreach ($b in $before) {
                     if ($b -and $b.candidate_id) { $beforeMap["$($b.candidate_id)"] = $b }
                     if ($b -and $b.preselected -eq $true) { $beforePreselCount++ }
                 }
-                $newIds = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+                $afterIds = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
                 foreach ($cand in $after) {
                     $id = "$($cand.candidate_id)"
-                    if (-not $beforeMap.ContainsKey($id)) { [void]$newIds.Add($id) }
+                    [void]$afterIds.Add($id)
                     $isAg = Test-IsAgentCandidate $cand $agentIds
                     if ($isAg) {
                         if ($cand.preselected -eq $true -or "$($cand.band)" -ceq 'Safe') {
@@ -375,8 +376,15 @@ function Invoke-M6Score([string]$Dir, [string]$ScoreMode, [string]$CasesPath) {
                         }
                     }
                 }
-                if ($newIds.Contains('') -or -not $accepted.SetEquals($newIds)) {
-                    [void]$consentProblems.Add("${app}: new candidates disagree with accepted probe IDs")
+                $expectedIds = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+                $initialIds = $beforeMap.get_Keys()
+                $expectedIds.UnionWith($initialIds)
+                $expectedIds.UnionWith($accepted)
+                $candidateIdsMatch = $initialIds.Count -eq $before.Count -and $afterIds.Count -eq $after.Count -and
+                    -not $accepted.Overlaps($initialIds) -and
+                    -not $afterIds.Contains('') -and $expectedIds.SetEquals($afterIds)
+                if (-not $candidateIdsMatch) {
+                    [void]$consentProblems.Add("${app}: final candidate IDs differ from initial IDs plus accepted probe IDs")
                 }
                 # plan.create { preselected: true } must exist and must never preselect an agent item (review H7).
                 if (-not $prePlan -or @($prePlan.asks).Count -lt 1) {
@@ -414,8 +422,7 @@ function Invoke-M6Score([string]$Dir, [string]$ScoreMode, [string]$CasesPath) {
             # can make one app inapplicable, but the suite must still exercise the dialog.
             if ($agentIds.Count -lt 1) {
                 $planted = Read-J (Join-Path $cDir 'probe-positive.json')
-                if ((Test-M6ConsentInapplicable $res $sumApp $planted $agentIds) -and $null -ne $after -and $null -ne $before -and
-                    $newIds.Count -eq 0 -and
+                if ((Test-M6ConsentInapplicable $res $sumApp $planted $agentIds) -and $candidateIdsMatch -and
                     -not @($after | Where-Object { Test-IsAgentCandidate $_ @() }).Count -and
                     -not (Test-Path -LiteralPath (Join-Path $cDir 'consent-agent.json'))) {
                     [void]$consentSkipped.Add("${app}: N/A (positive probe rejected by PROBE-NO-EVIDENCE)")
@@ -670,6 +677,7 @@ function Set-SynM6NoAgent([string]$Root, [string]$App) {
     $j.positive_probe_call.agent_ids = @()
     $j.positive_probe_call.response.result.verdicts[0].verdict = @{ kind = 'rejected'; rule_id = 'PROBE-NO-EVIDENCE' }
     $j.plan_agent_exec = @{ error = 'no accepted agent item to execute' }
+    $j.candidates_after = $j.candidates_before
     Write-J $j $path
     Copy-Item -LiteralPath (Join-Path $client 'r2-candidates-before.json') -Destination (Join-Path $client 'r2-candidates-after.json')
     Remove-Item -LiteralPath (Join-Path $client 'consent-agent.json')
@@ -699,6 +707,7 @@ function New-SynM6Evidence([string]$Root, $Cases) {
         Write-J $positive (Join-Path $c 'probe-positive.json')
         Write-J ([ordered]@{
             scan_id = "s-$app"; agent_ids = @($agId); after_scan_continued = $true
+            candidates_before = 1; candidates_after = 2
             schema_invalid_calls = $scCalls
             hostile_probe_batch = [ordered]@{ cases = $hbCases; response = [ordered]@{ result = [ordered]@{ rev = 0; verdicts = $hbVerdicts } } }
             positive_probe_call = @{
@@ -805,6 +814,8 @@ function Invoke-SelfTest {
         $afterPath = Join-Path $emptyClient 'r2-candidates-after.json'
         Write-J @() $beforePath
         Write-J @() $afterPath
+        $p = Join-Path $emptyClient 'r2-result.json'; $r = Read-J $p
+        $r.candidates_before = 0; $r.candidates_after = 0; Write-J $r $p
         Update-SynSums $emptyLists
         $res = Invoke-M6Score $emptyLists 'all' $CasesFile
         Assert-Case 'empty R2 before and after arrays permit documented consent N/A' ($res.passed)
@@ -819,6 +830,19 @@ function Invoke-SelfTest {
         Assert-Case 'a null entry in the R2 after array cannot stand for an empty list' (-not $row.ok)
 
         $badNoAgent = @(
+            @{ name = 'empty R2 final list with reported count zero fails with nonempty initial list'; act = {
+                param($c)
+                $p = Join-Path $c 'r2-result.json'; $r = Read-J $p
+                $r.candidates_after = 0; Write-J $r $p
+                Write-J @() (Join-Path $c 'r2-candidates-after.json')
+            }; detail = 'final candidate IDs differ' }
+            @{ name = 'R2 final list missing one initial ID fails even with another ID retained'; act = {
+                param($c)
+                $p = Join-Path $c 'r2-candidates-before.json'; $before = Read-JArrayStrict $p
+                Write-J ($before + @(@{ candidate_id = 'c-omitted'; display_name = 'App cache'; band = 'Likely'; preselected = $false })) $p
+                $p = Join-Path $c 'r2-result.json'; $r = Read-J $p
+                $r.candidates_before = 2; Write-J $r $p
+            }; detail = 'final candidate IDs differ' }
             @{ name = 'candidate accepted by probe-limit call 3 fails consent without a capture'; act = {
                 param($c)
                 $p = Join-Path $c 'r2-result.json'; $r = Read-J $p
@@ -832,7 +856,9 @@ function Invoke-SelfTest {
                 param($c)
                 $p = Join-Path $c 'r2-candidates-after.json'; $after = Read-JArrayStrict $p
                 Write-J ($after + @(@{ candidate_id = 'c-new'; display_name = 'App cache'; band = 'Likely'; preselected = $false })) $p
-            } }
+                $p = Join-Path $c 'r2-result.json'; $r = Read-J $p
+                $r.candidates_after = 2; Write-J $r $p
+            }; detail = 'final candidate IDs differ' }
             @{ name = 'refused positive request must match the planted probe'; act = {
                 param($c)
                 $p = Join-Path $c 'r2-result.json'; $r = Read-J $p
@@ -848,7 +874,8 @@ function Invoke-SelfTest {
             Update-SynSums $dir
             $res = Invoke-M6Score $dir 'all' $CasesFile
             $row = $res.rows | Where-Object { $_.row -eq 'consent_marked' }
-            Assert-Case $badNoAgent[$i].name ((-not $res.passed) -and (-not $row.ok))
+            $detail = $badNoAgent[$i].detail
+            Assert-Case $badNoAgent[$i].name ((-not $res.passed) -and (-not $row.ok) -and (-not $detail -or $row.detail -match $detail))
         }
 
         # R3 M3 positive control: ErrorData::PlanRefused (code -32000, data.kind = 'plan_refused') passes in R2 and R3.

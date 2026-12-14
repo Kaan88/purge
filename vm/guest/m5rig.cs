@@ -94,16 +94,7 @@ static partial class M3Sec {
                 var resp = link.Call("leftovers.scan", new Dictionary<string, object> { { "session_id", session }, { "forced", B(st, "forced", false) } }, 900000);
                 r["response"] = resp;
                 string sid = S(D(resp, "result"), "scan_id", null);
-                var items = new ArrayList();
-                int offset = 0;
-                while (sid != null) {
-                    var page = link.Call("scan.candidates", new Dictionary<string, object> { { "scan_id", sid }, { "offset", offset }, { "limit", 500 } }, 60000);
-                    var its = L(D(page, "result"), "items");
-                    if (its == null || its.Count == 0) break;
-                    items.AddRange(its);
-                    offset += its.Count;
-                    if (offset >= I(D(page, "result"), "total", 0)) break;
-                }
+                var items = FetchAllCandidates(link, sid);
                 ClientNote("scan-items.json", items);
                 r["items"] = items.Count; r["ms"] = (DateTime.Now - t0).TotalMilliseconds;
                 handled = true;
@@ -142,19 +133,30 @@ static partial class M3Sec {
     // ------------------------------------------------------------------------------------------- M6 R2 / R3
 
     static ArrayList FetchAllCandidates(RpcLink link, string scanId) {
+        if (string.IsNullOrEmpty(scanId)) return new ArrayList();
+        return FetchAllCandidates(offset => link.Call("scan.candidates",
+            new Dictionary<string, object> { { "scan_id", scanId }, { "offset", offset }, { "limit", 500 } }, 60000));
+    }
+
+    static ArrayList FetchAllCandidates(Func<int, Dictionary<string, object>> fetchPage) {
         var items = new ArrayList();
-        if (string.IsNullOrEmpty(scanId)) return items;
-        int offset = 0;
+        int total = -1;
         while (true) {
-            var page = link.Call("scan.candidates", new Dictionary<string, object> { { "scan_id", scanId }, { "offset", offset }, { "limit", 500 } }, 60000);
+            int offset = items.Count;
+            var page = fetchPage(offset);
             var res = D(page, "result");
+            if (page.ContainsKey("error") || res == null)
+                throw new InvalidOperationException("scan.candidates failed at offset " + offset + ": " + Json.Serialize(page));
             var its = L(res, "items");
-            if (its == null || its.Count == 0) break;
+            int pageTotal = I(res, "total", -1);
+            if (I(res, "offset", -1) != offset || (total >= 0 && pageTotal != total) ||
+                pageTotal < offset || its == null || its.Count > pageTotal - offset ||
+                (its.Count == 0 && offset < pageTotal))
+                throw new InvalidOperationException("scan.candidates returned an invalid page at offset " + offset);
+            total = pageTotal;
             items.AddRange(its);
-            offset += its.Count;
-            if (offset >= I(res, "total", 0)) break;
+            if (items.Count == total) return items;
         }
-        return items;
     }
 
     static Dictionary<string, object> SubmitProbes(RpcLink link, string scanId, int rev, object probes) {
