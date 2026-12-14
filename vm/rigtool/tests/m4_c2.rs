@@ -270,6 +270,35 @@ fn dirty_reinstall_only_credits_skeletons_with_exclusively_app_owned_content() {
         "absence of a clean baseline is not proof"
     );
 
+    let overlapping_lists = dir.json(
+        "shared-root-lists.json",
+        &json!({"uninstall":[{"key":r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Other", "loc":root}]}),
+    );
+    let shared_truth = dir.path("shared-root-truth.json");
+    let (code, err) = rigtool(&[
+        &"truth",
+        &"--s0",
+        &s0,
+        &"--s1",
+        &s1,
+        &"--s2",
+        &s2,
+        &"--lists0",
+        &overlapping_lists,
+        &"--lists2",
+        &lists,
+        &"--run",
+        &run,
+        &"--reinstall-fp",
+        &fp,
+        &"--reinstall-baselines",
+        &dir.path("baselines"),
+        &"-o",
+        &shared_truth,
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(read(&shared_truth).get("reinstall_keys").is_none(), "another app registers the same install root");
+
     // A caller can reuse truth with different snapshots. Its proof cannot exempt a key from
     // a different snap0, even when the replacement capture has the same header.
     let v = before.iter_mut().find(|line| **line == key(&leaf, 1, 0)).unwrap();

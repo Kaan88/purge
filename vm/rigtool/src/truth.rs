@@ -951,6 +951,7 @@ fn owns_progid(snap: &Snap, name: &str, root: &str, alternate_views: &[&str]) ->
 fn reinstall_skeletons(
     fp: &Value,
     run: &Value,
+    lists0: &Value,
     baseline: &KeyFile,
     s0: &Snap,
     s1: &Snap,
@@ -979,6 +980,16 @@ fn reinstall_skeletons(
     else {
         return owned;
     };
+    // A path below InstallLocation does not establish exclusive ownership of a shared install root.
+    if uninstall_list(lists0).iter().any(|entry| {
+        !entry["key"].as_str().is_some_and(|k| canon::ci_eq(&canon::canon_reg(k, None), &arp))
+            && entry["loc"]
+                .as_str()
+                .and_then(reinstall_local_path)
+                .is_some_and(|other| canon::is_under_or_eq(&other, &root) || canon::is_under_or_eq(&root, &other))
+    }) {
+        return owned;
+    }
     let mut alternate_views = vec![WOW_CLASSES, r"hklm\software\wow6432node\classes"];
     alternate_views.extend(
         s0.keys
@@ -1158,7 +1169,7 @@ pub fn cmd_truth(a: &TruthArgs) -> Result<()> {
     let reinstall_keys = match (&a.reinstall_fp, &baseline) {
         (Some(path), Some(baseline)) => {
             let s1 = s1_for_label.as_ref().context("--reinstall-fp requires snap-1 and snap-2")?;
-            reinstall_skeletons(&jsonio::read(path)?, &run, baseline, &s0, s1, &after_snap)
+            reinstall_skeletons(&jsonio::read(path)?, &run, &lists0, baseline, &s0, s1, &after_snap)
         }
         _ => BTreeSet::new(),
     };

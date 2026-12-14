@@ -2423,7 +2423,11 @@ fn score_app(
 ) -> Result<AppScore> {
     let tf: TruthFile = jsonio::read(&a.truth)?;
     if !tf.reinstall_keys.is_empty() {
-        if tf.reinstall_baseline_sha256.is_none() {
+        if !tf
+            .reinstall_baseline_sha256
+            .as_ref()
+            .is_some_and(|sha| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
             bail!("{}: reinstall ownership proof lacks clean-baseline evidence; regenerate truth", a.truth.display());
         }
         if tf.reinstall_snap_sha256.as_ref() != Some(&crate::truth::reinstall_snapshot_hashes(&a.s0, &a.s2)?) {
