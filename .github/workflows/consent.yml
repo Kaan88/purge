@@ -9,7 +9,7 @@ jobs:
   consent:
     runs-on: >-
       ${{ fromJSON(
-        vars.KWEB_VM_ENABLED == 'true' && github.repository == 'Kaan88/purge' &&
+        vars.KWEB_VM_CONSENT_WINDOWS == 'true' && github.repository == 'Kaan88/purge' &&
         github.actor == 'Kaan88' && github.triggering_actor == 'Kaan88' &&
         (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
          github.event_name == 'schedule' ||
