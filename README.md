@@ -34,6 +34,9 @@ cargo run -p purge-engine -- --version
 cargo xtask ci          # fmt, clippy -D warnings, debug and release tests, repository checks
 ```
 
+The gate's release tests leave out the slow link-time settings of the shipped programs (`CI_RELEASE` in
+`tools/xtask/src/main.rs` says how to turn them on). Release builds are unaffected.
+
 `ui-strings` compares our string literals with a local copy of the reference product's English language
 file, given by the `PURGE_UT_STRINGS` environment variable. That file is never committed or copied into
 the repo. Without the variable the check is skipped.

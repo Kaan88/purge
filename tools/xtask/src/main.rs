@@ -31,7 +31,8 @@
 //!   tests of the rig-exec build (engine CLI), every purge-exec test target with its `fault-inject` and
 //!   `test-support` features (crash matrix, object ops), check-deps, notices --check, no-new-walks,
 //!   baseline-sites, ui-strings, scanner-coverage, kb-lint and gen-dto --check. The workspace tests run
-//!   in debug and release profiles. The feature-specific suites run in release profile.
+//!   in debug and release profiles. The feature-specific suites run in release profile. Release here
+//!   is optimised but without the link-time settings of the shipped programs (see `CI_RELEASE`).
 
 mod baseline_sites;
 mod bench_launch;
@@ -109,10 +110,28 @@ pub(crate) fn cargo() -> Command {
     Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
 }
 
+/// The release settings `ci` builds with, in place of `lto = "thin"` and `codegen-units = 1` in
+/// Cargo.toml. Those are for the shipped programs; for some ninety test programs they took most of the
+/// check's time. The tests still run optimised, without debug assertions. A variable that is already
+/// set wins, so `CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1` gives the shipped
+/// settings back. Nothing but `ci` uses these.
+const CI_RELEASE: [(&str, &str); 2] = [
+    ("CARGO_PROFILE_RELEASE_LTO", "off"),
+    ("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "16"),
+];
+
+/// The settings of [`CI_RELEASE`] the caller has not set (`is_set`).
+fn ci_release(is_set: impl Fn(&str) -> bool) -> impl Iterator<Item = (&'static str, &'static str)> {
+    CI_RELEASE
+        .into_iter()
+        .filter(move |(name, _)| !is_set(name))
+}
+
 fn cargo_step(root: &Path, args: &[&str]) -> Result<bool> {
     println!("xtask ci: cargo {}", args.join(" "));
     let status = cargo()
         .args(args)
+        .envs(ci_release(|name| std::env::var_os(name).is_some()))
         .current_dir(root)
         .status()
         .with_context(|| format!("running cargo {}", args.join(" ")))?;
@@ -259,4 +278,19 @@ fn ci(root: &Path, args: &[String]) -> Result<bool> {
     }
     println!("xtask ci: all steps passed");
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ci_relaxes_the_release_settings_unless_the_caller_set_them() {
+        assert_eq!(ci_release(|_| false).collect::<Vec<_>>(), CI_RELEASE);
+        assert_eq!(
+            ci_release(|name| name == "CARGO_PROFILE_RELEASE_LTO").collect::<Vec<_>>(),
+            [("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "16")]
+        );
+        assert_eq!(ci_release(|_| true).count(), 0);
+    }
 }
