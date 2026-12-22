@@ -49,7 +49,7 @@ Check 'main: refuses on tracked changes only' ($ciText.Contains('$wt0.tracked.Co
     $xs = Get-M3CiXtaskSteps $mainRs
     Check 'xtask: ten cargo steps read from main.rs' (@($xs.cargo).Count -eq 10) (@($xs.cargo) -join ' | ')
     Check 'xtask: the constants are substituted' (@($xs.cargo) -contains 'test --release -p purge-exec --features purge-exec/fault-inject,purge-exec/test-support')
-    Check 'xtask: the named steps' ((@($xs.named) -join ',') -eq 'check-deps,notices --check,no-new-walks,baseline-sites,ui-strings,scanner-coverage,gen-dto --check') (@($xs.named) -join ',')
+    Check 'xtask: the named steps' ((@($xs.named) -join ',') -eq 'check-deps,notices --check,no-new-walks,baseline-sites,ui-strings,scanner-coverage,kb-lint,gen-dto --check') (@($xs.named) -join ',')
     $miss = @(Get-M3CiUncovered $xs)
     Check 'xtask: every step of ci is run in the guest or listed host-only' ($miss.Count -eq 0) ($miss -join '; ')
     $added = $mainRs.Replace('&["test", "--release", "--workspace"],', '&["test", "--release", "--workspace"], &["test", "-p", "purge-new"],')

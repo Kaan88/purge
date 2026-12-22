@@ -273,7 +273,8 @@ The script builds what "Release build" above describes (`cargo` four times, `car
 `cargo xtask notices --check`),
 then compiles the setup into `target\installer\Purge-Setup-<version>.exe`, the
 version taken from `[workspace.package] version` in the root `Cargo.toml`. `-SkipBuild` packs the
-artifacts that already exist. Build-time only: no elevation and no change to the machine.
+artifacts that already exist, after the same engine and broker checks as `install.ps1` and a version check. That does not
+prove which commit or other features they were built from. Build-time only: no elevation and no change to the machine.
 
 **Install.** The setup is x64, `PrivilegesRequired=admin`, `DefaultDirName={autopf}\Purge` and
 `DisableDirPage=yes`: the broker refuses a directory a non-administrator can write, so the user cannot
