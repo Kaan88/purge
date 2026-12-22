@@ -114,7 +114,8 @@ pub(crate) fn cargo() -> Command {
 /// Cargo.toml. Those are for the shipped programs; for some ninety test programs they took most of the
 /// check's time. The tests still run optimised, without debug assertions. A variable that is already
 /// set wins, so `CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1` gives the shipped
-/// settings back. Nothing but `ci` uses these.
+/// settings back: worth one run before a release, for a fault that only those settings bring out.
+/// Nothing but `ci` uses these.
 const CI_RELEASE: [(&str, &str); 2] = [
     ("CARGO_PROFILE_RELEASE_LTO", "off"),
     ("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "16"),
@@ -127,12 +128,19 @@ fn ci_release(is_set: impl Fn(&str) -> bool) -> impl Iterator<Item = (&'static s
         .filter(move |(name, _)| !is_set(name))
 }
 
+/// The cargo command of one `ci` step; `is_set` as in [`ci_release`].
+fn step_command(root: &Path, args: &[&str], is_set: impl Fn(&str) -> bool) -> Command {
+    let mut command = cargo();
+    command
+        .args(args)
+        .envs(ci_release(is_set))
+        .current_dir(root);
+    command
+}
+
 fn cargo_step(root: &Path, args: &[&str]) -> Result<bool> {
     println!("xtask ci: cargo {}", args.join(" "));
-    let status = cargo()
-        .args(args)
-        .envs(ci_release(|name| std::env::var_os(name).is_some()))
-        .current_dir(root)
+    let status = step_command(root, args, |name| std::env::var_os(name).is_some())
         .status()
         .with_context(|| format!("running cargo {}", args.join(" ")))?;
     Ok(status.success())
@@ -292,5 +300,13 @@ mod tests {
             [("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "16")]
         );
         assert_eq!(ci_release(|_| true).count(), 0);
+        let step = step_command(Path::new("."), &["test"], |_| false);
+        for (name, value) in CI_RELEASE {
+            assert!(
+                step.get_envs()
+                    .any(|(n, v)| n == name && v == Some(value.as_ref())),
+                "{name}"
+            );
+        }
     }
 }
