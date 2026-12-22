@@ -111,9 +111,11 @@ foreach ($file in @($engineExe, $brokerExe, $uiExe, $mcpExe, $installPs1, $licen
 }
 if (-not (Test-Path -LiteralPath $kbDir -PathType Container)) { throw "the kb folder is missing: $kbDir" }
 
-# The staged broker needs toolkit-consent and no rig-panic even with -SkipBuild. Dot-source the
-# install.ps1 check in a child scope so its parameters do not replace this script's.
-& { param($Exe, $Script) . $Script; Assert-ReleaseBroker $Exe } $brokerExe $installPs1
+# Even with -SkipBuild the staged engine has no executor (cargo xtask ci leaves its rig-exec build in
+# target\release) and the broker needs toolkit-consent and no rig-panic. Dot-source the install.ps1
+# checks in a child scope so its parameters do not replace this script's; for the same reason the
+# names here are none of its parameters ($Engine, $Broker).
+& { param($PackedEngine, $PackedBroker, $Script) . $Script; Assert-EngineWithoutExecutor $PackedEngine; Assert-ReleaseBroker $PackedBroker } $engineExe $brokerExe $installPs1
 
 # Every shipped exe carries the version (its VERSIONINFO: bins\versioninfo.rs).
 & $checkVersion -Exe $engineExe, $brokerExe, $uiExe, $mcpExe | Out-Null

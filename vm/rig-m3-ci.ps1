@@ -69,6 +69,7 @@ function Get-M3CiHostOnly {
         [ordered]@{ step = 'baseline-sites'; why = 'reads source text' }
         [ordered]@{ step = 'ui-strings'; why = 'compares string literals of the sources with a reference file; reads text only' }
         [ordered]@{ step = 'scanner-coverage'; why = 'compares compiled-in tables; no system call' }
+        [ordered]@{ step = 'kb-lint'; why = 'checks the packs, baselines and footprints of the repository; reads files only' }
         [ordered]@{ step = 'gen-dto --check'; why = 'regenerates schemas from the Rust types and compares files' }
     )
 }

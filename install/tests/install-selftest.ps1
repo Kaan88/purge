@@ -419,6 +419,19 @@ Check 'install.ps1 compiles as a script block' ($null -ne $sb)
     $threw = $null
     try { Assert-ReleaseBroker $relBroker -Toolkit } catch { $threw = $_.Exception.Message }
     Check 'broker build: -Toolkit refuses the release build' ($threw -match 'ToolkitBroker')
+    # build-installer.ps1 packs what is in target\release with -SkipBuild: run its own check line here.
+    $builder = Join-Path $InstallDir 'inno\build-installer.ps1'
+    $builderAst = [Management.Automation.Language.Parser]::ParseFile($builder, [ref]$null, [ref]$null)
+    $guard = @($builderAst.EndBlock.Statements | Where-Object { $_.Extent.Text -match 'Assert-EngineWithoutExecutor' })
+    $iscc = @($builderAst.EndBlock.Statements | Where-Object { $_.Extent.Text.StartsWith('& $iscc') })
+    Check 'build-installer: the engine is checked once, before ISCC' ($guard.Count -eq 1 -and $iscc.Count -eq 1 -and $guard[0].Extent.StartOffset -lt $iscc[0].Extent.StartOffset)
+    $installPs1 = $InstallPs1
+    foreach ($case in @(@($good, $relBroker, ''), @($badEngine, $relBroker, 'rig-exec'), @($good, $rigBroker, "'rig-panic'"))) {
+        $engineExe = $case[0]; $brokerExe = $case[1]; $threw = ''
+        try { . ([scriptblock]::Create($guard[0].Extent.Text)) } catch { $threw = $_.Exception.Message }
+        $ok = if ($case[2]) { $threw -match $case[2] } else { $threw -eq '' }
+        Check "build-installer: $(Split-Path -Leaf $engineExe) with $(Split-Path -Leaf $brokerExe) is $(if ($case[2]) { 'refused' } else { 'packed' })" $ok $threw
+    }
     # The real binaries, when the caller names them (PURGE_TEST_BROKER_RELEASE / _TOOLKIT).
     foreach ($real in @(@($env:PURGE_TEST_BROKER_RELEASE, 'release'), @($env:PURGE_TEST_BROKER_TOOLKIT, 'rig-panic'))) {
         if ($real[0] -and (Test-Path -LiteralPath $real[0] -PathType Leaf)) {
