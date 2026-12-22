@@ -79,4 +79,8 @@ fn the_staging_checks_name_the_brokers_strings() {
         inno.contains("Assert-ReleaseBroker"),
         "build-installer.ps1 does not check the staged broker"
     );
+    assert!(
+        inno.contains("Assert-EngineWithoutExecutor $PackedEngine"),
+        "build-installer.ps1 does not check the staged engine"
+    );
 }

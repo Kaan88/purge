@@ -419,18 +419,20 @@ Check 'install.ps1 compiles as a script block' ($null -ne $sb)
     $threw = $null
     try { Assert-ReleaseBroker $relBroker -Toolkit } catch { $threw = $_.Exception.Message }
     Check 'broker build: -Toolkit refuses the release build' ($threw -match 'ToolkitBroker')
-    # build-installer.ps1 packs what is in target\release with -SkipBuild: run its own check line here.
+    # build-installer.ps1 packs what is in target\release with -SkipBuild: run its own check line, in a
+    # process of its own that knows nothing of install.ps1 yet, as the builder does.
     $builder = Join-Path $InstallDir 'inno\build-installer.ps1'
     $builderAst = [Management.Automation.Language.Parser]::ParseFile($builder, [ref]$null, [ref]$null)
     $guard = @($builderAst.EndBlock.Statements | Where-Object { $_.Extent.Text -match 'Assert-EngineWithoutExecutor' })
     $iscc = @($builderAst.EndBlock.Statements | Where-Object { $_.Extent.Text.StartsWith('& $iscc') })
-    Check 'build-installer: the engine is checked once, before ISCC' ($guard.Count -eq 1 -and $iscc.Count -eq 1 -and $guard[0].Extent.StartOffset -lt $iscc[0].Extent.StartOffset)
-    $installPs1 = $InstallPs1
+    Check 'build-installer: the engine is checked once, under no condition, before ISCC' ($guard.Count -eq 1 -and $guard[0] -is [Management.Automation.Language.PipelineAst] -and $iscc.Count -eq 1 -and $guard[0].Extent.StartOffset -lt $iscc[0].Extent.StartOffset)
+    $guardPs1 = Join-Path $Work 'builder-guard.ps1'
+    $guardText = @('param($engineExe, $brokerExe, $installPs1, [switch]$SkipBuild)', '$ErrorActionPreference = ''Stop''', 'Set-StrictMode -Version 2.0', "try { $(@($guard | ForEach-Object { $_.Extent.Text }) -join '; '); 'GUARD-PASSED' } catch { 'GUARD-REFUSED ' + `$_.Exception.Message }")
+    [IO.File]::WriteAllLines($guardPs1, $guardText)
     foreach ($case in @(@($good, $relBroker, ''), @($badEngine, $relBroker, 'rig-exec'), @($good, $rigBroker, "'rig-panic'"))) {
-        $engineExe = $case[0]; $brokerExe = $case[1]; $threw = ''
-        try { . ([scriptblock]::Create($guard[0].Extent.Text)) } catch { $threw = $_.Exception.Message }
-        $ok = if ($case[2]) { $threw -match $case[2] } else { $threw -eq '' }
-        Check "build-installer: $(Split-Path -Leaf $engineExe) with $(Split-Path -Leaf $brokerExe) is $(if ($case[2]) { 'refused' } else { 'packed' })" $ok $threw
+        $out = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $guardPs1 $case[0] $case[1] $InstallPs1 -SkipBuild) -join ' '
+        $ok = if ($case[2]) { $out -match "GUARD-REFUSED .*$($case[2])" } else { $out -match 'GUARD-PASSED' }
+        Check "build-installer -SkipBuild: $(Split-Path -Leaf $case[0]) with $(Split-Path -Leaf $case[1]) is $(if ($case[2]) { 'refused' } else { 'packed' })" $ok $out
     }
     # The real binaries, when the caller names them (PURGE_TEST_BROKER_RELEASE / _TOOLKIT).
     foreach ($real in @(@($env:PURGE_TEST_BROKER_RELEASE, 'release'), @($env:PURGE_TEST_BROKER_TOOLKIT, 'rig-panic'))) {
