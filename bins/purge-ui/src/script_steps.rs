@@ -5179,10 +5179,11 @@ fn list_not_saved_steps() -> Vec<Step> {
             nodes.iter().any(|(key, node)| {
                 *key == a11y::id("ListNotSavedDismiss")
                     && node.label() == Some("Close")
+                    && node.description() == Some(LIST_NOT_SAVED)
                     && node.supports_action(accesskit::Action::Click)
                     && !node.is_hidden()
             }),
-            "a screen reader cannot close the bar",
+            "a screen reader cannot close the bar, or not tell which it closes",
         )?;
         Ok("one bar, with its Close".into())
     }

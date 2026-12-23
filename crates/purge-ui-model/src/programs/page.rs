@@ -833,8 +833,8 @@ impl ProgramsModel {
         self.take()
     }
 
-    /// Whether the engine could store its program list. A stored list holds what is installed now, so
-    /// it also settles an earlier failed `inventory.forget`: nothing dismissed is in it.
+    /// Whether the engine could store its program list. A stored list also settles an earlier failed
+    /// `inventory.forget`: the engine writes it with the next save that works.
     pub fn on_list_saved(&mut self, saved: bool) {
         if saved {
             self.not_saved = NotSaved::default();

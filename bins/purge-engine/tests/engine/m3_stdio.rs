@@ -630,6 +630,60 @@ fn a_list_stored_again_after_a_failure_says_so_once_and_a_good_one_says_nothing(
 }
 
 #[test]
+fn a_forget_that_could_not_be_written_is_written_with_the_next_save_that_works() {
+    let fx = machine();
+    let store = scratch("late-forget-store");
+    let local = scratch("late-forget-local");
+    let [first, second, third] =
+        ["First", "Second", "Third"].map(|name| ProgramId::machine(View::K64, name).unwrap());
+    let file = local.join("inventory.json");
+    std::fs::write(
+        &file,
+        json!({
+            "schema": "purge.inventory-list/1",
+            "programs": [{"program_id": first.to_string(), "name": "First App"}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let read_only = |on: bool| {
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(on);
+        std::fs::set_permissions(&file, permissions).unwrap();
+    };
+    let handled = || {
+        let text = std::fs::read_to_string(&file).unwrap();
+        serde_json::from_str::<Value>(&text).unwrap()["handled"].clone()
+    };
+    let forget = |id: u64, program: &ProgramId| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "inventory.forget",
+             "params": {"program_ids": [program.to_string()]}})
+    };
+    let mut server = Server::new(Sources::of(&fx), settings(&store), Some(local.clone()));
+
+    // With the next list that is stored.
+    read_only(true);
+    let lines = serve_more(&mut server, &[forget(1, &first)]);
+    assert_eq!(response(&lines, 1)["error"]["data"]["kind"], "runtime");
+    read_only(false);
+    let lines = serve_more(&mut server, &[list_request(2)]);
+    assert_eq!(list_saved(&lines), [(2, true)]);
+    assert_eq!(handled(), json!([first.to_string()]));
+
+    // With the next forget that is stored.
+    read_only(true);
+    let lines = serve_more(&mut server, &[forget(3, &second)]);
+    assert_eq!(response(&lines, 3)["error"]["data"]["kind"], "runtime");
+    read_only(false);
+    let lines = serve_more(&mut server, &[forget(4, &third)]);
+    assert_eq!(response(&lines, 4)["result"]["count"], 1);
+    assert_eq!(
+        handled(),
+        json!([first.to_string(), second.to_string(), third.to_string()])
+    );
+}
+
+#[test]
 fn inventory_changes_pairs_an_msi_update_and_still_reports_a_real_removal() {
     let local = scratch("updates-local");
     let store = scratch("updates-store");
