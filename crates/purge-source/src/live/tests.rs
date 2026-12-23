@@ -771,7 +771,10 @@ fn processes_include_this_process_with_its_image_path() {
             .is_some_and(|n| n.eq_ignore_ascii_case(&me.name)),
         "{me:?}"
     );
-    assert_eq!(me.path.as_deref().map(Path::new), Some(exe.as_path()));
+    // Windows names the image with junctions resolved.
+    let resolved = std::fs::canonicalize(&exe).unwrap();
+    let resolved = resolved.to_str().unwrap().strip_prefix(r"\\?\");
+    assert_eq!(me.path.as_deref(), resolved);
     assert!(me.ppid.is_some_and(|pp| pp != me.pid));
     // The direct snapshot sees the same process ids (a few may start or exit in between).
     let direct: BTreeSet<u32> = purge_win::process::snapshot_processes()
