@@ -96,7 +96,7 @@ fn expected_self() -> ExpectedPeer {
     ExpectedPeer {
         pid: std::process::id(),
         creation_time: ProcessHandle::current().unwrap().creation_time().unwrap(),
-        image: std::env::current_exe().unwrap(),
+        image: ProcessHandle::current().unwrap().image_path().unwrap(),
         user_sid: me(),
     }
 }

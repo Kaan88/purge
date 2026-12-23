@@ -852,7 +852,7 @@ mod tests {
         ExpectedPeer {
             pid: std::process::id(),
             creation_time: me_h.creation_time().unwrap(),
-            image: std::env::current_exe().unwrap(),
+            image: me_h.image_path().unwrap(),
             user_sid: me(),
         }
     }

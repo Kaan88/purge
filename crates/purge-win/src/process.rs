@@ -684,11 +684,17 @@ mod tests {
         .unwrap();
     }
 
+    /// This program's path with junctions resolved, as Windows names a process's image.
+    fn resolved_exe() -> PathBuf {
+        let exe = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        PathBuf::from(exe.to_str().unwrap().strip_prefix(r"\\?\").unwrap())
+    }
+
     #[test]
     fn process_handle_facts() {
         let me = ProcessHandle::current().unwrap();
         assert_eq!(me.pid(), std::process::id());
-        assert_eq!(me.image_path().unwrap(), std::env::current_exe().unwrap());
+        assert_eq!(me.image_path().unwrap(), resolved_exe());
         assert!(!me.has_exited().unwrap());
         assert!(
             !me.wait_exit(Some(std::time::Duration::from_millis(20)))
@@ -727,7 +733,7 @@ mod tests {
     #[test]
     fn own_image_path() {
         let me = process_image_path(std::process::id()).unwrap().unwrap();
-        assert_eq!(me, std::env::current_exe().unwrap());
+        assert_eq!(me, resolved_exe());
         assert!(
             snapshot_processes()
                 .unwrap()

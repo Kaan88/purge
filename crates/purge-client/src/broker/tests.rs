@@ -367,7 +367,11 @@ fn a_server_that_ends_fails_the_open_request() {
 #[test]
 fn server_check_refuses_a_pipe_served_by_another_process_or_image() {
     let (_server, client) = connect();
-    let image = std::env::current_exe().unwrap();
+    // As Windows names it: `current_exe` keeps a junction in the build folder's path.
+    let image = purge_win::process::ProcessHandle::current()
+        .unwrap()
+        .image_path()
+        .unwrap();
     let me = std::process::id();
     let other_pid = check_server(&client, me + 1, &image, false);
     assert_eq!(other_pid.status, ServerCheckStatus::PidMismatch);
