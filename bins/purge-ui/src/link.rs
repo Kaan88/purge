@@ -518,7 +518,8 @@ impl Link {
         match event {
             ClientEvent::Sizes { .. }
             | ClientEvent::Icons { .. }
-            | ClientEvent::ProgramsPatched(_) => true,
+            | ClientEvent::ProgramsPatched(_)
+            | ClientEvent::ListSaved(_) => true,
             ClientEvent::Reply { call, .. } => matches!(
                 self.pending.get(call),
                 Some(Pending::Sizes(_) | Pending::Icons(_))
@@ -579,6 +580,10 @@ impl Link {
             ClientEvent::ProgramsPatched(patches) => {
                 let r = pr.page.on_late_patches(&patches);
                 pr.out.extend(r);
+                *sync_display = true;
+            }
+            ClientEvent::ListSaved(saved) => {
+                pr.page.on_list_saved(saved);
                 *sync_display = true;
             }
             ClientEvent::EngineClosed { reason } => {
@@ -737,8 +742,11 @@ impl Link {
                 }
                 vec![]
             }
-            // A failed forget is asked again by the next session's changes.
-            (Pending::Forget, _) => vec![],
+            // The row stays away for this session; the page says that a later one may list it.
+            (Pending::Forget, r) => {
+                pr.page.on_forget(r.is_ok());
+                vec![]
+            }
             (Pending::CheckStored, Ok(Answer::Stored(s))) => pr.page.on_check_stored(Ok(s.stored)),
             (Pending::CheckStored, r) => pr.page.on_check_stored(Err(failure(r))),
             (Pending::CheckScan, Ok(Answer::Scan(s))) => pr.page.on_check_scan(Ok(s)),
@@ -1331,6 +1339,34 @@ mod tests {
         assert!(link.pump(&mut model));
         assert!(!link.pump(&mut model));
         assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_list_or_a_dismissal_that_was_not_saved_reaches_the_programs_page() {
+        let mut link = Link::new(|| {});
+        let mut model = Model::new(Prefs::default(), sample_programs(), false);
+        let mut shown_after = |event: ClientEvent| {
+            link.sink.send(event);
+            assert!(link.pump(&mut model));
+            model.programs.view.list_not_saved.is_some()
+        };
+        assert!(shown_after(ClientEvent::ListSaved(false)));
+        assert!(!shown_after(ClientEvent::ListSaved(true)));
+
+        let mut forget = |call: CallId, result| {
+            link.pending.insert(call, Pending::Forget);
+            link.sink.send(ClientEvent::Reply { call, result });
+            assert!(link.pump(&mut model));
+            model.programs.view.list_not_saved.is_some()
+        };
+        let refused = ClientError::Rpc(purge_client::RpcError {
+            code: -32000,
+            kind: Some("runtime".into()),
+            message: "cannot write".into(),
+            data: None,
+        });
+        assert!(forget(CallId(1), Err(refused)));
+        assert!(!forget(CallId(2), Ok(Answer::Done)));
     }
 
     #[test]

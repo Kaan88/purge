@@ -197,6 +197,8 @@ pub const SELECT_TO_UNINSTALL_FIRST: &str = "Select a program to uninstall first
 pub fn list_failed(message: &str) -> String {
     format!("Couldn't read the program list: {message}")
 }
+/// The bar of a program list or a dismissal the engine could not save.
+pub const LIST_NOT_SAVED: &str = "Purge couldn't save its list of programs. It may miss programs removed outside Purge, and ones you dismissed may come back.";
 /// Notice: a check is asked while an uninstall runs.
 pub const UNINSTALL_RUNNING: &str =
     "An uninstall is running. Check for leftovers when it has finished.";

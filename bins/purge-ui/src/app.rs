@@ -1691,6 +1691,10 @@ impl PurgeApp {
                 self.model.programs.page.dismiss_notice();
                 self.model.programs.sync();
             }
+            "ListNotSavedDismiss" => {
+                self.model.programs.page.dismiss_list_not_saved();
+                self.model.programs.sync();
+            }
             // By the program the row showed (`Ctl::key`): Dismiss cannot be undone.
             "RemovedCheck" | "RemovedDismiss" => {
                 let shown = match self.key_of(id) {

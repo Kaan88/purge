@@ -509,6 +509,126 @@ fn inventory_forget_keeps_a_program_purge_dealt_with_out_of_the_changes() {
     assert_eq!(stored["handled"], json!([mine.to_string()]));
 }
 
+/// One more run of requests on a server that is already in use, as a session goes on.
+fn serve_more(server: &mut Server<'_>, requests: &[Value]) -> Vec<Value> {
+    let input: String = requests.iter().map(|r| format!("{r}\n")).collect();
+    let mut out = Vec::new();
+    serve(
+        std::io::Cursor::new(input.into_bytes()),
+        &mut out,
+        &mut *server,
+    )
+    .unwrap();
+    String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// What the lines say of the stored list, in order: the request, and whether it was saved.
+fn list_saved(lines: &[Value]) -> Vec<(u64, bool)> {
+    lines
+        .iter()
+        .filter(|line| line["method"] == "programs.patch")
+        .filter_map(|line| {
+            let saved = line["params"].get("list_saved")?.as_bool().unwrap();
+            Some((line["params"]["request"].as_u64().unwrap(), saved))
+        })
+        .collect()
+}
+
+/// `programs.list` number `id` answered with every program and its patches.
+fn listed_in_full(fx: &Fixture, lines: &[Value], id: u64) {
+    let ids = expected_ids(fx);
+    assert_eq!(response(lines, id)["result"]["count"], ids.len());
+    let patched: Vec<&str> = lines
+        .iter()
+        .filter(|l| l["method"] == "programs.patch" && l["params"]["request"] == id)
+        .flat_map(|l| l["params"]["patches"].as_array().unwrap())
+        .map(|p| p["program_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(patched, ids);
+}
+
+fn list_request(id: u64) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "programs.list"})
+}
+
+#[test]
+fn a_list_that_cannot_be_stored_behind_a_junction_is_still_listed_and_says_so() {
+    let fx = machine();
+    let store = scratch("junction-store");
+    let dir = scratch("junction-local");
+    let (real, link) = (dir.join("real"), dir.join("link"));
+    std::fs::create_dir_all(real.join("Purge")).unwrap();
+    let status = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(&link)
+        .arg(&real)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "mklink /J failed");
+    let gone = ProgramId::machine(View::K64, "Gone").unwrap();
+    let old = json!({
+        "schema": "purge.inventory-list/1",
+        "programs": [{"program_id": gone.to_string(), "name": "Gone App"}],
+    })
+    .to_string();
+    let file = real.join("Purge").join("inventory.json");
+    std::fs::write(&file, &old).unwrap();
+
+    let (lines, _) = run_requests(
+        &fx,
+        Some(&link.join("Purge")),
+        &store,
+        &[
+            list_request(1),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "inventory.forget",
+                 "params": {"program_ids": [gone.to_string()]}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "inventory.changes"}),
+        ],
+    );
+    listed_in_full(&fx, &lines, 1);
+    assert_eq!(list_saved(&lines), [(1, false)]);
+    let refused = response(&lines, 2);
+    assert_eq!(refused["error"]["data"]["kind"], "runtime", "{refused}");
+    // Nothing was written through the junction, so the dismissed program is listed again.
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
+    let disappeared = &response(&lines, 3)["result"]["disappeared"];
+    assert_eq!(disappeared[0]["program_id"], gone.to_string());
+}
+
+#[test]
+fn a_list_stored_again_after_a_failure_says_so_once_and_a_good_one_says_nothing() {
+    let fx = machine();
+    let store = scratch("resaved-store");
+    let local = scratch("resaved-local");
+    let mut server = Server::new(Sources::of(&fx), settings(&store), Some(local.clone()));
+
+    let lines = serve_more(&mut server, &[list_request(1), list_request(2)]);
+    listed_in_full(&fx, &lines, 1);
+    assert_eq!(list_saved(&lines), []);
+
+    // Access denied: Windows replaces no read-only file.
+    let file = local.join("inventory.json");
+    let read_only = |on: bool| {
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(on);
+        std::fs::set_permissions(&file, permissions).unwrap();
+    };
+    read_only(true);
+    let lines = serve_more(&mut server, &[list_request(3), list_request(4)]);
+    listed_in_full(&fx, &lines, 3);
+    assert_eq!(list_saved(&lines), [(3, false), (4, false)]);
+
+    read_only(false);
+    let lines = serve_more(&mut server, &[list_request(5), list_request(6)]);
+    listed_in_full(&fx, &lines, 5);
+    assert_eq!(list_saved(&lines), [(5, true)]);
+}
+
 #[test]
 fn inventory_changes_pairs_an_msi_update_and_still_reports_a_real_removal() {
     let local = scratch("updates-local");

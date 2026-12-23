@@ -1815,6 +1815,12 @@ pub struct ProgramsPatch {
     pub request: RequestId,
     /// The patches.
     pub patches: Vec<ProgramPatch>,
+    /// Whether the engine could store the list `inventory.changes` compares against. `false` when it
+    /// could not; `true` when it could again after a failed save or `inventory.forget`. Absent when
+    /// there is nothing to say, which is every other line. It speaks of the stored list, not of one
+    /// request, so a client takes it whichever list is its newest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_saved: Option<bool>,
 }
 
 /// Most icons in one `icon.batch` line.
@@ -2191,6 +2197,11 @@ pub fn dtos() -> Vec<Dto> {
         ));
     }
     out.extend(notification_dtos());
+    // The stored program list could not be saved.
+    out.push(Dto::of::<ProgramsPatch>(
+        "notification.programs.patch.list_not_saved".into(),
+        Direction::Notification,
+    ));
     for kind in ERROR_KINDS {
         out.push(Dto::of::<ErrorObject>(
             format!("error.{kind}"),

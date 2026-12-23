@@ -1027,6 +1027,70 @@ fn dismiss_takes_a_row_out_and_the_engine_forgets_it() {
     assert!(m.view().removed.is_none());
 }
 
+fn not_saved(m: &ProgramsModel) -> Option<String> {
+    m.view().list_not_saved.map(|n| n.message)
+}
+
+#[test]
+fn a_list_that_was_not_saved_shows_one_bar_until_a_list_is_saved() {
+    let (mut m, _) = page();
+    assert_eq!(not_saved(&m), None);
+    m.on_list_saved(false);
+    assert_eq!(
+        not_saved(&m).as_deref(),
+        Some(
+            "Purge couldn't save its list of programs. It may miss programs removed outside Purge, and ones you dismissed may come back."
+        )
+    );
+    // It leaves the page's other bar alone, and that one leaves it.
+    m.show_engine_notice("Purge's engine stopped.");
+    m.dismiss_notice();
+    assert!(not_saved(&m).is_some());
+
+    // Closed, it does not come back with every refresh.
+    m.dismiss_list_not_saved();
+    m.on_list(Ok(entries()));
+    m.on_list_saved(false);
+    assert_eq!(not_saved(&m), None);
+
+    // A failure after a save is a new one.
+    m.on_list_saved(true);
+    assert_eq!(not_saved(&m), None);
+    m.on_list_saved(false);
+    assert!(not_saved(&m).is_some());
+    m.on_list_saved(true);
+    assert_eq!(not_saved(&m), None);
+}
+
+#[test]
+fn a_dismissal_that_was_not_saved_shows_the_same_bar() {
+    let (mut m, _) = page();
+    m.on_changes(Some(changes()));
+    m.dismiss_removed(&git());
+    m.on_forget(false);
+    assert!(not_saved(&m).is_some());
+    m.on_forget(true);
+    assert_eq!(not_saved(&m), None);
+
+    // A saved dismissal does not save the list; a saved list settles both.
+    m.on_list_saved(false);
+    m.on_forget(false);
+    m.on_forget(true);
+    assert!(not_saved(&m).is_some());
+    m.on_forget(false);
+    m.on_list_saved(true);
+    assert_eq!(not_saved(&m), None);
+
+    // The user's own action failing opens a closed bar once, not each time.
+    m.on_list_saved(false);
+    m.dismiss_list_not_saved();
+    m.on_forget(false);
+    assert!(not_saved(&m).is_some());
+    m.dismiss_list_not_saved();
+    m.on_forget(false);
+    assert_eq!(not_saved(&m), None);
+}
+
 #[test]
 fn an_uninstall_by_purge_forgets_the_program_and_reads_the_list_again() {
     let (mut m, _) = page();

@@ -137,6 +137,38 @@ fn patches_go_to_the_list_while_it_is_open_and_to_the_page_after() {
 }
 
 #[test]
+fn a_list_that_was_not_saved_is_told_whichever_request_it_came_with() {
+    let saved = |id: u64, saved: bool| {
+        notify(
+            "programs.patch",
+            &format!(r#"{{"request":{id},"patches":[],"list_saved":{saved}}}"#),
+        )
+    };
+    let mut e = ScriptedEngine::new(move |line, peer| {
+        let id = id_of(line);
+        peer.send(&notify("programs.batch", &batch_params(id)));
+        peer.send(&result(id, r#"{"count":1}"#));
+        peer.send(&notify("programs.patch", &patch_params(id)));
+        peer.send(&saved(id, false));
+        // An older list's: a newer one would not repeat it.
+        peer.send(&saved(77, true));
+    });
+    let call = e.client.request(list());
+    assert!(e.events.reply(call).is_ok());
+    e.events.drain_for(Duration::from_millis(200));
+    let told: Vec<bool> = e
+        .events
+        .seen
+        .iter()
+        .filter_map(|ev| match ev {
+            ClientEvent::ListSaved(saved) => Some(*saved),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(told, [false, true]);
+}
+
+#[test]
 fn an_error_response_names_its_kind() {
     let mut e = ScriptedEngine::new(|line, peer| {
         peer.send(&format!(

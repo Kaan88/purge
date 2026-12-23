@@ -530,6 +530,9 @@ pub struct Server<'a> {
     /// Whether a `programs.list` ran: a later one reads the registry again (after an uninstall, or
     /// Refresh list), so the list and the stored file follow the machine.
     listed: bool,
+    /// The stored list, or an `inventory.forget`, could not be written, and no list was stored since:
+    /// the next one that is says so (`programs.patch` `list_saved`).
+    save_failed: bool,
     /// The Job-object host of `uninstall.run_user` (M3-RUNNER).
     host: Box<dyn ProcessHost + Send>,
     /// How long `uninstall.run_user` waits for its command.
@@ -554,6 +557,7 @@ impl<'a> Server<'a> {
             warming: None,
             pending_list: None,
             listed: false,
+            save_failed: false,
             host: Box::new(LiveHost::new()),
             run_options: RunOptions::default(),
             #[cfg(test)]
@@ -660,7 +664,8 @@ impl<'a> Server<'a> {
     ///
     /// The request stays active until here, so a `$/cancel` that arrives after the reply still stops
     /// the patches. Patches need the AppX package list, a WinRT enumeration of its own; the store runs
-    /// after them, as it did when the reply came last.
+    /// after them, as it did when the reply came last. One more `programs.patch`, without patches, says
+    /// when the store failed, or worked again after a failure.
     fn after_reply(&mut self, notify: &mut dyn Notify) -> Result<(), FrameError> {
         let Some(pending) = self.pending_list.take() else {
             return Ok(());
@@ -680,16 +685,26 @@ impl<'a> Server<'a> {
             if let Err(error) = notify.notify(&ServerNotification::ProgramsPatch(ProgramsPatch {
                 request: pending.id,
                 patches: batch.to_vec(),
+                list_saved: None,
             })) {
                 self.cancellation.end(pending.id);
                 return Err(error);
             }
         }
+        let mut told = Ok(());
         if !self.cancellation.cancelled() {
-            self.store_list(&pending.programs);
+            let saved = self.store_list(&pending.programs).is_ok();
+            if !saved || self.save_failed {
+                told = notify.notify(&ServerNotification::ProgramsPatch(ProgramsPatch {
+                    request: pending.id,
+                    patches: Vec::new(),
+                    list_saved: Some(saved),
+                }));
+            }
+            self.save_failed = !saved;
         }
         self.cancellation.end(pending.id);
-        Ok(())
+        told
     }
 
     fn get(&mut self, params: ProgramParams) -> Result<Value, ErrorObject> {
@@ -775,7 +790,10 @@ impl<'a> Server<'a> {
                 list.handled.push(id.clone());
             }
         }
-        self.write_stored(&list)?;
+        if let Err(error) = self.write_stored(&list) {
+            self.save_failed = true;
+            return Err(error);
+        }
         serde_json::to_value(Started {
             count: u32::try_from(params.program_ids.as_slice().len()).unwrap_or(u32::MAX),
         })
@@ -966,8 +984,8 @@ impl<'a> Server<'a> {
     }
 
     /// Writes the list for the next `inventory.changes`, keeping the handled set. A failure is not a
-    /// list failure: the file is display-only state.
-    fn store_list(&self, programs: &[StoredProgram]) {
+    /// list failure: the file is display-only state, and [`Server::after_reply`] tells the client.
+    fn store_list(&self, programs: &[StoredProgram]) -> Result<(), ErrorObject> {
         let handled = self
             .read_stored()
             .ok()
@@ -979,7 +997,7 @@ impl<'a> Server<'a> {
             programs: programs.to_vec(),
             handled,
         };
-        let _ = self.write_stored(&list);
+        self.write_stored(&list)
     }
 
     /// Writes `list` to the stored-list file; without a local data directory there is nothing to do.
