@@ -353,7 +353,7 @@ mod tests {
         let expected = crate::pipe::ExpectedPeer {
             pid: std::process::id(),
             creation_time: me.creation_time().unwrap(),
-            image: std::env::current_exe().unwrap(),
+            image: me.image_path().unwrap(),
             user_sid: crate::sid::current_user_sid().unwrap(),
         };
         assert_eq!(peer.check(&expected), Ok(()));
