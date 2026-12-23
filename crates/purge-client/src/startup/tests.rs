@@ -96,6 +96,26 @@ fn the_patches_after_the_list_reply_come_with_the_list() {
 }
 
 #[test]
+fn a_first_list_that_was_not_saved_is_told_after_the_startup() {
+    let (_result, mut events) = run_startup(scripted(|line, peer| {
+        patched_later(Duration::ZERO)(line, peer);
+        if method_of(line) == "programs.list" {
+            peer.send(&format!(
+                r#"{{"jsonrpc":"2.0","method":"programs.patch","params":{{"request":{},"patches":[],"list_saved":false}}}}"#,
+                id_of(line)
+            ));
+        }
+    }));
+    events.drain_for(Duration::from_millis(200));
+    assert!(
+        events
+            .seen
+            .iter()
+            .any(|e| matches!(e, ClientEvent::ListSaved(false)))
+    );
+}
+
+#[test]
 fn a_list_whose_patches_are_late_is_handed_over_and_they_follow() {
     let started = Instant::now();
     let (result, mut events) = run_startup(scripted(patched_later(

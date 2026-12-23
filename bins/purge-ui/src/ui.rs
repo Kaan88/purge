@@ -977,6 +977,8 @@ impl Ui<'_, '_, '_> {
         }
         if let (Some(cid), Some(cr)) = (close, parts.close) {
             self.reg(cid, cr, Role::Button, "Close", true);
+            // Which bar it closes, when a page shows more than one.
+            self.describe(label.trim());
             if self.hot(cid) {
                 look.hover = Some(Hit::Close);
             }

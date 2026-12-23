@@ -569,11 +569,17 @@ fn search_box(ui: &mut Ui, v: &mut View, r: Rect) {
     ui.ring(SEARCH, r, 4.0);
 }
 
-/// The page's bars (why the engine could not be used, the one-time records bar, Purge's level)
-/// over the list and the pane; returns the y under them.
+/// The page's bars (why the engine could not be used, a program list that could not be saved, the
+/// one-time records bar, Purge's level) over the list and the pane; returns the y under them.
 fn bars(ui: &mut Ui, m: &Model, left: f32, right: f32, mut top: f32) -> f32 {
     let pr = &m.programs;
-    if let Some(notice) = &pr.view.notice {
+    let notices = [
+        (&pr.view.notice, "NoticeDismiss"),
+        (&pr.view.list_not_saved, "ListNotSavedDismiss"),
+    ];
+    let mut shown = 0;
+    for (notice, close) in notices {
+        let Some(notice) = notice else { continue };
         let severity = match notice.kind {
             NoticeKind::Info => Severity::Info,
             NoticeKind::Warning => Severity::Warning,
@@ -581,13 +587,14 @@ fn bars(ui: &mut Ui, m: &Model, left: f32, right: f32, mut top: f32) -> f32 {
         };
         let bar = InfoBar::new(severity, "", &notice.message).info_fill(InfoFill::Fixed);
         top = ui.infobar(
-            id("InfoBarHost"),
+            Id("InfoBarHost", shown),
             left,
             top,
             right - left,
             &bar,
-            Some(id("NoticeDismiss")),
+            Some(id(close)),
         ) + 8.0;
+        shown += 1;
     }
     // M4-EXT-UI (F3): the one-time bar about recording, until "Record now" or its close.
     let live = matches!(
@@ -595,11 +602,10 @@ fn bars(ui: &mut Ui, m: &Model, left: f32, right: f32, mut top: f32) -> f32 {
         crate::model::Mode::Sample | crate::model::Mode::Live
     );
     if live && let Some(bar) = m.records.page.programs_bar() {
-        let k = u32::from(pr.view.notice.is_some());
         let record = purge_ui_model::records::text::RECORD_NOW;
         top = super::model_bars::bar(
             ui,
-            Id("InfoBarHost", k),
+            Id("InfoBarHost", shown),
             left,
             top,
             right - left,
@@ -607,11 +613,10 @@ fn bars(ui: &mut Ui, m: &Model, left: f32, right: f32, mut top: f32) -> f32 {
             Some(Id("BarClose", 1)),
             &[(Id("BarButton", 1), record, None)],
         ) + 8.0;
+        shown += 1;
     }
     // UI-LEVEL: Purge's level against the desktop's.
     if let Some(level) = m.level {
-        let k = u32::from(pr.view.notice.is_some())
-            + u32::from(live && m.records.page.programs_bar().is_some());
         let actions: Vec<_> = level
             .actions()
             .into_iter()
@@ -625,7 +630,7 @@ fn bars(ui: &mut Ui, m: &Model, left: f32, right: f32, mut top: f32) -> f32 {
             .collect();
         top = super::model_bars::bar(
             ui,
-            Id("InfoBarHost", k),
+            Id("InfoBarHost", shown),
             left,
             top,
             right - left,

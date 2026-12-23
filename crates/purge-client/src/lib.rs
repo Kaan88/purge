@@ -275,6 +275,9 @@ pub enum ClientEvent {
     /// them before it). Patches that came while the list call was still open are also in its
     /// [`ProgramList`]; applying a patch twice changes nothing.
     ProgramsPatched(Vec<ProgramPatch>),
+    /// Whether the engine could store its program list, when it said so (`programs.patch`
+    /// `list_saved`): `false` after a failed save, `true` once a list was stored after a failure.
+    ListSaved(bool),
     /// The broker's consent dialog is up; the code is the one in its footer.
     ConsentShown {
         /// The request that opened it, when it is one of this client's.

@@ -5150,7 +5150,89 @@ pub fn steps() -> Vec<Step> {
     scroll_review::add_steps(&mut s);
     s.extend(removed_review_idle_steps());
     s.extend(arp_wait_steps());
+    s.extend(list_not_saved_steps());
     s
+}
+
+/// The Programs page's bar when the engine could not save its list: one bar, in both themes, read
+/// by a screen reader and closed from the keyboard.
+fn list_not_saved_steps() -> Vec<Step> {
+    use purge_ui_model::programs::strings::LIST_NOT_SAVED;
+
+    fn fail(app: &mut PurgeApp) {
+        let pr = &mut app.model.programs;
+        pr.page.on_list_saved(false);
+        pr.page.on_forget(false);
+        pr.sync();
+    }
+    fn one_bar(app: &PurgeApp) -> Result<String, String> {
+        let bars = bar_texts(app);
+        want(
+            bars.iter().filter(|b| *b == LIST_NOT_SAVED).count() == 1,
+            format!("not one bar: {bars:?}"),
+        )?;
+        let mut tree = a11y::Tree::new(a11y::id("PurgeWindow"));
+        tree.begin();
+        let focus = app.build_tree(&mut tree, "Purge", 1.0);
+        let nodes = tree.end(focus).nodes;
+        want(
+            nodes.iter().any(|(key, node)| {
+                *key == a11y::id("ListNotSavedDismiss")
+                    && node.label() == Some("Close")
+                    && node.description() == Some(LIST_NOT_SAVED)
+                    && node.supports_action(accesskit::Action::Click)
+                    && !node.is_hidden()
+            }),
+            "a screen reader cannot close the bar, or not tell which it closes",
+        )?;
+        Ok("one bar, with its Close".into())
+    }
+    vec![
+        Step {
+            name: "list-not-saved-light",
+            act: |app, cx| {
+                app.go(Page::Programs);
+                app.set_theme(cx, ThemeChoice::Light);
+                fail(app);
+                fail(app);
+            },
+            check: one_bar,
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "list-not-saved-dark",
+            act: |app, cx| app.set_theme(cx, ThemeChoice::Dark),
+            check: one_bar,
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "list-not-saved-closed-by-keyboard",
+            act: |app, cx| {
+                app.focus
+                    .focus(crate::screens::nav_id(app.model.page.dest()));
+                for _ in 0..app.ctls.len() {
+                    app.press_key(cx, KeyName::Tab, NONE);
+                    if app.focus.is_focused(id("ListNotSavedDismiss")) {
+                        break;
+                    }
+                }
+                app.press_key(cx, KeyName::Enter, NONE);
+                fail(app);
+            },
+            check: |app| {
+                let bars = bar_texts(app);
+                want(
+                    !bars.iter().any(|b| b == LIST_NOT_SAVED),
+                    format!("the closed bar came back: {bars:?}"),
+                )?;
+                Ok("Tab reached Close, Enter closed the bar, and it stayed closed".into())
+            },
+            settle: 350,
+            early: false,
+        },
+    ]
 }
 
 // ---- M4-LEFTOVERS-UI: the rows of the Leftovers page (docs/M4_PLAN.md F4-F6) --------------------

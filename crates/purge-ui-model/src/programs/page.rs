@@ -174,7 +174,7 @@ pub enum ProgramsRequest {
         /// The programs, at most [`FORECAST_BATCH`].
         program_ids: Vec<ProgramId>,
     },
-    /// `inventory.forget {program_ids}`; a failure is ignored.
+    /// `inventory.forget {program_ids}`; answer with [`ProgramsModel::on_forget`].
     Forget {
         /// The programs.
         program_ids: Vec<ProgramId>,
@@ -514,6 +514,8 @@ pub struct ProgramsPageView {
     pub removed: Option<RemovedGroupView>,
     /// The bar.
     pub notice: Option<ProgramsNotice>,
+    /// The bar of a list or a dismissal that could not be saved ([`strings::LIST_NOT_SAVED`]).
+    pub list_not_saved: Option<ProgramsNotice>,
 }
 
 /// The page's layout at a width (`OnPageSizeChanged`).
@@ -569,6 +571,17 @@ impl PendingRebootStamp {
     }
 }
 
+/// What the engine could not save, and whether the user closed the bar that says so.
+#[derive(Debug, Clone, Copy, Default)]
+struct NotSaved {
+    /// The program list.
+    list: bool,
+    /// An `inventory.forget`.
+    forget: bool,
+    /// The bar was closed: it stays closed until something else fails, or fails after a save.
+    closed: bool,
+}
+
 /// The Programs page's model.
 pub struct ProgramsModel {
     clock: Clock,
@@ -619,6 +632,7 @@ pub struct ProgramsModel {
     // Selected rows in the "removed outside Purge" group (multi-select toggle for bulk dismiss).
     removed_selected: HashSet<ProgramId>,
     notice: Option<ProgramsNotice>,
+    not_saved: NotSaved,
     out: Vec<ProgramsRequest>,
 }
 
@@ -681,6 +695,7 @@ impl ProgramsModel {
             removed_all: false,
             removed_selected: HashSet::new(),
             notice: None,
+            not_saved: NotSaved::default(),
             out: vec![],
         }
     }
@@ -816,6 +831,32 @@ impl ProgramsModel {
             self.refresh();
         }
         self.take()
+    }
+
+    /// Whether the engine could store its program list. A stored list also settles an earlier failed
+    /// `inventory.forget`: the engine writes it with the next save that works.
+    pub fn on_list_saved(&mut self, saved: bool) {
+        if saved {
+            self.not_saved = NotSaved::default();
+        } else if !self.not_saved.list {
+            self.not_saved.list = true;
+            self.not_saved.closed = false;
+        }
+    }
+
+    /// The answer of `inventory.forget`: whether the engine stored it.
+    pub fn on_forget(&mut self, stored: bool) {
+        if stored {
+            self.not_saved.forget = false;
+        } else if !self.not_saved.forget {
+            self.not_saved.forget = true;
+            self.not_saved.closed = false;
+        }
+    }
+
+    /// The bar of [`ProgramsPageView::list_not_saved`] was closed.
+    pub fn dismiss_list_not_saved(&mut self) {
+        self.not_saved.closed = true;
     }
 
     /// The answer of `inventory.changes` (`None` when the engine could not answer): the "removed outside
@@ -1684,6 +1725,12 @@ impl ProgramsModel {
             details: self.details_view(),
             removed: self.removed_view(),
             notice: self.notice.clone(),
+            list_not_saved: ((self.not_saved.list || self.not_saved.forget)
+                && !self.not_saved.closed)
+                .then(|| ProgramsNotice {
+                    kind: NoticeKind::Warning,
+                    message: strings::LIST_NOT_SAVED.into(),
+                }),
         }
     }
 

@@ -204,8 +204,12 @@ fn late_patch(sink: &Sink, last_list: &AtomicU64, method: &str, params: Value) {
     let Ok(patch) = serde_json::from_value::<ProgramsPatch>(params) else {
         return;
     };
+    // Of the stored list, not of one request: a later list says it again only when it changes.
+    if let Some(saved) = patch.list_saved {
+        sink.send(ClientEvent::ListSaved(saved));
+    }
     let last = last_list.load(Ordering::SeqCst);
-    if last != 0 && patch.request.0 == last {
+    if last != 0 && patch.request.0 == last && !patch.patches.is_empty() {
         sink.send(ClientEvent::ProgramsPatched(patch.patches));
     }
 }
@@ -409,7 +413,14 @@ impl Call for ListCall {
                 self.count.received += rows.len() as u64;
                 self.list.rows.extend(rows);
             }
-            Ok(ServerNotification::ProgramsPatch(ProgramsPatch { patches, .. })) => {
+            Ok(ServerNotification::ProgramsPatch(ProgramsPatch {
+                patches,
+                list_saved,
+                ..
+            })) => {
+                if let Some(saved) = list_saved {
+                    self.sink.send(ClientEvent::ListSaved(saved));
+                }
                 // After the reply, a patch also goes to the page, as one of a list that ended.
                 if self.count.expected.is_some() {
                     self.sink

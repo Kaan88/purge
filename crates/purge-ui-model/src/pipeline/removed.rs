@@ -99,7 +99,7 @@ impl RemovedGroup {
     }
 
     /// Takes `program_id` out of the group; false when it is not in it. On true the caller sends
-    /// `inventory.forget` for it (a failure of that is ignored: display-only state).
+    /// `inventory.forget` for it (a failure of that is shown on the Programs page).
     pub fn acknowledge(&mut self, program_id: &ProgramId) -> bool {
         match self
             .programs

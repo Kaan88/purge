@@ -4,6 +4,13 @@
   "description": "`programs.patch`.",
   "type": "object",
   "properties": {
+    "list_saved": {
+      "description": "Whether the engine could store the list `inventory.changes` compares against. `false` when it\ncould not; `true` when it could again after a failed save or `inventory.forget`. Absent when\nthere is nothing to say, which is every other line. It speaks of the stored list, not of one\nrequest, so a client takes it whichever list is its newest.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "patches": {
       "description": "The patches.",
       "type": "array",

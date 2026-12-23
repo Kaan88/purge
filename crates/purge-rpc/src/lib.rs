@@ -1112,6 +1112,15 @@ mod api_tests {
                         unnamed: None,
                         parent_key: None,
                     }],
+                    list_saved: None,
+                }),
+            );
+            put(
+                "notification.programs.patch.list_not_saved",
+                v(ProgramsPatch {
+                    request: RequestId(2),
+                    patches: vec![],
+                    list_saved: Some(false),
                 }),
             );
             put(
