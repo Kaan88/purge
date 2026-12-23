@@ -407,7 +407,9 @@ pub fn cli_in(
 
 /// A fresh, empty scratch directory for one test.
 pub fn scratch(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("engine-{name}"));
+    // The real folder: the engine writes nothing through a junction, and the build folder may be one.
+    let tmp = std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = tmp.join(format!("engine-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir

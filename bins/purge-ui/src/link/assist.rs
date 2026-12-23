@@ -523,7 +523,11 @@ pub fn credential(endpoint: &Endpoint) -> String {
         return purge_assist::key_name(id);
     }
     let address = format!("{:?}:{}", endpoint.kind, endpoint.consent_key());
-    purge_assist::key_name(&format!("{}-{:x}", endpoint.id.0, Sha256::digest(address)))
+    purge_assist::key_name(&format!(
+        "{}-{}",
+        endpoint.id.0,
+        purge_model::exec::op::Sha256Hex::from(<[u8; 32]>::from(Sha256::digest(address)))
+    ))
 }
 
 enum KeySource {
@@ -2295,6 +2299,23 @@ mod tests {
                 .unwrap()
                 .text()
                 .contains("from .")
+        );
+    }
+
+    /// The name finds a key saved earlier: another spelling of the same hash would lose the key.
+    #[test]
+    fn a_credential_without_a_slot_is_named_as_it_always_was() {
+        let mut settings = AssistSettings::new();
+        let id = settings.add_cli(ProviderKind::ClaudeCli).unwrap();
+        settings.set_address(id, r"C:\Tools\My Claude\claude.exe");
+        let mut endpoint = settings.endpoint(id).unwrap().clone();
+        endpoint.credential_id = None;
+        assert_eq!(
+            credential(&endpoint),
+            purge_assist::key_name(&format!(
+                "{}-9ac83123f5e8a1bb3e50c59771c9f27d9d62cfd89d48ff2bc9ee7ce6af7cf126",
+                id.0
+            ))
         );
     }
 

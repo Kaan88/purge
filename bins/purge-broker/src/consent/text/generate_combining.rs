@@ -102,7 +102,8 @@ pub fn run(root: &Path, args: &[String]) -> Result<bool> {
         _ => bail!("usage: cargo xtask consent-marks [--check] <UnicodeData.txt>"),
     };
     let data = std::fs::read(input).with_context(|| format!("reading {input}"))?;
-    let actual = format!("{:x}", Sha256::digest(&data));
+    let actual =
+        purge_model::exec::op::Sha256Hex::from(<[u8; 32]>::from(Sha256::digest(&data))).to_string();
     ensure!(
         actual == SHA256,
         "UnicodeData SHA-256 is {actual}; expected {SHA256} (Unicode {VERSION})"

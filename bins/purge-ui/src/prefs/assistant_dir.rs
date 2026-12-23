@@ -379,7 +379,10 @@ fn binding_for(volume: u64, id: [u8; 16], path: impl IntoIterator<Item = u16>) -
     for unit in path {
         hash.update(unit.to_le_bytes());
     }
-    format!("dir-{:x}", hash.finalize())
+    format!(
+        "dir-{}",
+        purge_model::exec::op::Sha256Hex::from(<[u8; 32]>::from(hash.finalize()))
+    )
 }
 
 pub(super) fn delete(file: &File) -> io::Result<()> {
@@ -421,6 +424,15 @@ pub(super) fn delete(file: &File) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The binding is stored: another spelling of the same hash would lose the saved settings.
+    #[test]
+    fn a_binding_is_spelled_as_it_always_was() {
+        assert_eq!(
+            binding_for(1, [1; 16], r"\\?\C:\Profiles\Purge".encode_utf16()),
+            "dir-9576809bee50866991b636aee5a76b4c6729fbe851e85c4985949d3d4d91d1c2"
+        );
+    }
 
     #[test]
     fn distinct_directory_ids_and_case_distinct_paths_never_share_a_binding() {
