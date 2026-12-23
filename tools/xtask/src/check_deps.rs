@@ -272,19 +272,21 @@ const BROKER_RIG_FEATURE: &str = "rig-panic";
 /// since a crate another system would link is not in the binary.
 const SHIPPED_TARGET: &str = "x86_64-pc-windows-msvc";
 /// The crates from outside the workspace the broker linked before its consent dialog could be drawn
-/// with the toolkit (rule 6): serialisation, hashing, compression, the Windows bindings.
+/// with the toolkit (rule 6): serialisation, hashing, compression, the Windows bindings. `sha2` 0.11
+/// brings `const-oid` and `hybrid-array` where 0.10 brought `generic-array` and `version_check`.
 pub const BROKER_OUTSIDE: &[&str] = &[
     "adler2",
     "anyhow",
     "block-buffer",
     "cfg-if",
+    "const-oid",
     "cpufeatures",
     "crc32fast",
     "crypto-common",
     "digest",
     "dyn-clone",
     "flate2",
-    "generic-array",
+    "hybrid-array",
     "itoa",
     "memchr",
     "miniz_oxide",
@@ -309,7 +311,6 @@ pub const BROKER_OUTSIDE: &[&str] = &[
     "typenum",
     "unicode-ident",
     "unicode-normalization",
-    "version_check",
     "windows",
     "windows-collections",
     "windows-core",

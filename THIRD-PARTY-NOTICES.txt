@@ -5,7 +5,7 @@ Purge itself is under the MIT licence (LICENSE); NOTICE holds the notices of
 the code it ports. This file lists the other software that purge-engine.exe,
 purge-broker.exe, Purge.exe, purge-mcp.exe contain: (1) the Rust standard
 library, which every Rust program links statically, with the 9 crates of the
-toolchain that it links (rustc 1.99.1 (58cf8f9c3 2026-10-13)); (2) the 137
+toolchain that it links (rustc 1.99.1 (58cf8f9c3 2026-10-13)); (2) the 138
 third-party Rust crates of Cargo.lock that the exes depend on.
 
 Not listed here: the Microsoft C runtime, which the exes link statically
@@ -155,7 +155,7 @@ bitflags 2.13.2
   Repository: https://github.com/bitflags/bitflags
   Texts:      [T5] LICENSE-APACHE, [T7] LICENSE-MIT
 
-block-buffer 0.10.4
+block-buffer 0.12.3
   Licence:    MIT OR Apache-2.0
   Repository: https://github.com/RustCrypto/utils
   Texts:      [T16] LICENSE-APACHE, [T17] LICENSE-MIT
@@ -175,7 +175,12 @@ cfg-if 1.0.5
   Repository: https://github.com/rust-lang/cfg-if
   Texts:      [T5] LICENSE-APACHE, [T6] LICENSE-MIT
 
-cpufeatures 0.2.17
+const-oid 0.10.3
+  Licence:    Apache-2.0 OR MIT
+  Repository: https://github.com/RustCrypto/formats
+  Texts:      [T16] LICENSE-APACHE, [T21] LICENSE-MIT
+
+cpufeatures 0.3.2
   Licence:    MIT OR Apache-2.0
   Repository: https://github.com/RustCrypto/utils
   Texts:      [T16] LICENSE-APACHE, [T21] LICENSE-MIT
@@ -185,7 +190,7 @@ crc32fast 1.5.6
   Repository: https://github.com/srijs/rust-crc32fast
   Texts:      [T22] LICENSE-APACHE, [T23] LICENSE-MIT
 
-crypto-common 0.1.7
+crypto-common 0.2.2
   Licence:    MIT OR Apache-2.0
   Repository: https://github.com/RustCrypto/traits
   Texts:      [T16] LICENSE-APACHE, [T24] LICENSE-MIT
@@ -195,7 +200,7 @@ cursor-icon 1.2.0
   Repository: https://github.com/rust-windowing/cursor-icon
   Texts:      [T25] LICENSE-APACHE, [T26] LICENSE-MIT, [T27] LICENSE-ZLIB
 
-digest 0.10.7
+digest 0.11.3
   Licence:    MIT OR Apache-2.0
   Repository: https://github.com/RustCrypto/traits
   Texts:      [T16] LICENSE-APACHE, [T28] LICENSE-MIT
@@ -240,20 +245,20 @@ fontique 0.12.0
   Repository: https://github.com/linebender/parley
   Texts:      [T5] LICENSE-APACHE, [T37] LICENSE-MIT
 
-generic-array 0.14.7
-  Licence:    MIT
-  Repository: https://github.com/fizyk20/generic-array.git
-  Texts:      [T38] LICENSE
-
 harfrust 0.12.0
   Licence:    MIT
   Repository: https://github.com/harfbuzz/harfrust
-  Texts:      [T39] LICENSE
+  Texts:      [T38] LICENSE
 
 hashbrown 0.17.2
   Licence:    MIT OR Apache-2.0
   Repository: https://github.com/rust-lang/hashbrown
   Texts:      [T5] LICENSE-APACHE, [T8] LICENSE-MIT
+
+hybrid-array 0.4.16
+  Licence:    MIT OR Apache-2.0
+  Repository: https://github.com/RustCrypto/hybrid-array
+  Texts:      [T16] LICENSE-APACHE, [T39] LICENSE-MIT
 
 icu_collections 2.4.0
   Licence:    Unicode-3.0
@@ -435,7 +440,7 @@ proc-macro2 1.0.107
   Repository: https://github.com/dtolnay/proc-macro2
   Texts:      [T9] LICENSE-APACHE, [T10] LICENSE-MIT
 
-quick-xml 0.41.0
+quick-xml 0.42.0
   Licence:    MIT
   Repository: https://github.com/tafia/quick-xml
   Texts:      [T60] LICENSE-MIT.md
@@ -511,7 +516,7 @@ serde_json 1.0.157
   Repository: https://github.com/serde-rs/json
   Texts:      [T9] LICENSE-APACHE, [T10] LICENSE-MIT
 
-sha2 0.10.9
+sha2 0.11.3
   Licence:    MIT OR Apache-2.0
   Repository: https://github.com/RustCrypto/hashes
   Texts:      [T16] LICENSE-APACHE, [T66] LICENSE-MIT
@@ -1960,8 +1965,8 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-[T16] used by: block-buffer 0.10.4, cpufeatures 0.2.17, crypto-common 0.1.7,
-    digest 0.10.7, sha2 0.10.9
+[T16] used by: block-buffer 0.12.3, const-oid 0.10.3, cpufeatures 0.3.2,
+    crypto-common 0.2.2, digest 0.11.3, hybrid-array 0.4.16, sha2 0.11.3
 ------------------------------------------------------------------------------
                               Apache License
                         Version 2.0, January 2004
@@ -2165,9 +2170,9 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-[T17] used by: block-buffer 0.10.4
+[T17] used by: block-buffer 0.12.3
 ------------------------------------------------------------------------------
-Copyright (c) 2018-2019 The RustCrypto Project Developers
+Copyright (c) 2018-2025 The RustCrypto Project Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -2283,9 +2288,9 @@ Permission is granted to anyone to use this software for any purpose, including 
 
 3. This notice may not be removed or altered from any source distribution.
 
-[T21] used by: cpufeatures 0.2.17
+[T21] used by: const-oid 0.10.3, cpufeatures 0.3.2
 ------------------------------------------------------------------------------
-Copyright (c) 2020-2025 The RustCrypto Project Developers
+Copyright (c) 2020-2026 The RustCrypto Project Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -2539,9 +2544,9 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-[T24] used by: crypto-common 0.1.7
+[T24] used by: crypto-common 0.2.2
 ------------------------------------------------------------------------------
-Copyright (c) 2021 RustCrypto Developers
+Copyright (c) 2021-2026 RustCrypto Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -2807,8 +2812,9 @@ Permission is granted to anyone to use this software for any purpose, including 
 
 3. This notice may not be removed or altered from any source distribution.
 
-[T28] used by: digest 0.10.7
+[T28] used by: digest 0.11.3
 ------------------------------------------------------------------------------
+Copyright (c) 2017-2025 RustCrypto Developers
 Copyright (c) 2017 Artyom Pavlov
 
 Permission is hereby granted, free of charge, to any
@@ -3477,31 +3483,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-[T38] used by: generic-array 0.14.7
-------------------------------------------------------------------------------
-The MIT License (MIT)
-
-Copyright (c) 2015 Bartłomiej Kamiński
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-[T39] used by: harfrust 0.12.0
+[T38] used by: harfrust 0.12.0
 ------------------------------------------------------------------------------
 The MIT License (MIT)
 
@@ -3525,6 +3507,34 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+[T39] used by: hybrid-array 0.4.16
+------------------------------------------------------------------------------
+Copyright (c) 2022-2026 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 [T40] used by: icu_collections 2.4.0, icu_locale_core 2.4.0,
     icu_locale_fallback 2.4.0, icu_locale_fallback_data 2.4.0, icu_normalizer
@@ -4421,7 +4431,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-[T60] used by: quick-xml 0.41.0
+[T60] used by: quick-xml 0.42.0
 ------------------------------------------------------------------------------
 The MIT License (MIT)
 
@@ -4557,11 +4567,12 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-[T66] used by: sha2 0.10.9
+[T66] used by: sha2 0.11.3
 ------------------------------------------------------------------------------
-Copyright (c) 2006-2009 Graydon Hoare
-Copyright (c) 2009-2013 Mozilla Foundation
+Copyright (c) 2016-2026 The RustCrypto Project Developers
 Copyright (c) 2016 Artyom Pavlov
+Copyright (c) 2009-2013 Mozilla Foundation
+Copyright (c) 2006-2009 Graydon Hoare
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated

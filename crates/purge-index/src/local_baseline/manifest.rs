@@ -325,8 +325,8 @@ fn xml_error(position: u64, e: impl fmt::Display) -> ManifestError {
     }
 }
 
-fn is(name: &[u8], wanted: &str) -> bool {
-    name.eq_ignore_ascii_case(wanted.as_bytes())
+fn is(name: &str, wanted: &str) -> bool {
+    name.eq_ignore_ascii_case(wanted)
 }
 
 /// Reads every attribute of `e` (so that a malformed one is an error even on an element that is not
@@ -334,7 +334,7 @@ fn is(name: &[u8], wanted: &str) -> bool {
 fn each_attribute(
     e: &BytesStart<'_>,
     position: u64,
-    mut f: impl FnMut(&[u8], Cow<'_, str>),
+    mut f: impl FnMut(&str, Cow<'_, str>),
 ) -> Result<(), ManifestError> {
     for attr in e.attributes() {
         let attr = attr.map_err(|err| xml_error(position, err))?;
@@ -537,7 +537,7 @@ fn collect(text: &str) -> Result<Raw, ManifestError> {
                 c.end(depth);
             }
             Event::Text(t) if depth == 0 => {
-                if !t.iter().all(u8::is_ascii_whitespace) {
+                if !t.bytes().all(|b| b.is_ascii_whitespace()) {
                     return Err(ManifestError::Unbalanced);
                 }
             }
@@ -669,13 +669,13 @@ fn map_root(key: &str) -> Result<Vec<Vec<&str>>, KeySkip> {
     let with = |head: &[&'static str]| -> Vec<&str> {
         head.iter().copied().chain(rest.iter().copied()).collect()
     };
-    let forms = if is(root.as_bytes(), "HKEY_LOCAL_MACHINE") || is(root.as_bytes(), "HKLM") {
+    let forms = if is(root, "HKEY_LOCAL_MACHINE") || is(root, "HKLM") {
         vec![with(&["HKLM"])]
-    } else if is(root.as_bytes(), "HKEY_CLASSES_ROOT") || is(root.as_bytes(), "HKCR") {
+    } else if is(root, "HKEY_CLASSES_ROOT") || is(root, "HKCR") {
         vec![with(&["HKLM", "SOFTWARE", "Classes"])]
-    } else if is(root.as_bytes(), "HKEY_CURRENT_USER") || is(root.as_bytes(), "HKCU") {
+    } else if is(root, "HKEY_CURRENT_USER") || is(root, "HKCU") {
         vec![with(&["HKU", HKCU_SID]), with(&["HKU", ".DEFAULT"])]
-    } else if is(root.as_bytes(), "HKEY_USERS") || is(root.as_bytes(), "HKU") {
+    } else if is(root, "HKEY_USERS") || is(root, "HKU") {
         vec![with(&["HKU"])]
     } else {
         return Err(KeySkip::UnknownRoot);
@@ -694,7 +694,7 @@ fn segments_of_key(key: &str) -> impl Iterator<Item = &str> {
 /// The 32-bit view spelling of a mapped key under `HKLM\SOFTWARE`, if it is not one already.
 fn wow64_twin<'a>(form: &[&'a str]) -> Option<Vec<&'a str>> {
     const WOW: &str = "WOW6432Node";
-    let at = |i: usize, s: &str| form.get(i).is_some_and(|x| is(x.as_bytes(), s));
+    let at = |i: usize, s: &str| form.get(i).is_some_and(|x| is(x, s));
     if !(at(0, "HKLM") && at(1, "SOFTWARE")) {
         return None;
     }
