@@ -5,7 +5,7 @@ Purge itself is under the MIT licence (LICENSE); NOTICE holds the notices of
 the code it ports. This file lists the other software that purge-engine.exe,
 purge-broker.exe, Purge.exe, purge-mcp.exe contain: (1) the Rust standard
 library, which every Rust program links statically, with the 9 crates of the
-toolchain that it links (rustc 1.99.1 (58cf8f9c3 2026-10-13)); (2) the 138
+toolchain that it links (rustc 1.99.1 (58cf8f9c3 2026-10-13)); (2) the 137
 third-party Rust crates of Cargo.lock that the exes depend on.
 
 Not listed here: the Microsoft C runtime, which the exes link statically
@@ -174,11 +174,6 @@ cfg-if 1.0.5
   Licence:    MIT OR Apache-2.0
   Repository: https://github.com/rust-lang/cfg-if
   Texts:      [T5] LICENSE-APACHE, [T6] LICENSE-MIT
-
-const-oid 0.10.3
-  Licence:    Apache-2.0 OR MIT
-  Repository: https://github.com/RustCrypto/formats
-  Texts:      [T16] LICENSE-APACHE, [T21] LICENSE-MIT
 
 cpufeatures 0.3.2
   Licence:    MIT OR Apache-2.0
@@ -1965,8 +1960,8 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-[T16] used by: block-buffer 0.12.3, const-oid 0.10.3, cpufeatures 0.3.2,
-    crypto-common 0.2.2, digest 0.11.3, hybrid-array 0.4.16, sha2 0.11.3
+[T16] used by: block-buffer 0.12.3, cpufeatures 0.3.2, crypto-common 0.2.2,
+    digest 0.11.3, hybrid-array 0.4.16, sha2 0.11.3
 ------------------------------------------------------------------------------
                               Apache License
                         Version 2.0, January 2004
@@ -2288,7 +2283,7 @@ Permission is granted to anyone to use this software for any purpose, including 
 
 3. This notice may not be removed or altered from any source distribution.
 
-[T21] used by: const-oid 0.10.3, cpufeatures 0.3.2
+[T21] used by: cpufeatures 0.3.2
 ------------------------------------------------------------------------------
 Copyright (c) 2020-2026 The RustCrypto Project Developers
 
