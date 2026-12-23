@@ -28,7 +28,9 @@ const BURN_CODE: &str = "{66666666-7777-8888-9999-AAAAAAAAAAAA}";
 const APPX_ROOT: &str = r"C:\Program Files\WindowsApps\Vendor.App_1.0.0.0_x64__abc";
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("stdio-{name}"));
+    // The real folder: the engine writes nothing through a junction, and the build folder may be one.
+    let tmp = std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = tmp.join(format!("stdio-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
