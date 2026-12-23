@@ -44,7 +44,7 @@ schemars = "1.0.4"
 thiserror = "2.0.12"
 anyhow = "1.0.98"
 windows = "0.62"
-windows-sys = "0.61"
+windows-sys = "0.101"
 flate2 = "1"
 # Without the default `oid` feature, which Purge does not use and which would link const-oid.
 sha2 = { version = "0.11", default-features = false }
