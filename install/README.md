@@ -316,13 +316,12 @@ protected descriptors and `sessions\index.json`, and registers the `Purge` event
 the script's native layer: the .iss adds no `Permissions:` entry and no SDDL of its own. The second run
 is the script's own `-Check` (both trees, every deployed file, the shortcut, the event-log source). If
 either run fails, the setup shows the end of the script's log (a silent setup only writes it to the
-setup log) and exits with code 9 instead of 0 (`GetCustomSetupExitCode`), so Hub records a failed
+setup log) and exits with code 9 instead of 0 (`GetCustomSetupExitCode`), so the caller sees a failed
 update. There is no rollback: Inno has already copied the files and written the uninstall entry with
 the new `DisplayVersion` when `ssPostInstall` runs, and it cannot undo them from there (an `Abort` at
 that point is swallowed and the setup still exits 0). An interactive run says so on the Finished page
-and does not offer to launch Purge; running the setup again repeats the step. Hub does not offer it again (the new `Purge.exe` already carries the new version), so after an exit 9 the owner runs the setup by hand. `SetupLogging=yes`, so
-the setup's own log is always `%TEMP%\Setup Log <date> #<n>.txt`, also for Hub's run, which passes
-no `/LOG`.
+and does not offer to launch Purge; running the setup again repeats the step. After an exit 9 the owner runs the setup again by hand. `SetupLogging=yes`, so
+the setup's own log is always `%TEMP%\Setup Log <date> #<n>.txt`, also for a run without `/LOG`.
 
 **Uninstall.** From "Installed apps" (or `unins000.exe`). Before the uninstaller deletes any file,
 `CurUninstallStepChanged(usUninstall)` force-stops `Purge.exe`, `purge-broker.exe` and
@@ -334,12 +333,10 @@ files that were removed from the PC and can still be restored, so deleting the f
 choice. The answer is only about the data root; the programs, `kb\`, `setup\`, the shortcuts and the
 registry source are always removed, and `[UninstallDelete]` clears `{app}` after that.
 
-**Upgrade, and Hub.** Hub (`Kaan88/mdhub`, `docs/COMPLIANCE.md`) installs and updates Purge by running
-the setup elevated with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` and reading its exit code (0 is
-success). A silent run shows nothing and asks nothing: the `[Run]` entry is `skipifsilent`, a failed
-post-install step only writes to the setup log and exits with code 9, and there is no custom page. Hub asks Purge's window to
-close and never ends a process, and the broker and the engine have no window, so `PrepareToInstall`
-stops Purge itself:
+**Upgrade.** The setup can run silently, elevated, with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`; its
+exit code says how it went (0 is success). A silent run shows nothing and asks nothing: the `[Run]` entry is `skipifsilent`, a failed
+post-install step only writes to the setup log and exits with code 9, and there is no custom page. The broker and
+the engine have no window that could be asked to close, so `PrepareToInstall` stops Purge itself:
 - It refuses any install folder but `{autopf}\Purge` (exit code 7, nothing changed). There is no
   directory page, but `/DIR=` on the command line would still pick another folder, and the stop step,
   the re-protection of the tree and `[UninstallDelete]` all act on `{app}`.
@@ -353,7 +350,7 @@ stops Purge itself:
   SDK app has), then waits up to 10 s for the files to be free.
 - If a file of the app is still in use after that, the setup stops before it changes anything (exit
   code 7, "Purge could not be closed"). Run interactively, it asks before it stops anything. A
-  `/VERYSILENT` run without `/SUPPRESSMSGBOXES` shows Inno's error box first; Hub passes both.
+  `/VERYSILENT` run without `/SUPPRESSMSGBOXES` shows Inno's error box first.
 
 `CloseApplications=yes` stays as the fallback for anything else holding a file. `AppId` and `DefaultDirName` never change, and the
 `DisplayVersion` Inno writes is `AppVersion`.
@@ -367,19 +364,16 @@ four-number form) and the setup; the preprocessor of `purge.iss` refuses the sam
 
 | Version (`Cargo.toml`) | Fixed `FILEVERSION` | Release |
 |---|---|---|
-| `X.Y.Z` | `X.Y.Z.0` | full release, latest (Hub offers it) |
-| `X.Y.Z-alpha.N` (N 1..999, no leading zero) | `X.Y.Z.N` | GitHub pre-release, never latest (Hub skips it) |
+| `X.Y.Z` | `X.Y.Z.0` | full release, latest |
+| `X.Y.Z-alpha.N` (N 1..999, no leading zero) | `X.Y.Z.N` | GitHub pre-release, never latest |
 | `X.Y.Z-beta.N` | `X.Y.Z.(1000+N)` | GitHub pre-release |
 | `X.Y.Z-rc.N` | `X.Y.Z.(2000+N)` | GitHub pre-release |
 | any other `X.Y.Z-suffix` | `X.Y.Z.0` | built and checked, never published |
 
 `check-version.ps1 -FileVersion` prints the four-number form. Within one `X.Y.Z` the fourth number orders
-alpha < beta < rc; the final `X.Y.Z.0` sorts below its own pre-releases, so a PC on a pre-release of
-`X.Y.Z` that Hub reads would not see `X.Y.Z` itself as an update (Hub never offers pre-releases, so this
-matters only for someone who installed one by hand: install the final by hand once, or release the next
-`X.Y.Z+1`). `.github/workflows/release.yml` builds, checks and publishes
-a release for the tag `v<version>`, with the `hub.txt` Hub reads (a pre-release gets one too; Hub only
-reads `releases/latest`).
+alpha < beta < rc; the final `X.Y.Z.0` sorts below its own pre-releases, so anything that
+compares the four-number form would not see `X.Y.Z` as newer than a pre-release of it. `.github/workflows/release.yml` builds, checks and publishes
+a release for the tag `v<version>`.
 
 The setup must be tested on the target machine, elevated: it writes Program Files, ProgramData and
 HKLM, which is exactly what cannot be verified by compiling it. Its first VM run checks, each with
@@ -445,6 +439,6 @@ VM gate G0 (`-Mode m2-install`, run by the rig, elevated in the guest):
 ### Release stage
 `install/release-stage.txt` holds one lower-case word, the stage the release workflow puts in the release title
 ("Purge 0.1.2 (alpha)"): `alpha` now, `beta` when the beta starts, and an empty file for final releases. It
-names full releases only: their version stays `X.Y.Z`, because Hub's `releases/latest` skips pre-releases. A
+names full releases only: their version stays `X.Y.Z`, because GitHub's `releases/latest` skips pre-releases. A
 GitHub pre-release (`X.Y.Z-alpha.N`, see "Version") carries its stage in the version and is titled
 "Purge X.Y.Z-alpha.N (pre-release)".

@@ -46,22 +46,13 @@ the repo. Without the variable the check is skipped.
 Run `cargo xtask gen-dto` to update the JSON schemas in `crates/purge-rpc/schema`. The gate checks those
 schemas against the Rust RPC types. See `install/README.md` for the release build and Inno installer.
 
-## Hub
+## Releases
 
-This app is installed and updated by Hub (`Kaan88/mdhub`). What a release, the installer and the exe
-must do for that is in https://github.com/Kaan88/mdhub/blob/main/docs/COMPLIANCE.md. Before changing
-the release workflow, the installer, the exe's version resource or `tools/write-hub-txt.ps1`, read it.
-
-In this repository: the one version is `[workspace.package] version` in `Cargo.toml` (the exes'
+The one version is `[workspace.package] version` in `Cargo.toml` (the exes'
 version resources and the setup take it from there; `install/inno/check-version.ps1`
 fails the build on a difference), the setup is `install/inno/purge.iss`, the release is
-`.github/workflows/release.yml` (tag `v<version>`), and `tools/write-hub-txt.ps1` is a copy of Hub's
-script: re-sync it, do not edit it. Purge has no updater of its own, so COMPLIANCE section 6 does not
-apply.
-
-**v0.1.0 and Hub.** The v0.1.0 `Purge.exe` reports a file version of 1.0.0.0, so Hub sees it as 1.0.0
-and won't offer an update to that version. If you have v0.1.0, install the current Purge by hand.
-Hub can offer later updates after that.
+`.github/workflows/release.yml` (tag `v<version>`). Purge has no updater of its own: a new version is
+installed by running its setup from the [Releases page](https://github.com/Kaan88/purge/releases).
 
 ## Licence
 

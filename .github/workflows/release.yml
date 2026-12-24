@@ -1,15 +1,14 @@
-# Purge's release, for Hub (Kaan88/mdhub, docs/COMPLIANCE.md). A release is cut by pushing the tag
+# Purge's release. A release is cut by pushing the tag
 # v<version>, where <version> is [workspace.package] version of Cargo.toml (the one version of Purge;
 # the run fails when the tag says another). It builds the release engine, broker, UI and MCP (four
 # separate cargo --locked builds; Purge.exe is the Rust UI, bins\purge-ui) and the Inno setup with
-# install\inno\build-installer.ps1, checks that every exe and the setup carry the version, writes
-# hub.txt from the files it uploads (tools\write-hub-txt.ps1, a copy of Hub's), checks every hash, and
+# install\inno\build-installer.ps1, checks that every exe and the setup carry the version, and
 # creates the GitHub release, never a draft.
 #
 # Two kinds of release, chosen by the version alone:
-# - X.Y.Z: a full release, marked latest. Hub reads only releases/latest, so every Hub offers it.
-# - X.Y.Z-alpha.N, -beta.N, -rc.N (N 1..999, no leading zero): a GitHub pre-release, never latest.
-#   Hub's releases/latest skips it, so only people who download it from the Releases page get it.
+# - X.Y.Z: a full release, marked latest.
+# - X.Y.Z-alpha.N, -beta.N, -rc.N (N 1..999, no leading zero): a GitHub pre-release, never latest,
+#   so only people who pick it on the Releases page get it.
 #   Its exes' FILEVERSION is X.Y.Z.N (alpha), X.Y.Z.(1000+N) (beta), X.Y.Z.(2000+N) (rc):
 #   install\inno\check-version.ps1 -FileVersion and bins\versioninfo.rs, one rule.
 # Any other suffix (X.Y.Z-dev, ...) is built and checked, never published.
@@ -31,7 +30,7 @@
 # is elevated), so the tests run on the owner's machine before main moves, and a release can only be
 # cut from main.
 #
-# The owner publishes releases. Hub reads only public releases.
+# The owner publishes releases.
 name: release
 
 on:
@@ -95,8 +94,8 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq 'tag') { $v = $env:GITHUB_REF_NAME -replace '^v', '' } else { $v = "$env:INPUT_VERSION" }
           if ($v -eq '') { $v = (& ./install/inno/check-version.ps1) }
           if ($v -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$') { throw "bad version '$v'" }
-          # X.Y.Z is a full release (the latest, which every Hub offers); X.Y.Z-(alpha|beta|rc).N a
-          # GitHub pre-release (never latest, so Hub skips it); any other suffix is never published.
+          # X.Y.Z is a full release (the latest); X.Y.Z-(alpha|beta|rc).N a
+          # GitHub pre-release (never latest); any other suffix is never published.
           $pre = $v -match '^[0-9]+\.[0-9]+\.[0-9]+-(alpha|beta|rc)\.[1-9][0-9]{0,2}$'
           if ($env:PUBLISHING -eq 'true' -and $v.Contains('-') -and -not $pre) { throw "v${v}: a pre-release is published only as X.Y.Z-alpha.N, -beta.N or -rc.N (N 1..999), the forms with a FILEVERSION of their own" }
           # Fails when Cargo.toml says another version or Cargo.lock was not updated after a bump.
@@ -173,7 +172,7 @@ jobs:
           & ./install/inno/check-version.ps1 -Expect $v -Exe $exes -Setup "target\installer\Purge-Setup-$v.exe"
           if ($LASTEXITCODE) { throw 'a version resource does not say the release version' }
 
-      - name: Assemble the release files and hub.txt
+      - name: Assemble the release files
         shell: pwsh
         run: |
           $v = $env:PURGE_VERSION
@@ -188,48 +187,6 @@ jobs:
             Write-Warning "$notesSrc does not exist; the release gets a one-line text"
             [IO.File]::WriteAllText("$PWD/dist/$notesName", "# Purge $v`n`nPurge $v.`n", (New-Object System.Text.UTF8Encoding($false)))
           }
-          # Hub's one-line notes: the first paragraph of the notes after the headings, its wrapped
-          # lines joined (a list item counts as a paragraph). write-hub-txt cuts it at 1024 bytes.
-          $para = New-Object System.Collections.Generic.List[string]
-          foreach ($l in (Get-Content "dist/$notesName" -Encoding UTF8)) {
-            $s = $l.Trim()
-            if ($s -eq '' -or $s.StartsWith('#')) { if ($para.Count -gt 0) { break } else { continue } }
-            if ($s -match '^[-*]\s+' -and $para.Count -gt 0) { break }
-            $para.Add(($s -replace '^[-*]\s+', ''))
-          }
-          $oneLine = ($para -join ' ').Trim()
-          if (-not $oneLine) { $oneLine = "Purge $v." }
-          $files = @(
-            @{ Name = "Purge-Setup-$v.exe"; Path = "dist/Purge-Setup-$v.exe"; Role = 'setup'; Silent = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'; Scope = 'machine' }
-          )
-          $global:LASTEXITCODE = 0
-          # In-process (&), not a child pwsh: the file list is hashtables, which a child would get as text.
-          & ./tools/write-hub-txt.ps1 -App purge -Repo purge -Version $v -Notes $oneLine -NotesFile $notesName `
-            -Kind setup -Exe Purge.exe -Uninstall '{7C1B9E64-2D58-4F1A-9B03-6E4C5A8D7F21}_is1' `
-            -Wait 'Purge.exe,purge-engine.exe,purge-broker.exe,purge-mcp.exe' -Files $files -Out dist/hub.txt
-          if ($LASTEXITCODE) { throw 'write-hub-txt failed' }
-          Get-Content dist/hub.txt
-
-      - name: Check hub.txt against the files
-        shell: pwsh
-        run: |
-          $v = $env:PURGE_VERSION
-          $setup = "dist/Purge-Setup-$v.exe"
-          $sha = (Get-FileHash -Algorithm SHA256 $setup).Hash.ToLowerInvariant()
-          $size = (Get-Item $setup).Length
-          $hub = Get-Content dist/hub.txt -Raw -Encoding UTF8
-          $want = @(
-            "hub: 1", "app: purge", "version: $v", "notes.file: release-notes-$v.md",
-            "windows-x86_64.kind: setup", "windows-x86_64.exe: Purge.exe",
-            "windows-x86_64.uninstall: {7C1B9E64-2D58-4F1A-9B03-6E4C5A8D7F21}_is1",
-            "windows-x86_64.wait: Purge.exe, purge-engine.exe, purge-broker.exe, purge-mcp.exe",
-            "windows-x86_64.setup: Purge-Setup-$v.exe",
-            "windows-x86_64.setup.url: https://github.com/Kaan88/purge/releases/download/v$v/Purge-Setup-$v.exe",
-            "windows-x86_64.setup.sha256: $sha", "windows-x86_64.setup.size: $size",
-            "windows-x86_64.setup.silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART",
-            "windows-x86_64.setup.scope: machine")
-          $lines = $hub -split "`n"
-          foreach ($w in $want) { if ($lines -notcontains $w) { throw "hub.txt lacks the line '$w'" } }
 
       - uses: actions/upload-artifact@v7
         with:
@@ -249,8 +206,8 @@ jobs:
             if ($LASTEXITCODE) { throw 'git ls-remote failed' }
             if ($t) { throw "the tag v$v already exists ($t): gh would release that commit, not $env:GITHUB_SHA" }
           }
-          # Never --draft. A full release X.Y.Z is --latest (Hub's releases/latest, COMPLIANCE.md 2); a
-          # pre-release X.Y.Z-alpha.N is --prerelease and --latest=false, so Hub never offers it.
+          # Never --draft. A full release X.Y.Z is --latest; a
+          # pre-release X.Y.Z-alpha.N is --prerelease and --latest=false.
           # The stage (alpha, beta; empty for a final release) only names a full release, whose version
           # stays X.Y.Z. One word in install/release-stage.txt. A pre-release's version names its stage.
           $stage = ''
@@ -261,7 +218,7 @@ jobs:
           $ghArgs = @('release', 'create', "v$v", '--title', $title, '--notes-file', "dist/release-notes-$v.md")
           if ($isPre) { $ghArgs += @('--prerelease', '--latest=false') } else { $ghArgs += '--latest' }
           if ($env:GITHUB_REF_TYPE -eq 'tag') { $ghArgs += '--verify-tag' } else { $ghArgs += @('--target', $env:GITHUB_SHA) }
-          $ghArgs += @("dist/Purge-Setup-$v.exe", "dist/release-notes-$v.md", 'dist/hub.txt')
+          $ghArgs += "dist/Purge-Setup-$v.exe"
           gh @ghArgs
           if ($LASTEXITCODE) { throw 'gh release create failed' }
 
@@ -275,24 +232,21 @@ jobs:
           $isPre = $env:PURGE_PRERELEASE -eq 'true'
           $r = gh release view "v$v" --json isDraft,isPrerelease,assets | ConvertFrom-Json
           if ($r.isDraft) { throw "v$v is a draft" }
-          if ($isPre -and -not $r.isPrerelease) { throw "v$v is not marked as a pre-release: Hub would offer it to everyone" }
-          if (-not $isPre -and $r.isPrerelease) { throw "v$v is a pre-release: Hub would not see it" }
+          if ($isPre -and -not $r.isPrerelease) { throw "v$v is not marked as a pre-release" }
+          if (-not $isPre -and $r.isPrerelease) { throw "v$v is marked as a pre-release" }
           # releases/latest: the full release for X.Y.Z, never the pre-release.
           $latest = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" --jq .tag_name
           if ($LASTEXITCODE -and -not $isPre) { throw 'releases/latest could not be read' }
-          if ($isPre -and $latest -eq "v$v") { throw "releases/latest is the pre-release v${v}: Hub would offer it to everyone" }
+          if ($isPre -and $latest -eq "v$v") { throw "releases/latest is the pre-release v${v}" }
           if (-not $isPre -and $latest -ne "v$v") { throw "releases/latest is '$latest', not v$v" }
           $global:LASTEXITCODE = 0
-          foreach ($name in @("Purge-Setup-$v.exe", "release-notes-$v.md", 'hub.txt')) {
-            $a = $r.assets | Where-Object { $_.name -eq $name }
-            if (-not $a) { throw "the release has no asset $name" }
-            if ($a.size -ne (Get-Item "dist/$name").Length) { throw "${name}: uploaded $($a.size) bytes, built $((Get-Item "dist/$name").Length)" }
-          }
-          # The uploaded setup is the file hub.txt describes.
+          $name = "Purge-Setup-$v.exe"
+          if (-not ($r.assets | Where-Object { $_.name -eq $name })) { throw "the release has no asset $name" }
+          # The uploaded setup is the file that was built and checked above.
           New-Item -ItemType Directory -Force check | Out-Null
           gh release download "v$v" --pattern "Purge-Setup-$v.exe" --dir check
           if ($LASTEXITCODE) { throw 'download of the uploaded setup failed' }
-          $sha = (Get-FileHash -Algorithm SHA256 "check/Purge-Setup-$v.exe").Hash.ToLowerInvariant()
-          if ((Get-Content dist/hub.txt) -notcontains "windows-x86_64.setup.sha256: $sha") { throw 'the uploaded setup does not match hub.txt' }
+          $uploaded = (Get-FileHash -Algorithm SHA256 "check/$name").Hash
+          if ($uploaded -ne (Get-FileHash -Algorithm SHA256 "dist/$name").Hash) { throw 'the uploaded setup is not the one that was built' }
           $kind = if ($isPre) { 'a pre-release, not latest' } else { 'the latest release' }
-          Write-Host "v$v published: not a draft, $kind, hub.txt matches the uploaded setup"
+          Write-Host "v$v published: not a draft, $kind, the uploaded setup is the one that was built"
