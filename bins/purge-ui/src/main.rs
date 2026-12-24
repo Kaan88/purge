@@ -41,6 +41,7 @@ mod script_steps;
 mod search_bar;
 mod transition;
 mod ui;
+mod update;
 mod view;
 mod winplace;
 

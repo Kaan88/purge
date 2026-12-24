@@ -9398,6 +9398,110 @@ fn watch_steps() -> Vec<Step> {
             settle: 700,
             early: false,
         },
+        // The updater (`update`): its settings, then the bar with a made-up version.
+        Step {
+            name: "update-settings",
+            act: |app, cx| {
+                app.click(cx, crate::screens::section_id(3));
+            },
+            check: |app| {
+                let c = app.ctl(id("PrefUpdateSwitch")).ok_or("no switch")?;
+                want(c.role == Role::Switch(true), format!("{:?}", c.role))?;
+                has(app, "CheckUpdates")?;
+                Ok("looking for updates at start is on".to_string())
+            },
+            settle: 700,
+            early: false,
+        },
+        Step {
+            name: "update-check",
+            act: |app, cx| {
+                app.click(cx, id("CheckUpdates"));
+                app.click(cx, id("PrefUpdateSwitch"));
+            },
+            check: |app| {
+                want(app.note == "looked for updates", "Check now was pressed")?;
+                want(!app.model.prefs.update_check, "the switch turned off")?;
+                Ok("Check now and the switch answer".to_string())
+            },
+            settle: 400,
+            early: false,
+        },
+        to_programs("update-programs"),
+        Step {
+            name: "update-bar",
+            act: |app, cx| {
+                app.model.update.updates.preview("available");
+                app.view.page_dirty = true;
+                cx.request_redraw_all();
+            },
+            check: |app| {
+                has(app, "UpdateButton")?;
+                has(app, "UpdateClose")?;
+                Ok("the bar offers the version".to_string())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "update-bar-not-installed",
+            act: |app, cx| {
+                app.click(cx, id("UpdateButton"));
+            },
+            check: |app| {
+                want(
+                    app.view
+                        .toast
+                        .as_ref()
+                        .is_some_and(|t| t.text == mdshared_app::updater::NOT_INSTALLED),
+                    "a copy that is not installed says so",
+                )?;
+                has(app, "UpdateButton")?;
+                Ok("nothing was downloaded".to_string())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "update-bar-installing",
+            act: |app, cx| {
+                app.model.update.updates.preview("installing");
+                app.view.page_dirty = true;
+                cx.request_redraw_all();
+            },
+            check: |app| {
+                want(app.ctl(id("UpdateButton")).is_none(), "no second Update")?;
+                Ok("the bar says the update runs".to_string())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "update-bar-again",
+            act: |app, cx| {
+                app.model.update.updates.preview("available");
+                app.view.page_dirty = true;
+                cx.request_redraw_all();
+            },
+            check: |app| {
+                has(app, "UpdateClose")?;
+                Ok("the version is offered again".to_string())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "update-bar-closed",
+            act: |app, cx| {
+                app.click(cx, id("UpdateClose"));
+            },
+            check: |app| {
+                want(app.ctl(id("UpdateButton")).is_none(), "the bar is gone")?;
+                Ok("the bar is closed".to_string())
+            },
+            settle: 400,
+            early: false,
+        },
         // The medium route's sample: `uninstall.watch` before `uninstall.run_user`, watched in full.
         to_programs("watch-medium-programs"),
         Step {

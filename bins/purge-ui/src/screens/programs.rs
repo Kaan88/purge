@@ -27,6 +27,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use purge_ui_model::info_bar::{InfoBar as ModelBar, Severity as ModelSeverity};
 use purge_ui_model::level::LevelAction;
 use purge_ui_model::pipeline::NoticeKind;
 use purge_ui_model::programs::overview::{self, AttentionKey, AttentionView, HeaderStat, StatKind};
@@ -570,7 +571,7 @@ fn search_box(ui: &mut Ui, v: &mut View, r: Rect) {
 }
 
 /// The page's bars (why the engine could not be used, a program list that could not be saved, the
-/// one-time records bar, Purge's level) over the list and the pane; returns the y under them.
+/// one-time records bar, Purge's level, a newer version) over the list and the pane; returns the y under them.
 fn bars(ui: &mut Ui, m: &Model, left: f32, right: f32, mut top: f32) -> f32 {
     let pr = &m.programs;
     let notices = [
@@ -637,6 +638,24 @@ fn bars(ui: &mut Ui, m: &Model, left: f32, right: f32, mut top: f32) -> f32 {
             &level.info_bar(),
             None,
             &actions,
+        ) + 8.0;
+        shown += 1;
+    }
+    if let Some(stage) = m.update.updates.bar() {
+        use mdshared_app::updater::{GO, Stage, Updates};
+        let offered = matches!(stage, Stage::Available(_));
+        let text = Updates::bar_label(&crate::update::APP, stage);
+        let bar = ModelBar::<()>::new(ModelSeverity::Informational, "", text, offered);
+        let go = [(id("UpdateButton"), GO, None)];
+        top = super::model_bars::bar(
+            ui,
+            Id("InfoBarHost", shown),
+            left,
+            top,
+            right - left,
+            &bar,
+            Some(id("UpdateClose")),
+            if offered { &go } else { &[] },
         ) + 8.0;
     }
     top
