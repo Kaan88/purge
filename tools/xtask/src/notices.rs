@@ -95,6 +95,11 @@ const DECLARED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "the toolkit repository's LICENSE and README",
     ),
     (
+        "mdshared-fetch",
+        "MIT",
+        "the toolkit repository's LICENSE and README",
+    ),
+    (
         "mdshared-text",
         "MIT",
         "the toolkit repository's LICENSE and README",

@@ -86,6 +86,8 @@ purge-assist = { path = "crates/purge-assist" }
 # merged, DECISIONS 2026-11-25). Pin history: docs/UI_RUST_PLAN.md.
 mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "c75980851c86b87a1179f2b5293f41a98e0826ba", features = ["host", "a11y"] }
 mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "c75980851c86b87a1179f2b5293f41a98e0826ba" }
+# The updater's downloads (WinHTTP). Only Purge.exe links it (check-deps rule 7).
+mdshared-fetch = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "c75980851c86b87a1179f2b5293f41a98e0826ba" }
 # The toolkit's bitmap, named by the broker's consent dialog where it draws without a window (its
 # preview pictures and tests). The same crate mdshared-ui draws with.
 mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "c75980851c86b87a1179f2b5293f41a98e0826ba" }

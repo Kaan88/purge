@@ -51,8 +51,11 @@ schemas against the Rust RPC types. See `install/README.md` for the release buil
 The one version is `[workspace.package] version` in `Cargo.toml` (the exes'
 version resources and the setup take it from there; `install/inno/check-version.ps1`
 fails the build on a difference), the setup is `install/inno/purge.iss`, the release is
-`.github/workflows/release.yml` (tag `v<version>`). Purge has no updater of its own: a new version is
-installed by running its setup from the [Releases page](https://github.com/Kaan88/purge/releases).
+`.github/workflows/release.yml` (tag `v<version>`). An installed copy asks GitHub for the newest
+full release when it starts (Settings has the switch) and offers its setup on the Programs page: Purge
+downloads it, checks its size and SHA-256 against the release's `purge-update.txt` and opens it. Versions up
+to 1.1.3 have no updater; install the next one by hand from the
+[Releases page](https://github.com/Kaan88/purge/releases).
 
 ## Licence
 

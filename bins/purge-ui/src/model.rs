@@ -1299,6 +1299,8 @@ pub struct Model {
     /// UI-LEVEL: the Programs page's bar about Purge's level against the desktop's (started as
     /// administrator, another account, no desktop), until "Dismiss" or a restart.
     pub level: Option<purge_ui_model::level::LevelBar>,
+    /// The newer version the Programs page offers, and its installation.
+    pub update: crate::update::State,
 }
 
 /// Where the window's data comes from. Only an explicit `--sample` plays the pretend flow; a
@@ -1344,6 +1346,11 @@ impl Model {
         !self.history.page.busy() && !self.quarantine.page.busy()
     }
 
+    /// Whether a step runs that closing Purge would cut off (`update`).
+    pub fn working(&self) -> bool {
+        self.flow.page.is_busy() || !self.pages_idle()
+    }
+
     pub fn new(prefs: Prefs, programs: Programs, sample: bool) -> Model {
         let mut flow = crate::flow::Flow::new();
         flow.page.set_start_values(prefs.start_values(sample));
@@ -1368,6 +1375,7 @@ impl Model {
             records: Records::new(crate::clock::now, |_| false, prefs.records_bar_seen),
             mode: if sample { Mode::Sample } else { Mode::Starting },
             level: None,
+            update: Default::default(),
         }
     }
 

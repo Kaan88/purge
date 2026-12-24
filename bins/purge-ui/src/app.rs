@@ -288,6 +288,11 @@ pub struct PurgeApp {
     /// shell took it), and how often it was asked. The walk starts nothing and closes nothing.
     pub fake_relaunch: Result<(), String>,
     pub relaunch_asked: u32,
+    /// The answers of the updater's threads.
+    update_answers: (
+        std::sync::mpsc::Sender<crate::update::Msg>,
+        std::sync::mpsc::Receiver<crate::update::Msg>,
+    ),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -499,6 +504,7 @@ mod prefs_tests {
             show_weak: _,
             other_profiles: _,
             watch: _,
+            update_check: _,
             sort: _,
         } = old;
         type Change = (&'static str, fn(&mut Prefs));
@@ -517,6 +523,7 @@ mod prefs_tests {
             ("show_weak", |p| p.show_weak = true),
             ("other_profiles", |p| p.other_profiles = true),
             ("watch", |p| p.watch = false),
+            ("update_check", |p| p.update_check = false),
             ("sort", |p| p.sort = Some((SortKey::Size, true))),
         ];
         for (index, (name, change)) in changes.iter().enumerate() {
@@ -726,6 +733,7 @@ impl PurgeApp {
             args: o.args,
             fake_relaunch: Ok(()),
             relaunch_asked: 0,
+            update_answers: std::sync::mpsc::channel(),
         }
     }
 
@@ -1874,6 +1882,14 @@ impl PurgeApp {
                 self.restart_normally(cx)
             }
             "LevelDismissButton" => self.model.level = None,
+            "UpdateButton" => {
+                let installed =
+                    mdshared_app::updater::installed_files(&crate::update::APP).is_some();
+                let busy = self.model.working();
+                let after = self.model.update.begin(installed, busy);
+                self.update_answered(cx, after);
+            }
+            "UpdateClose" => self.model.update.updates.dismiss(),
             "BarClose" => {
                 let bars = self.model.flow_bars();
                 if let Some(k) = self.keyed(id, bars.iter().map(|b| Key::bar(&b.title, &b.message)))
@@ -2054,6 +2070,16 @@ impl PurgeApp {
                 };
                 self.set_prefs(cx, p);
             }
+            "PrefUpdateSwitch" => {
+                let p = Prefs {
+                    update_check: !self.model.prefs.update_check,
+                    ..self.model.prefs
+                };
+                self.set_prefs(cx, p);
+            }
+            // The walk reaches nothing outside the window.
+            "CheckUpdates" if self.scripted => self.note = "looked for updates".into(),
+            "CheckUpdates" => self.model.update.check(true),
             "PrefOtherProfilesSwitch" => {
                 let p = Prefs {
                     other_profiles: !self.model.prefs.other_profiles,
@@ -3320,11 +3346,51 @@ impl PurgeApp {
         )
     }
 
+    /// Starts the updater's tasks and takes its threads' answers (`update`).
+    fn pump_updates(&mut self, cx: &mut Cx<'_, ()>) {
+        while self.shutdown.is_none()
+            && let Ok(msg) = self.update_answers.1.try_recv()
+        {
+            let found = matches!(
+                &msg,
+                crate::update::Msg::Checked {
+                    manual: true,
+                    result: Ok(Some(_))
+                }
+            );
+            let busy = self.model.working();
+            let after = self.model.update.done(msg, busy);
+            self.update_answered(cx, after);
+            if found {
+                // Its bar is on this page.
+                self.go(Page::Programs);
+            }
+            self.view.page_dirty = true;
+            cx.request_redraw_all();
+        }
+        for task in self.model.update.take_tasks() {
+            let (answers, wake) = (self.update_answers.0.clone(), self.worker_wake(cx));
+            std::thread::spawn(move || {
+                let _ = answers.send(task.run(&crate::update::fetch));
+                wake();
+            });
+        }
+    }
+
+    fn update_answered(&mut self, cx: &mut Cx<'_, ()>, after: crate::update::After) {
+        match after {
+            crate::update::After::Nothing => {}
+            crate::update::After::Say(text) => self.toast(cx, &text),
+            crate::update::After::Close => self.close(cx),
+        }
+    }
+
     /// Hands what the selection did to the Programs model, then routes the engine's events and
     /// the models' requests (`link`). Called after each event and each wake of a client.
     pub fn pump(&mut self, cx: &mut Cx<'_, ()>) {
         self.sync_navigation();
         self.take_assist_jobs(cx);
+        self.pump_updates(cx);
         self.refresh_timed_watchdog();
         if self.shutdown.is_some() {
             self.finish_close(cx);
@@ -4910,6 +4976,11 @@ impl App for PurgeApp {
         self.retheme(cx);
         if self.remember_place {
             self.place = Some(Placer::start(cx, self.store.window()));
+            // Only a run a person sees, on the real engine.
+            if !matches!(self.source, Source::Sample { .. }) {
+                self.model.update.start(self.model.prefs.update_check);
+                self.pump_updates(cx);
+            }
         }
         self.timers(cx);
     }

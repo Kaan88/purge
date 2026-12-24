@@ -196,6 +196,8 @@ pub struct Prefs {
     /// M5, "Watch what the uninstaller changes" ([`WATCH_SERVED`]): on by default since the VM checks
     /// passed (DECISIONS 2026-12-03).
     pub watch: bool,
+    /// "Check for updates at start" (`update_check=`).
+    pub update_check: bool,
     /// The Programs list's sort and whether it runs backwards, as the user last left it
     /// (`sort=`, `sort_order=`); `None` until they change it, so the list starts by name.
     pub sort: Option<(crate::model::SortKey, bool)>,
@@ -259,6 +261,7 @@ preference_changes!(
     show_weak: bool,
     other_profiles: bool,
     watch: bool,
+    update_check: bool,
     sort: Option<(crate::model::SortKey, bool)>,
 );
 
@@ -278,6 +281,7 @@ impl Default for Prefs {
             show_weak: false,
             other_profiles: false,
             watch: true,
+            update_check: true,
             sort: None,
         }
     }
@@ -357,6 +361,9 @@ impl Prefs {
                     p.other_profiles = parse_switch(&v).unwrap_or(p.other_profiles);
                 }
                 WATCH_OPT_IN => p.watch = parse_switch(&v).unwrap_or(p.watch),
+                "update_check" => {
+                    p.update_check = parse_switch(&v).unwrap_or(p.update_check);
+                }
                 // A word that names no key leaves the list sorted by name.
                 "sort" => {
                     let descending = p.sort.is_some_and(|(_, d)| d);
@@ -425,6 +432,7 @@ impl Prefs {
         w.line("weak_matches", switch_name(self.show_weak));
         w.line("other_profiles", switch_name(self.other_profiles));
         w.line(WATCH_OPT_IN, switch_name(self.watch));
+        w.line("update_check", switch_name(self.update_check));
         if let Some((key, descending)) = self.sort {
             w.line("sort", key.name());
             w.line(
@@ -1399,6 +1407,7 @@ records_bar=seen
                 show_weak: true,
                 other_profiles: false,
                 watch: false,
+                update_check: true,
                 sort: Some((crate::model::SortKey::Size, true)),
             }
         );
@@ -1799,6 +1808,13 @@ theme=dark
             ),
             (Prefs { watch: true, ..d }, "watch_opt_in=on\n"),
             (Prefs { watch: false, ..d }, "watch_opt_in=off\n"),
+            (
+                Prefs {
+                    update_check: false,
+                    ..d
+                },
+                "update_check=off\n",
+            ),
         ];
         let dir = std::env::temp_dir().join(format!("purge-ui-start-{}", std::process::id()));
         let path = dir.join("ui-settings.ini");

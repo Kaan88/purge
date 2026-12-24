@@ -188,6 +188,13 @@ jobs:
             [IO.File]::WriteAllText("$PWD/dist/$notesName", "# Purge $v`n`nPurge $v.`n", (New-Object System.Text.UTF8Encoding($false)))
           }
 
+          # What installed copies read at releases/latest to find this version. A pre-release is never
+          # the latest, so it has none.
+          if ($env:PURGE_PRERELEASE -ne 'true') {
+            $summary = (Get-Content "dist/$notesName" -Encoding utf8 -TotalCount 1) -replace '^#+\s*', ''
+            & ./install/inno/write-update-manifest.ps1 -Version $v -Setup "dist/Purge-Setup-$v.exe" -Notes $summary -Out dist/purge-update.txt
+          }
+
       - uses: actions/upload-artifact@v7
         with:
           name: purge-release-files
@@ -219,6 +226,7 @@ jobs:
           if ($isPre) { $ghArgs += @('--prerelease', '--latest=false') } else { $ghArgs += '--latest' }
           if ($env:GITHUB_REF_TYPE -eq 'tag') { $ghArgs += '--verify-tag' } else { $ghArgs += @('--target', $env:GITHUB_SHA) }
           $ghArgs += "dist/Purge-Setup-$v.exe"
+          if (-not $isPre) { $ghArgs += 'dist/purge-update.txt' }
           gh @ghArgs
           if ($LASTEXITCODE) { throw 'gh release create failed' }
 
@@ -248,5 +256,6 @@ jobs:
           if ($LASTEXITCODE) { throw 'download of the uploaded setup failed' }
           $uploaded = (Get-FileHash -Algorithm SHA256 "check/$name").Hash
           if ($uploaded -ne (Get-FileHash -Algorithm SHA256 "dist/$name").Hash) { throw 'the uploaded setup is not the one that was built' }
+          if (-not $isPre -and -not ($r.assets | Where-Object { $_.name -eq 'purge-update.txt' })) { throw 'the release has no purge-update.txt, so installed copies would not find it' }
           $kind = if ($isPre) { 'a pre-release, not latest' } else { 'the latest release' }
           Write-Host "v$v published: not a draft, $kind, the uploaded setup is the one that was built"

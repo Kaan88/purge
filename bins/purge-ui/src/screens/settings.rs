@@ -192,6 +192,21 @@ fn privacy_rows() -> Vec<Row> {
     ]
 }
 
+fn update_rows(m: &Model) -> Vec<Row> {
+    vec![
+        Row {
+            title: "Check for updates at start",
+            detail: "Purge asks github.com for its newest release. It sends nothing about this PC or its programs.".into(),
+            control: Control::Switch(id("PrefUpdateSwitch"), m.prefs.update_check),
+        },
+        Row {
+            title: "Look for a newer version",
+            detail: "Nothing is installed until you choose Update on the Programs page.".into(),
+            control: Control::Button(id("CheckUpdates"), "Check now"),
+        },
+    ]
+}
+
 /// The width the title and detail of a row with a control have.
 fn control_room(ui: &mut Ui, row: &Row, w: f32) -> f32 {
     let control_w = control_w(ui, row, w);
@@ -281,6 +296,7 @@ fn groups(m: &Model) -> [Vec<(Option<&'static str>, Part)>; 4] {
             ),
         ],
         vec![
+            (Some("Updates"), Part::Rows(update_rows(m), None)),
             (Some("Keyboard"), Part::Keyboard),
             (Some("About"), Part::About),
         ],
